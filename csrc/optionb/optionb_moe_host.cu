@@ -7,11 +7,17 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include "optionb_moe_plan.h"
 #include "optionb_moe_smem.h"
 
 using namespace optionb_moe;
+
+// hipify rewrites the std max and min calls of a .cu file to HIP's int-only global max and min, which
+// truncate 64-bit operands (issue #6). Host code uses these, or an explicit comparison for a wider type.
+static inline int imax(int a, int b) { return a > b ? a : b; }
+static inline int imin(int a, int b) { return a < b ? a : b; }
 
 #define OPTB_CUDA(call)                                                                          \
     do {                                                                                         \
@@ -89,6 +95,12 @@ OptionBMoePlan::OptionBMoePlan
     Hi_ = (int) Hi; H_ = (int) H; I_ = (int) I; Ho_ = (int) Ho; H_out_ = (int) H_out; E_ = (int) E;
     topk_max_ = (int) topk_max; max_bsz_ = (int) max_bsz; slots_max_ = (int) (max_bsz * topk_max);
     act_ = act_index(act);
+    // The kernels read act_limit and act_limit2 as fp32 (issue #7); 0 is the default.
+    const double f32_max = std::numeric_limits<float>::max();
+    TORCH_CHECK(std::isfinite(act_limit) && std::abs(act_limit) <= f32_max,
+                "OptionBMoePlan: act_limit must be finite in fp32 (got ", act_limit, ")");
+    TORCH_CHECK(std::isfinite(act_limit2) && std::abs(act_limit2) <= f32_max,
+                "OptionBMoePlan: act_limit2 must be finite in fp32 (got ", act_limit2, ")");
     act_limit_ = (float) act_limit;
     act_limit2_ = (float) act_limit2;
     TORCH_CHECK(gated || act_ == MOE_COOP_ACT_RELU2,
@@ -160,8 +172,8 @@ OptionBMoePlan::OptionBMoePlan
                     " (valid: 2..8, 10, 12, 14, 16)");
         const bool glo = k2_gu_[e] <= K2_DP4A_MAX, dlo = k2_d_[e] <= K2_DP4A_MAX;
         gu_lo_ |= glo; gu_hi_ |= !glo; d_lo_ |= dlo; d_hi_ |= !dlo;
-        max_k2_gu_ = std::max(max_k2_gu_, (int) k2_gu_[e]);
-        max_k2_d_ = std::max(max_k2_d_, (int) k2_d_[e]);
+        max_k2_gu_ = imax(max_k2_gu_, (int) k2_gu_[e]);
+        max_k2_d_ = imax(max_k2_d_, (int) k2_d_[e]);
     }
     bool sym = true;
     for (int e = 0; e < E_; ++e) sym = sym && ((k2_gu_[e] <= K2_DP4A_MAX) == (k2_d_[e] <= K2_DP4A_MAX));
@@ -205,10 +217,10 @@ OptionBMoePlan::OptionBMoePlan
     size_t wr_n = 0;
     for (const ByteRange& r : weight_ranges_)
     {
-        if (wr_n > 0 && r.lo <= weight_ranges_[wr_n - 1].hi)
-            weight_ranges_[wr_n - 1].hi = std::max(weight_ranges_[wr_n - 1].hi, r.hi);
-        else
+        if (wr_n == 0 || r.lo > weight_ranges_[wr_n - 1].hi)
             weight_ranges_[wr_n++] = r;
+        else if (r.hi > weight_ranges_[wr_n - 1].hi)
+            weight_ranges_[wr_n - 1].hi = r.hi;
     }
     weight_ranges_.resize(wr_n);
     const auto opt_u8 = at::TensorOptions().dtype(at::kByte).device(at::kCUDA, device_);
@@ -241,7 +253,7 @@ OptionBMoePlan::OptionBMoePlan
             TORCH_CHECK(fits, "OptionBMoePlan: kernel needs ", smem, " dyn + ", static_smem,
                         " static B of shared memory, device allows ", smem_optin_);
         if (!fits) return false;
-        const int want = std::max(smem, attr.maxDynamicSharedSizeBytes);
+        const int want = imax(smem, attr.maxDynamicSharedSizeBytes);
         if (want > attr.maxDynamicSharedSizeBytes)
             OPTB_CUDA(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, want));
         if (max_carveout)
@@ -268,8 +280,8 @@ OptionBMoePlan::OptionBMoePlan
         fits[0] = fits[1] = lo[0] = lo[1] = true;
         for (bool wide : { false, true })
         {
-            lo[0] = check_and_optin(get_dp4a_a(wide, bsz1), dp4a_a_smem(Hi_, bsz1, std::min(max_k2_gu_, K2_DP4A_MAX)), false) && lo[0];
-            lo[1] = check_and_optin(get_dp4a_b(wide, bsz1), dp4a_b_smem(I_, bsz1, std::min(max_k2_d_, K2_DP4A_MAX)), false) && lo[1];
+            lo[0] = check_and_optin(get_dp4a_a(wide, bsz1), dp4a_a_smem(Hi_, bsz1, imin(max_k2_gu_, K2_DP4A_MAX)), false) && lo[0];
+            lo[1] = check_and_optin(get_dp4a_b(wide, bsz1), dp4a_b_smem(I_, bsz1, imin(max_k2_d_, K2_DP4A_MAX)), false) && lo[1];
             fits[0] = check_and_optin(get_dp4a_a(wide, bsz1), dp4a_a_smem(Hi_, bsz1, max_k2_gu_), false, bsz1 && gu_hi_) && fits[0];
             fits[1] = check_and_optin(get_dp4a_b(wide, bsz1), dp4a_b_smem(I_, bsz1, max_k2_d_), false, bsz1 && d_hi_) && fits[1];
         }
@@ -337,9 +349,9 @@ bool OptionBMoePlan::small_batch(int64_t bsz, int64_t topk) const
 
 int OptionBMoePlan::pick_ksplit(int base, int kslices, int max_split) const
 {
-    const int want = (num_sms_ + std::max(base, 1) - 1) / std::max(base, 1);
-    const int kcap = std::max(kslices / 64, 1);
-    return std::max(1, std::min(std::min(want, kcap), max_split));
+    const int want = (num_sms_ + imax(base, 1) - 1) / imax(base, 1);
+    const int kcap = imax(kslices / 64, 1);
+    return imax(1, imin(imin(want, kcap), max_split));
 }
 
 bool OptionBMoePlan::pick_wide(int kslices, int slots, int wide_blocks, bool force_narrow) const
@@ -438,7 +450,7 @@ void OptionBMoePlan::launch(const at::Tensor& x, const at::Tensor& sel, const at
     const bool cc_below_ada = cc_major_ < 8 || (cc_major_ == 8 && cc_minor_ < 9);
     auto dp4a_wide = [&] (int base_128) { return bsz1 && cc_below_ada && base_128 >= 2 * num_sms_; };
     // Largest rate that this launch admits: it sizes the dp4a stage
-    auto k2_cap = [&] (int max_k2) { return filter == FILTER_LE8 ? std::min(max_k2, K2_DP4A_MAX) : max_k2; };
+    auto k2_cap = [&] (int max_k2) { return filter == FILTER_LE8 ? imin(max_k2, K2_DP4A_MAX) : max_k2; };
 
     void* fn_a; void* fn_b;
     int smem_a, smem_b, tcols_a, tcols_b, threads_a, threads_b;
@@ -468,7 +480,7 @@ void OptionBMoePlan::launch(const at::Tensor& x, const at::Tensor& sel, const at
     }
     const int base_a = max_runs * nproj * (I_ / tcols_a);
     const int base_b = max_runs * (Ho_ / tcols_b);
-    const int max_split = std::max(1, slots_max_ / slots);
+    const int max_split = imax(1, slots_max_ / slots);
     p.ksplit_a = pick_ksplit(base_a, Hi_ / 16, max_split);
     p.ksplit_b = pick_ksplit(base_b, I_ / 16, max_split);
 
@@ -578,7 +590,7 @@ void OptionBMoePlan::run(const at::Tensor& x, const at::Tensor& sel, const at::T
         OPTB_CUDA(cudaEventRecord(ev_join_, aux_stream_));
         OPTB_CUDA(cudaStreamWaitEvent(stream, ev_join_, 0));
         const int n = (int) bsz * H_out_;
-        optb_add_rows_kernel<<<std::min((n + 255) / 256, 4 * num_sms_), 256, 0, stream>>>(
+        optb_add_rows_kernel<<<imin((n + 255) / 256, 4 * num_sms_), 256, 0, stream>>>(
             o, os, out_aux_.data_ptr<float>(), H_out_, (int) bsz, H_out_);
         OPTB_CUDA(cudaPeekAtLastError());
     }

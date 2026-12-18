@@ -77,6 +77,10 @@ jobs:
             tools/test_pqx_compat_ref.cpp -o "$RUNNER_TEMP/test_pqx_compat_ref"
           "$RUNNER_TEMP/test_pqx_compat_ref"
 
+      # Slices of csrc/ (hipify max/min, reconstruct_slice index limits, finite scalars) at -O3 and the -Ofast control.
+      - name: Host tests of the csrc guards of issues 1, 6 and 7
+        run: python -I -B tools/test_csrc_guards.py
+
       # -O3 must refuse every non-finite or unsupported K; the -Ofast control must not, which is why setup.py omits it.
       - name: reconstruct_slice K guard at -O3 and the -Ofast control
         run: python -I -B tools/audit_repo.py --check-k-guard

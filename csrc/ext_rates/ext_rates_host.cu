@@ -13,6 +13,11 @@
 
 using namespace ext_rates;
 
+// hipify rewrites the std max and min calls of a .cu file to HIP's int-only global max and min, which
+// truncate 64-bit operands (issue #6). Host code uses these, or an explicit comparison for a wider type.
+static inline int imax(int a, int b) { return a > b ? a : b; }
+static inline int imin(int a, int b) { return a < b ? a : b; }
+
 #define XR_CUDA(call)                                                                          \
     do {                                                                                       \
         cudaError_t e_ = (call);                                                               \
@@ -150,7 +155,7 @@ ExtRatesPlan::ExtRatesPlan(const c10::optional<at::Tensor>& trellis, const c10::
 
     cudaDeviceProp prop;
     XR_CUDA(cudaGetDeviceProperties(&prop, device_));
-    sm_count_ = std::max(1, prop.multiProcessorCount);
+    sm_count_ = imax(1, prop.multiProcessorCount);
 #if XR_HIP
     TORCH_CHECK(prop.warpSize == 32, "ExtRatesPlan: the kernels need 32-lane waves (RDNA wave32); device ", device_,
                 " has warpSize ", prop.warpSize);
@@ -221,8 +226,8 @@ std::map<std::string, int64_t> ExtRatesPlan::info() const
 static int pick_ksplit(int tiles_k, int blocks_per_split, int min_slices, int sm_count)
 {
     int s = (2 * sm_count + blocks_per_split - 1) / blocks_per_split;
-    s = std::min(s, std::min(XR_KSPLIT_MAX, tiles_k / min_slices));
-    return std::max(s, 1);
+    s = imin(s, imin(XR_KSPLIT_MAX, tiles_k / min_slices));
+    return imax(s, 1);
 }
 
 void ExtRatesPlan::serve(const at::Tensor& x, const at::Tensor& out, bool tensor_core) const
