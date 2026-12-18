@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests of the csrc/ guards of issues #1, #6 and #7 (not part of the package; needs g++).
+"""Host tests of the csrc/ guards of issues #1, #6, #7, #9 and #12 (not part of the package; needs g++).
 Each harness compiles a slice of the real source, so the test tracks the code it guards:
   #6  the weight_ranges_ merge and the out-overlap check of OptionBMoePlan, after hipify's literal std max/min
       rewrite, against HIP's int-only host max/min, at 64-bit addresses;
@@ -7,7 +7,11 @@ Each harness compiles a slice of the real source, so the test tracks the code it
       signed 32-bit index expressions of the vendored reconstruct_tile at the largest admitted coordinates;
   #7  the OptionBMoePlan act_limit guards and every float argument of the eight _C entrypoints bound through
       finite_args<>, whose stubs are made from the real vendored declarations; -O3 must refuse each non-finite
-      value, and an -Ofast control of finite_args<> must not.
+      value, and an -Ofast control of finite_args<> must not;
+  #9  the ExtRatesPlan max_rows range (0 is reconstruct-only), and the serving scratch block of ext_rates_host.cu with
+      a stub buffer: layout, sharing and growth per (device, stream), isolation, release with the last plan, capture
+      refusals, a failed growth, and 8 threads;
+  #12 the OptionBMoePlan swiglu_softcap limits, checked after the fp32 cast against FLT_MIN.
 Usage: python -I -B tools/test_csrc_guards.py [--root REPO]. Exit 0 when every case passes."""
 import argparse
 import re
@@ -188,6 +192,295 @@ int main() {
 }
 '''
 
+HARNESS_12 = PRE + r'''
+enum { MOE_COOP_ACT_SILU = 0, MOE_COOP_ACT_RELU2 = 2, MOE_COOP_ACT_SOFTCAP = 4 };
+static int act_;
+static const bool gated = true;
+static float act_limit_, act_limit2_;
+static bool accepts(int act, double act_limit, double act_limit2) {
+    act_ = act;
+    try {
+@GUARD@
+    } catch (const std::runtime_error&) { return false; }
+    return true;
+}
+int main() {
+    const double q = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+    const double below = std::nextafter((double) FLT_MIN, 0.0);   // rounds to FLT_MIN in fp32
+    expect((float) below == FLT_MIN, "nextafter((double) FLT_MIN, 0) rounds to FLT_MIN", below);
+    const double bad[] = { 0.0, -0.0, -1.0, -(double) FLT_MIN, 1e-50, (double) FLT_TRUE_MIN, 1e-40,
+                           (double) std::nextafter(FLT_MIN, 0.0f), q, inf, -inf, 1e308 };
+    const double good[] = { (double) FLT_MIN, below, 1.0, 7.0, (double) FLT_MAX };
+    for (double v : bad) {
+        expect(!accepts(MOE_COOP_ACT_SOFTCAP, v, 1.0), "softcap act_limit refused", v);
+        expect(!accepts(MOE_COOP_ACT_SOFTCAP, 1.0, v), "softcap act_limit2 refused", v);
+    }
+    for (double v : good) {
+        expect(accepts(MOE_COOP_ACT_SOFTCAP, v, 1.0), "softcap act_limit accepted", v);
+        expect(accepts(MOE_COOP_ACT_SOFTCAP, 1.0, v), "softcap act_limit2 accepted", v);
+    }
+    for (double v : { 0.0, -0.0, 1e-50, -1.0 }) expect(accepts(MOE_COOP_ACT_SILU, v, v), "other act: limit accepted", v);
+    return done("ISSUE12");
+}
+'''
+
+HARNESS_9_MAX_ROWS = PRE + r'''
+@CONSTS@
+static bool accepts(int64_t max_rows) {
+    try {
+@CHECK@
+    } catch (const std::runtime_error&) { return false; }
+    return true;
+}
+int main() {
+    for (int64_t r = 0; r <= XR_MAX_ROWS; ++r) expect(accepts(r), "max_rows accepted (0: reconstruct-only)", (double) r);
+    expect(!accepts(-1), "max_rows -1 refused", -1);
+    expect(!accepts(XR_MAX_ROWS + 1), "max_rows XR_MAX_ROWS + 1 refused", XR_MAX_ROWS + 1);
+    return done("ISSUE9_MAX_ROWS");
+}
+'''
+
+HARNESS_9 = PRE + r'''#include <atomic>
+#include <functional>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <thread>
+#if !defined(__CUDACC__)
+using cudaStream_t = void*;
+#define cudaStreamPerThread reinterpret_cast<cudaStream_t>((uintptr_t) 0x2)
+#endif
+#ifndef XR_HIP
+#define XR_HIP 0
+#endif
+#if XR_HIP
+#define hipStreamPerThread reinterpret_cast<cudaStream_t>((uintptr_t) 0x2)
+#endif
+@CONSTS@
+@SERVING_K2@
+static std::atomic<long> allocs{ 0 }, live{ 0 }, frees{ 0 };
+static std::atomic<bool> oom{ false };
+static std::function<void(size_t)> on_free_hook;
+struct Buf {   // stub of the at::Tensor byte buffer: counts allocations, frees and live bytes
+    std::shared_ptr<std::vector<uint8_t>> v;
+    uint8_t* data() const { return v ? v->data() : nullptr; }
+    size_t size() const { return v ? v->size() : 0; }
+};
+static Buf make(size_t n) {
+    if (oom) throw std::bad_alloc();
+    ++allocs; live += (long) n;
+    return Buf{ std::shared_ptr<std::vector<uint8_t>>(new std::vector<uint8_t>(n), [n] (std::vector<uint8_t>* b) {
+        live -= (long) n; ++frees; delete b;
+        if (on_free_hook) on_free_hook(n);
+    }) };
+}
+@SCRATCH@
+@PER_THREAD@
+using Pool = XrScratch<Buf>;
+static size_t need(int in, int out) { return scratch_layout(in, out, false).total; }
+static auto no_cap = [] () { return false; };
+struct Plan {   // mirrors ExtRatesPlan: null scratch_ when reconstruct-only; ctor reserves on its stream outside capture
+    std::shared_ptr<Pool> pool; int dev; uintptr_t stream; size_t n; int64_t k2, max_rows;
+    Plan(int d, uintptr_t s, size_t bytes, int64_t k2_in = 9, int64_t mr = 8)
+        : dev(d), stream(s), n(bytes), k2(k2_in), max_rows(mr) {
+        if (needs_serving_scratch(k2, max_rows)) {
+            pool = std::make_shared<Pool>();
+            pool->with(dev, stream, n, no_cap, make, [] (const Buf&) {});
+        }
+    }
+    bool has_scratch() const { return (bool) pool; }
+    std::pair<size_t, Buf> peek(uintptr_t s) const { return pool ? pool->peek(dev, s) : std::pair<size_t, Buf>{}; }
+    uint8_t* serve(uintptr_t s, bool capturing = false) {
+        TORCH_CHECK(pool, "reconstruct-only plan cannot serve");
+        uint8_t* p = nullptr;
+        pool->with(dev, s, n, [capturing] () { return capturing; }, make, [&] (const Buf& b) { p = b.size() >= n ? b.data() : nullptr; });
+        return p;
+    }
+    bool poison(uintptr_t s) {   // mirrors ExtRatesPlan::poison_scratch() (0xFF byte memset, no-op when reconstruct-only)
+        if (!pool) return false;
+        pool->with(dev, s, n, no_cap, make, [] (const Buf& b) { std::memset(b.data(), 0xFF, b.size()); });
+        return true;
+    }
+};
+static bool refused(const std::function<void()>& f) { try { f(); } catch (const std::runtime_error&) { return true; } return false; }
+int main() {
+    const uintptr_t S0 = 0x1000, S1 = 0x2000;
+    const int dims[][2] = { { 128, 128 }, { 4096, 14336 }, { 14336, 4096 }, { 32768, 32768 } };
+    for (bool hip : { false, true })
+        for (const auto& d : dims) {   // 1: disjoint 256 B aligned parts of the sizes the kernels index
+            const ScratchLayout l = scratch_layout(d[0], d[1], hip);
+            const size_t R = XR_MAX_ROWS, in = d[0], out = d[1];
+            const size_t want[5] = { R * in * 4, hip ? 0 : R * in * 2, R * (in / 128) * 4, R * 4, XR_KSPLIT_MAX * R * out * 4 };
+            bool ok = l.off[0] == 0 && l.total % 256 == 0 && l.off[4] + l.bytes[4] <= l.total && l.total < l.off[4] + l.bytes[4] + 256;
+            for (int i = 0; i < 5; ++i)
+                ok = ok && l.bytes[i] == want[i] && l.off[i] % 256 == 0 && (i == 4 || (l.off[i] + l.bytes[i] <= l.off[i + 1] &&
+                                                                                       l.off[i + 1] < l.off[i] + l.bytes[i] + 256));
+            expect(ok, hip ? "hip layout" : "cuda layout", (double) in * 100000 + out);
+            std::printf("layout %s %zux%zu total=%zu\n", hip ? "hip" : "cuda", in, out, l.total);
+        }
+    {   // 2: two plans on one stream share one buffer of the larger size
+        const long a0 = allocs;
+        Plan A(0, S0, need(4096, 14336)), B(0, S0, need(14336, 4096));
+        expect(allocs - a0 == 1 && live == (long) need(4096, 14336) && A.serve(S0) && A.serve(S0) == B.serve(S0) && Pool::live_slots() == 1,
+               "two plans on one stream share one buffer", (double) live);
+        std::printf("4096x14336 + 14336x4096 on one stream: separate=%zu shared=%ld\n", need(4096, 14336) + need(14336, 4096), (long) live);
+    }
+    expect(live == 0 && Pool::live_slots() == 0, "the buffer and the pool entry die with the last plan", (double) live);
+    {   // 3: growth to the larger plan, never a shrink
+        const long a0 = allocs;
+        Plan A(0, S0, need(128, 128)), B(0, S0, need(4096, 14336));
+        expect(allocs - a0 == 2 && live == (long) need(4096, 14336) && A.serve(S0) == B.serve(S0), "growth to the larger plan", (double) live);
+        Plan C(0, S0, need(256, 256));
+        expect(allocs - a0 == 2 && live == (long) need(4096, 14336) && C.serve(S0) == B.serve(S0), "no shrink", (double) live);
+    }
+    {   // 4: (device, stream) isolation, including inside one Pool object for stream handle 0
+        const size_t n = need(128, 128);
+        Plan A(0, S0, n), B(0, S1, n), C(1, S0, n);
+        uint8_t *a = A.serve(S0), *b = B.serve(S1), *c = C.serve(S0);
+        expect(a && b && c && a != b && b != c && a != c && Pool::live_slots() == 3 && live == (long) (3 * n), "per (device, stream) buffers", (double) live);
+        Pool shared_pool; uint8_t *g1 = nullptr, *g0 = nullptr;
+        shared_pool.with(1, 0, n, no_cap, make, [&] (const Buf& x) { g1 = x.data(); });
+        expect(shared_pool.peek(0, 0).first == 0 && shared_pool.peek(1, 0).first == n, "held_ keyed by (device, stream)", (double) shared_pool.peek(0, 0).first);
+        shared_pool.with(0, 0, n, no_cap, make, [&] (const Buf& x) { g0 = x.data(); });
+        expect(g0 && g1 && g0 != g1 && shared_pool.peek(0, 0).second.data() == g0 && shared_pool.peek(1, 0).second.data() == g1,
+               "one Pool separates devices on stream 0", (double) Pool::live_slots());
+    }
+    {   // 5: release order
+        auto A = std::make_unique<Plan>(0, S0, need(128, 128));
+        auto B = std::make_unique<Plan>(0, S0, need(4096, 14336));
+        A.reset();
+        expect(live == (long) need(4096, 14336) && Pool::live_slots() == 1, "a live plan keeps the buffer", (double) live);
+        B.reset();
+        expect(live == 0 && Pool::live_slots() == 0, "the last plan frees the buffer and the entry", (double) live);
+    }
+    {   // 6: reconstruct-only plans allocate no scratch, refuse serve, and ignore poison
+        const long a0 = allocs;
+        const size_t n = need(128, 128);
+        const int64_t none[][2] = { { 9, 0 }, { 11, 0 }, { 13, 0 }, { 3, 8 }, { 5, 8 }, { 7, 8 }, { 3, 0 } };
+        const int64_t some[][2] = { { 9, 8 }, { 11, 1 }, { 13, XR_MAX_ROWS } };
+        for (const auto& c : none) {
+            Plan p(0, S0, n, c[0], c[1]);
+            expect(!p.has_scratch() && refused([&] { p.serve(S0); }) && !p.poison(S0) && p.peek(S0).first == 0,
+                   "reconstruct-only plan: no scratch, serve refused, poison no-op", (double) c[0] * 100 + c[1]);
+        }
+        expect(allocs == a0 && live == 0 && Pool::live_slots() == 0, "reconstruct-only plans allocate nothing", (double) allocs);
+        for (const auto& c : some) {
+            Plan p(0, S0, n, c[0], c[1]);
+            expect(p.has_scratch() && p.serve(S0) != nullptr, "serving plan: scratch allocated", (double) c[0] * 100 + c[1]);
+        }
+    }
+    {   // 7: capture allocates no device buffer and does not retain an undersized slot
+        Plan A(0, S0, need(128, 128));
+        const long a0 = allocs; uint8_t* before = A.serve(S0);
+        auto cap_on = [] () { return true; };
+        expect(refused([&] { A.serve(S1, true); }) && Pool::live_slots() == 1 && allocs == a0 && A.peek(S1).first == 0,
+               "capture on a stream without scratch refused", 0);
+        Pool big;
+        expect(refused([&] { big.with(0, S0, need(4096, 14336), cap_on, make, [] (const Buf&) {}); }) && A.serve(S0) == before &&
+               allocs == a0 && live == (long) need(128, 128) && big.peek(0, S0).first == 0,
+               "growth under capture refused, slot not retained", 0);
+        Pool same; uint8_t* got = nullptr;
+        same.with(0, S0, need(128, 128), cap_on, make, [&] (const Buf& b) { got = b.data(); });
+        expect(got == before && allocs == a0 && same.peek(0, S0).first == need(128, 128),
+               "capture on a reserved stream allocates no device buffer", 0);
+    }
+    {   // 8: a failed growth leaves the slot unchanged, unlocked, and not retained by the caller
+        Plan A(0, S0, need(128, 128));
+        uint8_t* before = A.serve(S0); const long l0 = live;
+        Pool big; bool threw = false;
+        oom = true;
+        try { big.with(0, S0, need(4096, 14336), no_cap, make, [] (const Buf&) {}); } catch (const std::bad_alloc&) { threw = true; }
+        oom = false;
+        expect(threw && A.serve(S0) == before && live == l0 && A.peek(S0).first == need(128, 128) && big.peek(0, S0).first == 0,
+               "failed growth: slot unchanged and not retained", 0);
+    }
+    {   // 9: 8 threads on shared and own streams; the slot lock keeps the users of one stream apart
+        std::atomic<int> bad{ 0 };
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 8; ++t)
+            ts.emplace_back([t, &bad, &dims] {
+                for (int i = 0; i < 100; ++i) {
+                    const auto& d = dims[(t + i) % 3];
+                    const uintptr_t s = (t & 1) ? 0x1000 : 0x3000 + (uintptr_t) t;
+                    Plan p(0, s, need(d[0], d[1]));
+                    p.pool->with(0, s, p.n, no_cap, make, [&] (const Buf& b) {
+                        if (b.size() < p.n) ++bad;
+                        b.data()[0] = (uint8_t) t;
+                        std::this_thread::yield();
+                        if (b.data()[0] != (uint8_t) t) ++bad;
+                    });
+                }
+            });
+        for (auto& th : ts) th.join();
+        expect(bad == 0 && live == 0 && Pool::live_slots() == 0, "8 threads: no interleave, no leak", (double) bad);
+    }
+    {   // 10: poison writes 0xFF into the shared buffer (NaN in every fp32 and fp16 lane)
+        const size_t n = need(128, 128);
+        Plan A(0, S0, n);
+        uint8_t* ptr = A.serve(S0);
+        expect(ptr[0] == 0 && ptr[n - 1] == 0 && A.poison(S0) && ptr[0] == 0xFF && ptr[n - 1] == 0xFF,
+               "poison fills shared buffer with 0xFF", ptr[0]);
+        float f; uint16_t h;
+        std::memcpy(&f, ptr, 4); std::memcpy(&h, ptr, 2);
+        expect(std::isnan(f) && ((h >> 10) & 0x1F) == 0x1F && (h & 0x3FF) != 0, "0xFF is NaN in fp32 and fp16", f);
+    }
+    {   // 11: re-entrant peek during alloc and during old/unused buffer free does not deadlock
+        const size_t sm = need(128, 128), md = need(256, 256), lg = need(4096, 14336);
+        Plan A(0, S0, sm);
+        size_t seen_in_alloc = 0, seen_in_free = 0; int free_calls = 0;
+        on_free_hook = [&] (size_t freed_n) {
+            if (freed_n == sm || freed_n == md) { seen_in_free = A.peek(S0).first; ++free_calls; }
+        };
+        Pool B;
+        B.with(0, S0, lg, no_cap, [&] (size_t n) {
+            seen_in_alloc = A.peek(S0).first;
+            expect(B.peek(0, S0).first == 0, "caller not in held_ during alloc", 0);
+            return make(n);
+        }, [] (const Buf&) {});
+        expect(seen_in_alloc == sm && seen_in_free == lg && free_calls == 1 && A.peek(S0).first == lg && B.peek(0, S0).first == lg,
+               "re-entrant peek during alloc and old-buffer free succeeds", (double) free_calls);
+        on_free_hook = nullptr;
+    }
+    {   // 12: re-entrant growth race keeps larger buffer and discards smaller spare outside the lock
+        const size_t sm = need(128, 128), md = need(256, 256), lg = need(4096, 14336);
+        Plan A(0, S0, sm);
+        size_t used_n = 0, freed_seen = 0; int free_md = 0;
+        on_free_hook = [&] (size_t freed_n) { if (freed_n == md) { freed_seen = A.peek(S0).first; ++free_md; } };
+        Pool B, C;
+        B.with(0, S0, md, no_cap, [&] (size_t n) {
+            C.with(0, S0, lg, no_cap, make, [] (const Buf&) {});
+            return make(n);
+        }, [&] (const Buf& b) { used_n = b.size(); });
+        expect(used_n == lg && A.peek(S0).first == lg && free_md == 1 && freed_seen == lg && live == (long) lg,
+               "re-entrant growth race retains larger buffer and frees spare unlocked", (double) free_md);
+        on_free_hook = nullptr;
+    }
+    {   // 13: stream entering capture mid-alloc refuses publish and does not retain or leak
+        const size_t sm = need(128, 128), lg = need(4096, 14336);
+        Plan A(0, S0, sm);
+        bool cap = false; int free_lg = 0;
+        on_free_hook = [&] (size_t freed_n) { if (freed_n == lg) { (void) A.peek(S0); ++free_lg; } };
+        Pool B;
+        const bool threw = refused([&] {
+            B.with(0, S0, lg, [&] () { return cap; }, [&] (size_t n) { cap = true; return make(n); }, [] (const Buf&) {});
+        });
+        expect(threw && A.peek(S0).first == sm && B.peek(0, S0).first == 0 && free_lg == 1 && live == (long) sm,
+               "capture transition mid-alloc refused without publish or leak", (double) free_lg);
+        on_free_hook = nullptr;
+    }
+    {   // 14: per-thread default stream sentinel (0x2) is detected
+        auto as_s = [] (uintptr_t v) { return reinterpret_cast<cudaStream_t>(v); };
+        expect(!is_per_thread_stream(as_s(0x0)) && !is_per_thread_stream(as_s(0x1)) &&
+               is_per_thread_stream(as_s(0x2)) && !is_per_thread_stream(as_s(0x1000)),
+               "per-thread stream sentinel 0x2 refused", (double) XR_HIP);
+    }
+    expect(live == 0 && Pool::live_slots() == 0, "all buffers and slots freed at exit", (double) live);
+    return done("ISSUE9");
+}
+'''
+
 HARNESS_7_C = PRE + r'''
 namespace at { struct Tensor { int id = 0; }; }
 namespace c10 { template <class T> using optional = std::optional<T>; }
@@ -253,6 +546,7 @@ def main() -> int:
     rd = lambda rel: (root / rel).read_text(encoding="utf-8")
     O3, OFAST = ["-O3", "-Wall", "-Wextra", "-Werror"], ["-Ofast", "-w"]
     host, bc = rd("csrc/optionb/optionb_moe_host.cu"), rd("csrc/bindings.cpp")
+    xr, dev = rd("csrc/ext_rates/ext_rates_host.cu"), rd("csrc/ext_rates/ext_rates_dev.cuh")
     vendor = rd("csrc/vendor/exllamav3_ext/quant/reconstruct.cu")
     results, named, unbound = {}, {}, []
     with tempfile.TemporaryDirectory() as tdir:
@@ -282,6 +576,22 @@ def main() -> int:
         run("issue7_plan", lambda: HARNESS_7_PLAN.replace("@GUARD@", lines_between(
             host, "const double f32_max", "act_limit2 must be finite", rel)), O3)
 
+        coop = rd("csrc/vendor/exllamav3_ext/quant/exl3_moe_coop.cuh")
+        for sym, val in (("MOE_COOP_ACT_SILU", 0), ("MOE_COOP_ACT_RELU2", 2), ("MOE_COOP_ACT_SOFTCAP", 4)):
+            assert re.search(rf"^#define\s+{sym}\s+{val}\b", coop, re.M), f"{sym} != {val} in exl3_moe_coop.cuh"
+        run("issue12", lambda: HARNESS_12.replace("@GUARD@", lines_between(host, "const double f32_max", "swiglu_softcap needs", rel)), O3)
+
+        xrel = "csrc/ext_rates/ext_rates_host.cu"
+        consts = lambda: lines_between(dev, "constexpr int XR_MAX_ROWS", "constexpr int XR_KSPLIT_MAX", "csrc/ext_rates/ext_rates_dev.cuh")
+        run("issue9_max_rows", lambda: HARNESS_9_MAX_ROWS.replace("@CONSTS@", consts()).replace(
+            "@CHECK@", lines_between(xr, "TORCH_CHECK(max_rows >=", "max_rows must be in", xrel)), O3)
+        h9 = lambda: (HARNESS_9.replace("@CONSTS@", consts()).replace(
+            "@SERVING_K2@", lines_between(xr, "bool ext_rates_is_serving_k2(", "bool ext_rates_is_serving_k2(", xrel)).replace(
+            "@SCRATCH@", lines_between(xr, "// ---- serving scratch", "// ---- end of serving scratch", xrel)).replace(
+            "@PER_THREAD@", lines_between(xr, "// ---- per-thread stream guard", "// ---- end of per-thread stream guard", xrel)))
+        run("issue9_scratch", h9, O3 + ["-pthread"])
+        run("issue9_scratch_hip", h9, O3 + ["-pthread", "-DXR_HIP=1"])
+
         headers = re.sub(r"//[^\n]*", "", "\n".join(rd(f"csrc/vendor/exllamav3_ext/{h}") for h in HEADERS))
         stubs, probes = [], []
         for fn, want in FINITE_ROSTER.items():
@@ -302,6 +612,7 @@ def main() -> int:
 
     ok = (results["issue6"][0] == 0 and control_failed_at_runtime("issue6_control_32bit_max", "ISSUE6")
           and results["issue1"][0] == 0 and results["issue7_plan"][0] == 0 and results["issue7_C"][0] == 0
+          and all(results[k][0] == 0 for k in ("issue12", "issue9_max_rows", "issue9_scratch", "issue9_scratch_hip"))
           and control_failed_at_runtime("issue7_C_ofast_control", "ISSUE7_C") and not unbound)
     print("issue7 float arguments checked:", named)
     print("issue7 named arguments:", sum(len(v) for v in FINITE_ROSTER.values()), "in", len(FINITE_ROSTER), "_C entrypoints")

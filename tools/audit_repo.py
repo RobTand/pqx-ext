@@ -306,6 +306,14 @@ def _():
     hc = read("csrc/optionb/optionb_moe_host.cu")
     assert "#include <cmath>" in hc and hc.index("std::isfinite(act_limit2)") < hc.index("act_limit_ = (float) act_limit;"), (
         "OptionBMoePlan: act_limit and act_limit2 finite checks before the fp32 cast")
+    assert "act_limit_ >= f32_min && act_limit2_ >= f32_min" in hc, "OptionBMoePlan: swiglu_softcap limits checked in fp32 (#12)"
+    xh = read("csrc/ext_rates/ext_rates_host.cu")
+    assert "max_rows >= 0 && max_rows <= XR_MAX_ROWS" in xh and "std::map<Key, std::weak_ptr<Slot>>" in xh and (
+        "std::map<Key, std::shared_ptr<Slot>> held_" in xh and "is_per_thread_stream(" in xh and
+        "hipStreamPerThread" in xh and "cudaStreamPerThread" in xh and "cudaMemsetAsync(" in xh and
+        "xh_" not in read("csrc/ext_rates/ext_rates_plan.h")), "ExtRatesPlan: reconstruct-only plans and a guarded weak-reference scratch pool (#9)"
+    ps = xh[xh.index("ExtRatesPlan::poison_scratch()"):xh.index("ExtRatesPlan::info()")]
+    assert "check_prepared();" in ps and "CUDAGuard guard(device_);" in ps and "fill_(" not in ps, "ExtRatesPlan::poison_scratch guards (#9)"
     return "reconstruct_slice guards, OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present"
 
 

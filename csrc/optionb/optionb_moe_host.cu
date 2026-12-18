@@ -105,8 +105,10 @@ OptionBMoePlan::OptionBMoePlan
     act_limit2_ = (float) act_limit2;
     TORCH_CHECK(gated || act_ == MOE_COOP_ACT_RELU2,
                 "OptionBMoePlan: gateless experts require act='relu2'");
-    TORCH_CHECK(act_ != MOE_COOP_ACT_SOFTCAP || (act_limit > 0.0 && act_limit2 > 0.0),
-                "OptionBMoePlan: swiglu_softcap needs act_limit > 0 and act_limit2 > 0");
+    // act_softcap_swiglu divides by both limits in fp32, and the kernels flush subnormals to 0 (issue #12)
+    const float f32_min = std::numeric_limits<float>::min();
+    TORCH_CHECK(act_ != MOE_COOP_ACT_SOFTCAP || (act_limit_ >= f32_min && act_limit2_ >= f32_min), "OptionBMoePlan: "
+                "swiglu_softcap needs act_limit and act_limit2 >= FLT_MIN in fp32 (got ", act_limit_, ", ", act_limit2_, ")");
     gated_ = gated;
 
     // Pointer tables: contiguous int64 [E] on this device (matching upstream MultiLinear ABI).
