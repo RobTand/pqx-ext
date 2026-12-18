@@ -251,6 +251,32 @@ def _():
     return {"launch_sites": sites}
 
 
+# hipify rewrites std::max( and std::min( in a .cu or .cuh file to HIP's int-only global ones (issue #6). Own sources use
+# imax / imin or a comparison: no std or global max / min at all, only numeric_limits<T>::max() / min().
+MINMAX = re.compile(r"::\s*(?:max|min)\b")
+LIMITS = re.compile(r"numeric_limits\s*<[^<>]*>\s*::\s*(?:max|min)\b")
+
+
+def minmax_hits(text: str) -> list:
+    stripped = re.sub(r"//[^\n]*", "", text)
+    cleaned = LIMITS.sub(lambda m: "\n" * m.group(0).count("\n"), stripped)
+    return [cleaned.count("\n", 0, m.start()) + 1 for m in MINMAX.finditer(cleaned)]
+
+
+@check("04b_hipify_minmax")
+def _():
+    for bad in ("hi = std::max(hi, r.hi);", "x = ::min(a, b);", "std :: max<size_t>(a, b)", "std::min({ a, b })",
+                "::max (a, b)", "std::\nmax(a, b)"):
+        assert minmax_hits(bad), bad
+    for ok in ("std::numeric_limits<uintptr_t>::max() - lo", "numeric_limits<float>::min()", "imax(a, b)", "min(k_end, ks0 + 1)",
+               "fmaxf(a, b)", "// std::max(a, b)", "s.max_k2", "std::maximum"):
+        assert not minmax_hits(ok), ok
+    files = [rel for rel in own_csrc() if rel.endswith((".cu", ".cuh"))]   # the files whose std max / min hipify rewrites
+    hits = [f"{rel}:{ln}" for rel in files for ln in minmax_hits(read(rel))]
+    assert not hits, f"std or global max/min in a hipified own source (use imax / imin or a comparison): {hits}"
+    return {"files": len(files), "controls": 14}
+
+
 @check("05_bindings_and_plans")
 def _():
     bc = read("csrc/bindings.cpp")
@@ -272,6 +298,14 @@ def _():
         t = read(f)
         assert f'm.def("info"' in t and f'd["module"] = "{mod}"' in t and mma in t and 'd["stage_bufs"]' in t and 'd["is_hip"]' in t, f
     assert "HAS_INT8_PREFILL" in bc
+    assert bc.count("<= kIntMax + 1,") == 2, "reconstruct_slice index counts: a count of 2^31 fits (issue #1)"
+    assert "TORCH_CHECK(std::isfinite(v)," in bc and "Fn(std::forward<A>(a)...);" in bc, "finite_args<> wrapper"
+    for fn in ("exl3_moe", "exl3_moe_coop", "had_r_128", "had_r_128_batch", "had_r_128_quant_int8",   # issue #7
+               "act_mul_had_r_128_quant_int8", "had_r_128_dequant_int32", "igemm_had_dequant"):
+        assert f'm.def("{fn}", &finite_args<&{fn}>::call, "{fn}");' in bc, f"_C.{fn} not bound through finite_args<>"
+    hc = read("csrc/optionb/optionb_moe_host.cu")
+    assert "#include <cmath>" in hc and hc.index("std::isfinite(act_limit2)") < hc.index("act_limit_ = (float) act_limit;"), (
+        "OptionBMoePlan: act_limit and act_limit2 finite checks before the fp32 cast")
     return "reconstruct_slice guards, OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present"
 
 

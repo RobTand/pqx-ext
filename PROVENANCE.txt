@@ -14,23 +14,25 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
   csrc/optionb/        Option B mixed-K MoE decode (MIT; adapted from exl3_moe_coop*, each derived file carries the
                        notice), from the Option B ROCm port; builds as pqx_ext._optionb on CUDA and ROCm.
                        Changes in 0.2.0: pqx_compat.cuh include; split_concurrent fit check sized by the largest
-                       K <= 4 rate; warpSize == 32 check on HIP; MixedRateMoEPlan alias; module info().
+                       K <= 4 rate; warpSize == 32 check on HIP; MixedRateMoEPlan alias; module info(); finite
+                       act_limit and act_limit2; host max/min that hipify cannot narrow to int.
   csrc/ext_rates/      extended half rates (MIT; adapted from exllamav3 dq, codebook, coop and reconstruct code),
                        from the extended-rates ROCm port; builds as pqx_ext._ext_rates on CUDA and ROCm.
-  csrc/bindings.cpp    adds reconstruct_slice (as exllamav3 bindings.cpp) and module info().
+  csrc/bindings.cpp    adds reconstruct_slice (as exllamav3 bindings.cpp), module info(), and finite_args<>, which refuses
+                       a non-finite float argument of eight vendored entrypoints before they run.
 
 sha256  path
-3143b87de8acbf3979233f88381be6421774acd9df8e2d19d66b1797dce19ffc  csrc/bindings.cpp
+dd2d54adc7f640a8e208f949ce2b8bd8b81bfd4ceb8cf02adf9ddc05ac4056b7  csrc/bindings.cpp
 7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646  csrc/ext_rates/ext_rates_bind.cpp
 4265c08cde6ede7aeec6a1df887cd02acd154da200fc3202aa9061c09e54ebb8  csrc/ext_rates/ext_rates_dev.cuh
-4cfa8341d9a76740718cf12063c9f42f571ce05410493b0a468dce359394145d  csrc/ext_rates/ext_rates_host.cu
+66e74e386fdbe32c5d08df475c86d77b2670580dc3b52d0870d802ff1b41d96a  csrc/ext_rates/ext_rates_host.cu
 00acd2922bcd87b6b6eae79980df90cbca2df58b1fe94c33176beb95b76a5793  csrc/ext_rates/ext_rates_plan.h
 01af22bf9a5db61093e7cc251bda4eec0ea3a6bfce7d3b7a3305f1c55a9946be  csrc/optionb/optionb_dp4a_dev.cuh
 450e5447132eda6e56c5c60b9c77751159b61f66a1745881ba1ae20e4de31523  csrc/optionb/optionb_moe_bind.cpp
 f0d0be9f8dc70a409df130c912bb6d2e49a9018485103c4f9ee58b44d2466719  csrc/optionb/optionb_moe_dev.cuh
 26325cf2c6879e33e8c24b93f0eda85d3f1e94b9f8486c667cb2af8f573ceb68  csrc/optionb/optionb_moe_dp4a_a.cu
 d67cf437efbf110eb8a0872d163965ae2b71901711b5c3ce4f6e878fe4eb57d3  csrc/optionb/optionb_moe_dp4a_b.cu
-6004b2c077ba13ad8cd0d0b4d9180452ec6b2c230bb1825a3ba09b798ae3a08e  csrc/optionb/optionb_moe_host.cu
+ebe9b9074bb1a8d0ddf61344f6073592c767eabbc376209d472de68717466efd  csrc/optionb/optionb_moe_host.cu
 21b352754af9c85a819d30a2eaa1572190993a688f9e262e6ae367e670c7afe3  csrc/optionb/optionb_moe_mma_a.cu
 bde408076ac50c9c91a395e86e21dade8272728ea0a023d68a908575af1e182d  csrc/optionb/optionb_moe_mma_b.cu
 ee593a0385ac41d3eceb3f73c8c5bbdd891033ac154f38fbb010de0d100dca1f  csrc/optionb/optionb_moe_params.cuh

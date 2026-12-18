@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
+#include <utility>
 
 #include "hgemm.cuh"
 #include "ngram.cuh"
@@ -85,9 +87,10 @@ static void pqx_reconstruct_slice(
         reconstruct_slice(std::move(unpacked), std::move(packed), K_, mcg, mul1, n_offset);
         return;
     }
-    TORCH_CHECK(rows * packed_cols * packed_size <= kIntMax,
+    // The kernel's largest signed 32-bit offset is count - 1, so a count of exactly 2^31 still fits (issue #1).
+    TORCH_CHECK(rows * packed_cols * packed_size <= kIntMax + 1,
                 "reconstruct_slice: packed.numel() exceeds signed 32-bit kernel index limit");
-    TORCH_CHECK(rows * 2 * unpacked_cols <= kIntMax,
+    TORCH_CHECK(rows * 2 * unpacked_cols <= kIntMax + 1,
                 "reconstruct_slice: unpacked int4 element count exceeds signed 32-bit kernel index limit");
     auto check_buf = [] (const at::Tensor& t, const char* name, size_t& out_bytes) -> uintptr_t
     {
@@ -120,6 +123,26 @@ static void pqx_reconstruct_slice(
     reconstruct_slice(std::move(unpacked), std::move(packed), K_, mcg, mul1, n_offset);
 }
 
+// finite_args<&fn>::call has the signature of the vendored entrypoint fn and refuses a non-finite float argument
+// before fn runs: the kernels take activation limits and scales unchecked (issue #7).
+template <auto Fn> struct finite_args;
+template <class... A, void (*Fn)(A...)>
+struct finite_args<Fn>
+{
+    static void call(A... a)
+    {
+        int i = 0;
+        auto check = [&i] (const auto& v)
+        {
+            ++i;
+            if constexpr (std::is_same_v<std::decay_t<decltype(v)>, float>)
+                TORCH_CHECK(std::isfinite(v), "pqx_ext._C: float argument ", i, " must be finite (got ", v, ")");
+        };
+        (check(a), ...);
+        Fn(std::forward<A>(a)...);
+    }
+};
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.attr("HAS_INT8_PREFILL") = true;   // reconstruct_int8_slice, had_r_128_quant_int8, igemm_recon, igemm_had_dequant, had_r_128_dequant_int32
@@ -132,21 +155,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("reconstruct_slice", &pqx_reconstruct_slice, "reconstruct_slice");
     m.def("reconstruct_had_slice", &reconstruct_had_slice, "reconstruct_had_slice");
     m.def("igemm_recon", &igemm_recon, "igemm_recon");
-    m.def("igemm_had_dequant", &igemm_had_dequant, "igemm_had_dequant");
+    m.def("igemm_had_dequant", &finite_args<&igemm_had_dequant>::call, "igemm_had_dequant");
     m.def("reconstruct_int8_slice", &reconstruct_int8_slice, "reconstruct_int8_slice");
-    m.def("had_r_128", &had_r_128, "had_r_128");
-    m.def("had_r_128_batch", &had_r_128_batch, "had_r_128_batch");
-    m.def("had_r_128_quant_int8", &had_r_128_quant_int8, "had_r_128_quant_int8");
-    m.def("act_mul_had_r_128_quant_int8", &act_mul_had_r_128_quant_int8, "act_mul_had_r_128_quant_int8");
-    m.def("had_r_128_dequant_int32", &had_r_128_dequant_int32, "had_r_128_dequant_int32");
+    m.def("had_r_128", &finite_args<&had_r_128>::call, "had_r_128");
+    m.def("had_r_128_batch", &finite_args<&had_r_128_batch>::call, "had_r_128_batch");
+    m.def("had_r_128_quant_int8", &finite_args<&had_r_128_quant_int8>::call, "had_r_128_quant_int8");
+    m.def("act_mul_had_r_128_quant_int8", &finite_args<&act_mul_had_r_128_quant_int8>::call, "act_mul_had_r_128_quant_int8");
+    m.def("had_r_128_dequant_int32", &finite_args<&had_r_128_dequant_int32>::call, "had_r_128_dequant_int32");
     m.def("g_get_cc", &g_get_cc, "g_get_cc");
     m.def("g_get_num_sms", &g_get_num_sms, "g_get_num_sms");
 
     // Uniform-K MoE (exl3_moe prefill, exl3_moe_coop decode)
     m.def("exl3_moe_max_concurrency", &exl3_moe_max_concurrency, "exl3_moe_max_concurrency");
-    m.def("exl3_moe", &exl3_moe, "exl3_moe");
+    m.def("exl3_moe", &finite_args<&exl3_moe>::call, "exl3_moe");
     m.def("exl3_moe_gather", &exl3_moe_gather, "exl3_moe_gather");
-    m.def("exl3_moe_coop", &exl3_moe_coop, "exl3_moe_coop");
+    m.def("exl3_moe_coop", &finite_args<&exl3_moe_coop>::call, "exl3_moe_coop");
 
     // mul1_ring embeddings and the ngram embedding sidecar
     m.def("ngram_hash_cpu", &ngram_hash_cpu, "ngram_hash_cpu");
