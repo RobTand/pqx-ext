@@ -347,7 +347,8 @@ def _():
     assert ns["rocm_arches"]("gfx1201,gfx1151") == "gfx1201;gfx1151"
     for need in ("-DUSE_ROCM=1", "--offload-compress", "-DPQX_FORCE_PORTABLE_BITOPS=1", "-Xptxas=--register-usage-level=10",
                  "v >= (12, 2)", "-DOPTB_L2_EVICT_FIRST=1", "build\" / \"hip_src", "include_dirs=inc.copy()",
-                 '"C": {"cxx": ["-O3"]', "PQX_EXT_MODULES subset is only allowed with build_ext", '"sdist"', '"bdist_wheel"'):
+                 '"C": {"cxx": ["-O3"]', "PQX_EXT_MODULES subset is only allowed with build_ext", '"sdist"', 'commands != ["build_ext"]',
+                 "-ffile-prefix-map=", "depends=header_closure(", "def main(argv=None):", 'if __name__ == "__main__":'):
         assert need in src, need
     assert "-Ofast" not in src and "-ffinite-math-only" not in src, "host fast-math breaks the isfinite guard"
     py = read("pyproject.toml")
@@ -356,6 +357,11 @@ def _():
     for need in ("graft csrc", "prune scripts", "prune runs", "prune build", "global-exclude *_hip.* *.hip hip_* __pycache__ *.py[co]"):
         assert need in mi, need
     assert "tools" not in mi and ".github" not in mi
+    top_imports = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    assert not any(
+        (isinstance(n, ast.Import) and any(a.name == "torch" or a.name.startswith("torch.") for a in n.names))
+        or (isinstance(n, ast.ImportFrom) and (n.module == "torch" or (n.module or "").startswith("torch.")))
+        for n in top_imports), "setup.py imports torch at module level"
     return "setup.py imports no exllamav3; PQX_EXT_MODULES and PYTORCH_ROCM_ARCH refuse bad values"
 
 
