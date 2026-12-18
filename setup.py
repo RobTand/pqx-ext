@@ -1,28 +1,39 @@
 """Build pqx_ext._C, pqx_ext._optionb and pqx_ext._ext_rates from the sources in manifest.json, on CUDA and on ROCm.
-setup.py imports torch: build against the installed torch with `pip install --no-build-isolation .`.
+A command that builds an extension imports torch: build against the installed torch with
+`pip install --no-build-isolation .`. sdist, egg_info, dist_info, check, clean and the display options (--version,
+--help, ...) import no torch and run no nvcc.
 CUDA: TORCH_CUDA_ARCH_LIST overrides the default list 8.0;8.6;8.9;9.0, plus 10.0;12.0 from nvcc 12.8 and 12.1a
 from nvcc 12.9 (nvcc 12.8 cannot build sm_121a). OPTB_L2_EVICT_FIRST=1 selects cp.async with L2::evict_first in
 the Option B stage. ROCm: PYTORCH_ROCM_ARCH (default gfx1201;gfx1151; wave32 RDNA gfx10-gfx12 only), hipcc; the
-sources are staged in build/hip_src so hipify never writes into csrc/. PQX_FORCE_PORTABLE_BITOPS=1 (ROCm) selects
-the exact integer forms of csrc/pqx_compat.cuh in place of the AMD builtins.
+sources are staged in build/hip_src so hipify never writes into csrc/. Each ROCm module depends on its staged header
+closure, and a staged change touches every source that includes it, because Ninja has no ROCm depfile.
+PQX_FORCE_PORTABLE_BITOPS=1 (ROCm) selects the exact integer forms of csrc/pqx_compat.cuh in place of the AMD builtins.
+Host and device objects get -ffile-prefix-map for the source tree (/pqx-src) and the Python, torch and toolkit
+prefixes (/pqx-dep-N); the link drops run-time search paths into those prefixes (e.g. from the LDSHARED of a
+conda-built Python).
 PQX_EXT_MODULES: comma-separated subset of C,optionb,ext_rates (default: all three).
 PQX_EXT_COMPRESS=0 stores device code uncompressed."""
+import contextlib
 import importlib.util
+import io
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 from setuptools import setup
-from torch import version as torch_version
-from torch.utils import cpp_extension
 
 ROOT = Path(__file__).resolve().parent
 M = json.loads((ROOT / "manifest.json").read_text())
 MODULES = ("C", "optionb", "ext_rates")
+_META_CMDS = frozenset({"sdist", "egg_info", "dist_info", "check", "clean"})
+_SYSTEM = re.compile(r"/(usr|lib|lib64|etc|bin|sbin|opt/(rocm|cuda)[^/]*)(/.*)?|/(opt)?")
+INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.M)
 
 
 def selected_modules(value: str) -> list:
@@ -41,6 +52,26 @@ def rocm_arches(value: str) -> str:
     return ";".join(arches)
 
 
+def parse_commands(argv: list):
+    """The setup.py commands of argv, parsed with their options by setuptools (so `sdist -d build_ext` is one
+    command). [] means display options only or an argv that setuptools itself will reject (no torch import)."""
+    from setuptools.dist import Distribution
+    dist, level = Distribution({"script_name": "setup.py", "script_args": list(argv)}), logging.getLogger().level
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            if not dist.parse_command_line():
+                return []
+    except (Exception, SystemExit):
+        return []
+    finally:
+        logging.getLogger().setLevel(level)
+    return dist.commands
+
+
+def needs_extensions(commands) -> bool:
+    return bool(commands) and not set(commands) <= _META_CMDS
+
+
 def use_rocm_sdk_devel(cpp) -> str:
     """Point torch at a ROCm tree that has the library headers its CUDAContext needs (hipblas/hipblas.h): the
     _rocm_sdk_devel wheel when torch's own ROCM_HOME lacks them. An explicit ROCM_HOME/ROCM_PATH is left alone."""
@@ -56,69 +87,239 @@ def use_rocm_sdk_devel(cpp) -> str:
     return f"unresolved: {cpp.ROCM_HOME}"
 
 
-def stage_hip_sources(dst: Path) -> None:
-    """Mirror csrc/ into dst: write a file only when its bytes differ (unchanged files keep their mtimes, so a
-    resumed Ninja build recompiles nothing), and delete mirrored files that left csrc/. hipify output
-    (*_hip.*, *.hip, hip_*) beside the mirror is kept."""
-    src = ROOT / "csrc"
+def hip_name(rel: Path) -> Path:
+    """The path that hipify_python (PyTorch extension mode) writes for rel."""
+    sub = lambda s: s.replace("cuda", "hip").replace("CUDA", "HIP").replace("THC", "THH")
+    stem, ext = os.path.splitext(rel.name)
+    ext = ".hip" if ext == ".cu" else ext
+    parent, stem2 = sub(rel.parent.as_posix()), sub(stem)
+    if parent == rel.parent.as_posix() and stem2 + ext == rel.name:
+        stem2 += "_hip"
+    return Path(parent) / (stem2 + ext)
+
+
+def stage_hip_sources(dst: Path, src: Path | None = None) -> set:
+    """Mirror src (default csrc/) into dst: write a file only when its bytes differ (unchanged files keep their
+    mtimes; written files get a current mtime so a revert is still newer than prior objects), and delete every other
+    file except the hipify output of an unchanged file. Returns the relative paths that were written or deleted."""
+    src = src or ROOT / "csrc"
     want = {p.relative_to(src) for p in src.rglob("*") if p.is_file()}
-    for rel in want:
-        s, d = src / rel, dst / rel
-        if not d.is_file() or d.read_bytes() != s.read_bytes():
-            d.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(s, d)
-    hipified = re.compile(r"(_hip\.|\.hip$|^hip_)")
-    for d in [p for p in dst.rglob("*") if p.is_file()]:
-        rel = d.relative_to(dst)
-        if rel not in want and not hipified.search(rel.name):
-            d.unlink()
+    changed = {r for r in want if not (dst / r).is_file() or (dst / r).read_bytes() != (src / r).read_bytes()}
+    for r in changed:
+        (dst / r).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src / r, dst / r)
+    keep = want | {hip_name(r) for r in want - changed}
+    gone = {p.relative_to(dst) for p in dst.rglob("*") if p.is_file()} - keep if dst.is_dir() else set()
+    for r in gone:
+        (dst / r).unlink()
+    return changed | gone
 
 
-hip = bool(torch_version.hip)
-compress = os.environ.get("PQX_EXT_COMPRESS", "1") != "0"
-modules = selected_modules(os.environ.get("PQX_EXT_MODULES", ",".join(MODULES)))
-_PACK_CMDS = frozenset({"build", "build_py", "install", "install_lib", "bdist", "bdist_wheel", "bdist_egg",
-                        "sdist", "develop", "editable_wheel"})
-if len(modules) < len(MODULES) and (
-    "build_ext" not in sys.argv[1:] or any(a in _PACK_CMDS for a in sys.argv[1:])
-):
-    raise SystemExit("PQX_EXT_MODULES subset is only allowed with build_ext")
-ext = cpp_extension.CUDAExtension
+def header_closure(sources, base: Path, include_dirs, force_includes=()) -> list:
+    """The local headers (under base) that sources include (quoted or angle-bracket), transitively, plus
+    force_includes and theirs, as paths relative to setup.py. Includes that resolve outside base are ignored."""
+    top, todo, seen = base.resolve(), [base / f for f in (*force_includes, *sources)], set()
+    while todo:
+        f = todo.pop().resolve()
+        if f in seen or not f.is_relative_to(top) or not f.is_file():
+            continue
+        seen.add(f)
+        for quoted, angled in INCLUDE.findall(f.read_text(errors="replace")):
+            inc = quoted or angled
+            search = ([f.parent / inc] if quoted else []) + [base / d / inc for d in include_dirs]
+            todo += [c for c in search if c.is_file()][:1]
+    return sorted(os.path.relpath(f, ROOT) for f in seen - {(base / s).resolve() for s in sources})
 
-if hip:
-    print("pqx_ext: ROCm tree", use_rocm_sdk_devel(cpp_extension))
-    os.environ["PYTORCH_ROCM_ARCH"] = rocm_arches(os.environ.get("PYTORCH_ROCM_ARCH", "gfx1201;gfx1151"))
-    base = ROOT / "build" / "hip_src"
-    stage_hip_sources(base / "csrc")
-    rel = lambda p: os.path.relpath(base / p, ROOT)     # setuptools wants sources relative to setup.py
-    force = ["-include", str(base / M["rocm_force_include"]), "-I" + str(base / M["rocm_include_dir"]), "-DUSE_ROCM=1"]
-    force += ["-DPQX_FORCE_PORTABLE_BITOPS=1"] if os.environ.get("PQX_FORCE_PORTABLE_BITOPS") == "1" else []
-    dev = ["-O3", "-Wno-register", "-DHIPBLAS_USE_HIP_HALF", "-fgpu-flush-denormals-to-zero"] + force
-    dev += ["--offload-compress"] if compress else []
-    inc = [str(base / d) for d in M["include_dirs"]]
-    args = {"cxx": ["-O3"] + force, "nvcc": dev}
-    srcs = {"C": M["sources"]["rocm"], "optionb": M["sources"]["optionb"], "ext_rates": M["sources"]["ext_rates"]}
-    built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]], include_dirs=inc.copy(), extra_compile_args=args,
-                    libraries=["hipblas"] if m == "C" else []) for m in modules}
-else:
-    nvcc = subprocess.run([os.path.join(cpp_extension.CUDA_HOME, "bin", "nvcc"), "--version"],
-                          capture_output=True, text=True, check=True).stdout
-    v = tuple(map(int, re.search(r"release (\d+)\.(\d+)", nvcc).groups()))
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", ";".join(
-        ["8.0", "8.6", "8.9", "9.0"] + (["10.0", "12.0"] if v >= (12, 8) else []) + (["12.1a"] if v >= (12, 9) else [])))
-    inc = [str(ROOT / d) for d in M["include_dirs"]]
-    dev = ["-O3", "--use_fast_math", "-Xcudafe", "--diag_suppress=177", "-Xcudafe", "--diag_suppress=20012"]
-    dev += ["--compress-mode=size"] if compress and v >= (12, 8) else []
-    # Option B and the extended rates keep the flags of their standalone builds: a ptxas report per object, and
-    # (Option B) register-usage level 10 so the dp4a kernels keep their 79-80 registers and do not spill.
-    hidden = ["-Xptxas=-v", "-Xcompiler", "-fvisibility=hidden"]
-    reglvl = ["-Xptxas=--register-usage-level=10"] if v >= (12, 2) else []
-    optb = dev + hidden + reglvl
-    optb += ["-DOPTB_L2_EVICT_FIRST=1"] if os.environ.get("OPTB_L2_EVICT_FIRST") == "1" else []
-    args = {"C": {"cxx": ["-O3"], "nvcc": dev},
-            "optionb": {"cxx": ["-O3", "-fvisibility=hidden"], "nvcc": optb},
-            "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"], "nvcc": dev + hidden + reglvl}}
-    srcs = {"C": M["sources"]["cuda"], "optionb": M["sources"]["optionb"], "ext_rates": M["sources"]["ext_rates"]}
-    built = {m: ext(f"pqx_ext._{m}", srcs[m], include_dirs=inc.copy(), extra_compile_args=args[m]) for m in modules}
 
-setup(ext_modules=list(built.values()), cmdclass={"build_ext": cpp_extension.BuildExtension})
+def host_prefixes(cpp, torch_dir: str) -> list:
+    """Build-host directories that reach compiled objects: Python, torch, the toolkits and the include paths."""
+    paths = [sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix, torch_dir]
+    paths += [sysconfig.get_path(k) for k in ("include", "platinclude", "stdlib", "purelib", "platlib")]
+    paths += [os.environ.get(k) for k in ("ROCM_HOME", "ROCM_PATH", "CUDA_HOME", "CUDA_PATH", "CUDA_INC_PATH", "CUDNN_HOME")]
+    paths += [getattr(cpp, k, None) for k in ("ROCM_HOME", "CUDA_HOME", "CUDNN_HOME")]
+    return paths + sum((os.environ.get(k, "").split(os.pathsep) for k in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH")), [])
+
+
+def prefix_map(root, paths) -> list:
+    """(old, new) prefix pairs, shortest old first: root (raw and resolved) -> /pqx-src, every other absolute
+    non-system path -> /pqx-dep-N. GCC and Clang apply the last matching map, so a longer prefix wins."""
+    ok = lambda p: bool(p) and os.path.isabs(p) and not re.search(r"[=,\s\x00]", p)
+    roots = dict.fromkeys(
+        q for q in (f(str(root)) for f in (os.path.abspath, os.path.realpath)) if ok(q) and not _SYSTEM.fullmatch(q))
+    deps = {
+        q for p in paths if ok(p) for q in (os.path.abspath(p), os.path.realpath(p))
+        if ok(q) and not _SYSTEM.fullmatch(q) and q not in roots}
+    deps = sorted(deps)
+    deps = [p for p in deps if not any(p.startswith(q + "/") for q in deps)]
+    pairs = [(r, "/pqx-src") for r in roots] + [(p, f"/pqx-dep-{i}") for i, p in enumerate(deps)]
+    return sorted(pairs, key=lambda kv: (len(kv[0]), kv[0]))
+
+
+def prefix_map_flags(pairs, nvcc=False) -> list:
+    return [a for o, n in pairs for a in (["-Xcompiler"] if nvcc else []) + [f"-ffile-prefix-map={o}={n}"]]
+
+
+def strip_host_rpaths(args, prefixes) -> list:
+    """Drop run-time search path entries (-Wl,-rpath..., -Wl,-R..., -R...) that point into prefixes (including via
+    symlinks or inside colon-separated lists), keeping unrelated entries, -rpath-link and -L."""
+    norm_p = {q for p in prefixes if p for q in (os.path.normpath(p), os.path.realpath(p)) if q and q != "/"}
+
+    def inside(d: str) -> bool:
+        if not d:
+            return False
+        cands = (os.path.normpath(d), os.path.realpath(d)) if os.path.isabs(d) else (os.path.normpath(d),)
+        return any(c == p or c.startswith(p + "/") for c in cands for p in norm_p)
+
+    def keep_entries(val: str):
+        kept = [e for e in val.split(":") if not inside(e)]
+        return ":".join(kept) if any(kept) else None
+
+    rp_opts = ("-rpath", "--rpath", "-R")
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "-R" and i + 1 < len(args):
+            nv = keep_entries(args[i + 1])
+            if nv is not None:
+                out += ["-R", nv]
+            i += 2
+            continue
+        i += 1
+        if len(a) > 2 and a.startswith("-R"):
+            nv = keep_entries(a[2:])
+            if nv is not None:
+                out.append("-R" + nv)
+            continue
+        if a.startswith("-Wl,"):
+            parts = a[4:].split(",")
+            while parts and parts[-1] in rp_opts and i < len(args) and args[i].startswith("-Wl,"):
+                parts.extend(args[i][4:].split(","))
+                i += 1
+            keep, j = [], 0
+            while j < len(parts):
+                p = parts[j]
+                if p in rp_opts and j + 1 < len(parts):
+                    nv = keep_entries(parts[j + 1])
+                    if nv is not None:
+                        keep += [p, nv]
+                    j += 2
+                    continue
+                j += 1
+                if p.startswith(("-rpath=", "--rpath=", "-R=")):
+                    k, v = p.split("=", 1)
+                    nv = keep_entries(v)
+                    if nv is not None:
+                        keep.append(f"{k}={nv}")
+                elif len(p) > 2 and p.startswith("-R"):
+                    nv = keep_entries(p[2:])
+                    if nv is not None:
+                        keep.append("-R" + nv)
+                else:
+                    keep.append(p)
+            if keep:
+                out.append("-Wl," + ",".join(keep))
+            continue
+        out.append(a)
+    return out
+
+
+def extensions(modules: list):
+    """The CUDAExtension entries of modules and their build_ext class. Imports torch."""
+    import torch
+    from torch.utils import cpp_extension
+    ext, hip = cpp_extension.CUDAExtension, bool(torch.version.hip)
+    compress = os.environ.get("PQX_EXT_COMPRESS", "1") != "0"
+    if hip:
+        print("pqx_ext: ROCm tree", use_rocm_sdk_devel(cpp_extension))
+    elif not cpp_extension.CUDA_HOME:
+        raise SystemExit("pqx_ext: CUDA_HOME is unset and torch found no CUDA toolkit; set CUDA_HOME to the toolkit "
+                         "that has bin/nvcc (a ROCm build needs a ROCm torch)")
+    pairs = prefix_map(ROOT, host_prefixes(cpp_extension, os.path.dirname(torch.__file__)))
+    fmap = prefix_map_flags(pairs)
+
+    if hip:
+        os.environ["PYTORCH_ROCM_ARCH"] = rocm_arches(os.environ.get("PYTORCH_ROCM_ARCH", "gfx1201;gfx1151"))
+        base = ROOT / "build" / "hip_src"
+        changed_rel = stage_hip_sources(base / "csrc")
+        written = {r for r in changed_rel if (base / "csrc" / r).is_file()}
+        deleted_input = bool(changed_rel - written - {hip_name(r) for r in written})
+        changed = {(base / "csrc" / r).resolve() for r in changed_rel}
+        rel = lambda p: os.path.relpath(base / p, ROOT)     # setuptools wants sources relative to setup.py
+        dirs, force_inc = [M["rocm_include_dir"], *M["include_dirs"]], (M["rocm_force_include"],)
+        missing_force = [fi for fi in force_inc if not (base / fi).is_file()]
+        if missing_force:
+            raise SystemExit(f"pqx_ext: missing ROCm force-included header(s): {', '.join(missing_force)}")
+        force = ["-include", str(base / M["rocm_force_include"]), "-I" + str(base / M["rocm_include_dir"]), "-DUSE_ROCM=1"]
+        force += ["-DPQX_FORCE_PORTABLE_BITOPS=1"] if os.environ.get("PQX_FORCE_PORTABLE_BITOPS") == "1" else []
+        dev = ["-O3", "-Wno-register", "-DHIPBLAS_USE_HIP_HALF", "-fgpu-flush-denormals-to-zero"] + force + fmap
+        dev += ["--offload-compress"] if compress else []
+        # cpp_extension._get_rocm_arch_flags suppresses its defaults if any cxx flag contains these substrings.
+        if any(t in f for f in fmap for t in ("amdgpu-target", "offload-arch")):
+            dev += [f"--offload-arch={a}" for a in os.environ["PYTORCH_ROCM_ARCH"].split(";")]
+        if any("gpu-rdc" in f for f in fmap):
+            dev += ["-fno-gpu-rdc"]
+        inc = [str(base / d) for d in M["include_dirs"]]
+        srcs = {"C": M["sources"]["rocm"], "optionb": M["sources"]["optionb"], "ext_rates": M["sources"]["ext_rates"]}
+        for s in sorted({s for v in srcs.values() for s in v}) if changed else ():   # every module: staging is shared
+            if deleted_input or changed & {(base / s).resolve(), *((ROOT / h).resolve() for h in header_closure([s], base, dirs, force_inc))}:
+                for p in (base / s, base / hip_name(Path(s))):     # Ninja has no ROCm depfile: make it recompile s
+                    if p.is_file():
+                        os.utime(p)
+        built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]], include_dirs=inc.copy(),
+                        extra_compile_args={"cxx": ["-O3"] + force + fmap, "nvcc": list(dev)},
+                        depends=header_closure(srcs[m], base, dirs, force_inc) + ["setup.py"],
+                        libraries=["hipblas"] if m == "C" else []) for m in modules}
+    else:
+        nvcc = subprocess.run([os.path.join(cpp_extension.CUDA_HOME, "bin", "nvcc"), "--version"],
+                              capture_output=True, text=True, check=True).stdout
+        v = tuple(map(int, re.search(r"release (\d+)\.(\d+)", nvcc).groups()))
+        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", ";".join(
+            ["8.0", "8.6", "8.9", "9.0"] + (["10.0", "12.0"] if v >= (12, 8) else []) + (["12.1a"] if v >= (12, 9) else [])))
+        inc = [str(ROOT / d) for d in M["include_dirs"]]
+        dev = ["-O3", "--use_fast_math", "-Xcudafe", "--diag_suppress=177", "-Xcudafe", "--diag_suppress=20012"]
+        dev += ["--compress-mode=size"] if compress and v >= (12, 8) else []
+        nvcc_fmap = prefix_map_flags(pairs, nvcc=True)
+        # cpp_extension._get_cuda_arch_flags returns [] if any nvcc flag contains the substring "arch"
+        # (e.g. a checkout under "research" or an "aarch64" prefix); emit the -gencode flags explicitly.
+        if any("arch" in f for f in nvcc_fmap):
+            if not hasattr(cpp_extension, "_get_cuda_arch_flags"):
+                raise SystemExit("pqx_ext: cannot preserve CUDA arch flags when a mapped path contains 'arch'")
+            dev += cpp_extension._get_cuda_arch_flags([])
+        dev += nvcc_fmap
+        # Option B and the extended rates keep the flags of their standalone builds: a ptxas report per object, and
+        # (Option B) register-usage level 10 so the dp4a kernels keep their 79-80 registers and do not spill.
+        hidden = ["-Xptxas=-v", "-Xcompiler", "-fvisibility=hidden"]
+        reglvl = ["-Xptxas=--register-usage-level=10"] if v >= (12, 2) else []
+        optb = dev + hidden + reglvl
+        optb += ["-DOPTB_L2_EVICT_FIRST=1"] if os.environ.get("OPTB_L2_EVICT_FIRST") == "1" else []
+        args = {"C": {"cxx": ["-O3"] + fmap, "nvcc": dev},
+                "optionb": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": optb},
+                "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl}}
+        srcs = {"C": M["sources"]["cuda"], "optionb": M["sources"]["optionb"], "ext_rates": M["sources"]["ext_rates"]}
+        built = {m: ext(f"pqx_ext._{m}", srcs[m], include_dirs=inc.copy(), extra_compile_args=args[m],
+                        depends=["setup.py"]) for m in modules}
+
+    class BuildExtension(cpp_extension.BuildExtension):
+        def build_extensions(self):
+            for k in ("linker_so", "linker_so_cxx", "linker_exe"):
+                if getattr(self.compiler, k, None):
+                    setattr(self.compiler, k, strip_host_rpaths(getattr(self.compiler, k), [o for o, _ in pairs]))
+            super().build_extensions()
+
+    return list(built.values()), BuildExtension
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    commands = parse_commands(argv)
+    modules = selected_modules(os.environ.get("PQX_EXT_MODULES", ",".join(MODULES)))
+    if len(modules) < len(MODULES) and commands != ["build_ext"]:
+        raise SystemExit("PQX_EXT_MODULES subset is only allowed with build_ext")
+    if not needs_extensions(commands):
+        return setup(script_args=argv)
+    built, build_ext = extensions(modules)
+    return setup(script_args=argv, ext_modules=built, cmdclass={"build_ext": build_ext})
+
+
+if __name__ == "__main__":
+    main()

@@ -34,13 +34,24 @@ pip install --no-build-isolation --no-deps .
 python -I -c "import pqx_ext; print(pqx_ext.__version__, pqx_ext.info())"
 ```
 
-`setup.py` imports `torch`. On a build that is not ROCm, it also runs
-`bin/nvcc --version` from the `CUDA_HOME` of `torch.utils.cpp_extension`.
-Thus every command, including `sdist`, needs a CUDA build of `torch` and
-`nvcc`, or a ROCm build of `torch`. (CPU `torch` sets that `CUDA_HOME` to
-`None`; `.github/workflows/cpu.yml` shows how to make the sdist with it.)
-A ROCm build copies `csrc/` to `build/hip_src` and runs hipify there.
-It does not change `csrc/`.
+`sdist`, `egg_info`, `dist_info`, `check`, `clean` and the display options
+(`--version`, `--help`) do not import `torch` or run `nvcc`. Every other
+command builds the extensions: it imports `torch`, and on a build that is
+not ROCm it runs `bin/nvcc --version` from the `CUDA_HOME` of
+`torch.utils.cpp_extension`. If that `CUDA_HOME` is unset, `setup.py` stops
+and names it.
+
+A ROCm build copies `csrc/` to `build/hip_src` and runs hipify there. It
+does not change `csrc/`. Each ROCm module depends on its staged header
+closure. When a staged file changes, `setup.py` removes its stale hipify
+output and touches every source that includes it, because Ninja has no
+dependency file for ROCm objects.
+
+Compiled objects get `-ffile-prefix-map` for the source tree (`/pqx-src`)
+and for the Python, `torch` and toolkit prefixes (`/pqx-dep-N`). The link
+removes `rpath` entries that point into those prefixes, for example from
+`LDFLAGS` or `LDSHARED`. `import pqx_ext` still finds the `torch` libraries
+through `import torch`.
 
 ## Build settings
 
@@ -74,7 +85,9 @@ target hardware before use.
 the manifest, the sources, the license files, the sdist and the wheels.
 `tools/ptxas_gate.py` refuses a CUDA module with register spills, stack
 frames or local memory instructions. `tools/test_pqx_compat_ref.cpp` tests
-the exact reference forms of `csrc/pqx_compat.cuh` on the host.
+the exact reference forms of `csrc/pqx_compat.cuh` on the host. `tools/test_packaging.py`
+tests the command parsing, the ROCm staging and the host-path flags of
+`setup.py` without `torch` or a GPU.
 
 ## License
 
