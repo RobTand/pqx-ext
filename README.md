@@ -19,6 +19,22 @@ adds `pqx_ext.info()`, which returns the build facts of each module, and
 on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
 
 - `ExtRatesPlan.mma` is CUDA only. It refuses on HIP.
+- An `ExtRatesPlan` with `max_rows=0`, or with `k2` 3, 5 or 7, is
+  reconstruct-only. It has no scratch, and `gemv` and `mma` refuse.
+- The serving plans of one `(device, stream)` share one scratch buffer (the
+  per-thread default stream sentinel is refused). Its size is that of the
+  largest plan, and it is freed with the last plan that uses it. Before CUDA
+  graph capture, construct each plan, or run `gemv` or `mma`, on the capture
+  stream. Under capture, a stream with no scratch or with a smaller one is
+  refused; no device buffer is allocated. A captured graph keeps the buffer
+  address. Before a larger plan grows the buffer or the last plan that uses
+  it is freed, wait for any in-flight replay of a graph captured on that
+  stream (including on another stream) to finish, and capture the graph
+  again after growth. Graphs captured on one stream share its buffer
+  wherever they replay. Do not replay two of them, or one of them and eager
+  calls on that stream, at the same time.
+- `OptionBMoePlan` with `act="swiglu_softcap"` needs `act_limit` and
+  `act_limit2` of at least `FLT_MIN` after conversion to fp32.
 - On ROCm, `OptionBMoePlan` emulates MMA on wave32 RDNA (`gfx10xx` to `gfx12xx`).
 - `reconstruct_slice` checks the dtype, shape, device, contiguity, storage
   bounds, alignment and overlap of its inputs. It accepts the strict rates

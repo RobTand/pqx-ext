@@ -4,14 +4,14 @@
   "csrc/bindings.cpp": "dd2d54adc7f640a8e208f949ce2b8bd8b81bfd4ceb8cf02adf9ddc05ac4056b7",
   "csrc/ext_rates/ext_rates_bind.cpp": "7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646",
   "csrc/ext_rates/ext_rates_dev.cuh": "4265c08cde6ede7aeec6a1df887cd02acd154da200fc3202aa9061c09e54ebb8",
-  "csrc/ext_rates/ext_rates_host.cu": "66e74e386fdbe32c5d08df475c86d77b2670580dc3b52d0870d802ff1b41d96a",
-  "csrc/ext_rates/ext_rates_plan.h": "00acd2922bcd87b6b6eae79980df90cbca2df58b1fe94c33176beb95b76a5793",
+  "csrc/ext_rates/ext_rates_host.cu": "d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729",
+  "csrc/ext_rates/ext_rates_plan.h": "4463b4086d56b48c0d420371d6278ef70c753a6a35716b80e6cd00c0d5988356",
   "csrc/optionb/optionb_dp4a_dev.cuh": "01af22bf9a5db61093e7cc251bda4eec0ea3a6bfce7d3b7a3305f1c55a9946be",
   "csrc/optionb/optionb_moe_bind.cpp": "450e5447132eda6e56c5c60b9c77751159b61f66a1745881ba1ae20e4de31523",
   "csrc/optionb/optionb_moe_dev.cuh": "f0d0be9f8dc70a409df130c912bb6d2e49a9018485103c4f9ee58b44d2466719",
   "csrc/optionb/optionb_moe_dp4a_a.cu": "26325cf2c6879e33e8c24b93f0eda85d3f1e94b9f8486c667cb2af8f573ceb68",
   "csrc/optionb/optionb_moe_dp4a_b.cu": "d67cf437efbf110eb8a0872d163965ae2b71901711b5c3ce4f6e878fe4eb57d3",
-  "csrc/optionb/optionb_moe_host.cu": "ebe9b9074bb1a8d0ddf61344f6073592c767eabbc376209d472de68717466efd",
+  "csrc/optionb/optionb_moe_host.cu": "0a9a63c486621e564a57b0060cd170eb7b4019a2068994ad98bfe58706f983cd",
   "csrc/optionb/optionb_moe_mma_a.cu": "21b352754af9c85a819d30a2eaa1572190993a688f9e262e6ae367e670c7afe3",
   "csrc/optionb/optionb_moe_mma_b.cu": "bde408076ac50c9c91a395e86e21dade8272728ea0a023d68a908575af1e182d",
   "csrc/optionb/optionb_moe_params.cuh": "ee593a0385ac41d3eceb3f73c8c5bbdd891033ac154f38fbb010de0d100dca1f",
@@ -231,9 +231,9 @@
  "rocm_force_include": "csrc/vendor/exllamav3_ext/rocm/compat.h",
  "rocm_include_dir": "csrc/vendor/exllamav3_ext/rocm/include",
  "source_digests": {
-  "cuda": "bd5bc23fcedd079b861cefe75ec7b2797b5e54df559006ddc2a45968a68ec3e9",
-  "rocm": "6c0f7a47c94856cae3609525f7e69715f987f17745bc9dc1c2c714ee53bd9736",
-  "rocm-portable": "589fe9f241f7e822929dd9864f15b2c5e5a1e1ccf3dc4ed2d6b556e57afc3669"
+  "cuda": "5a822866b827ac789b28639947f90fe82d3194a42f0b619000cf994deee8359b",
+  "rocm": "f3b7df359a1e1e1effa7b8c29c804794a03508e6beed59f0e5994de115482248",
+  "rocm-portable": "28cedb8fc9ae567c65c9285d0651eb83dc8b97a548ebbf9db335f45e70999ba5"
  },
  "sources": {
   "cuda": [
