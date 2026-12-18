@@ -1,0 +1,7 @@
+graft csrc
+include LICENSE THIRD_PARTY_NOTICES.md PROVENANCE.txt manifest.json
+prune scripts
+prune runs
+prune build
+exclude REPORT.md SHA256SUMS
+global-exclude *_hip.* *.hip hip_* __pycache__ *.py[co]

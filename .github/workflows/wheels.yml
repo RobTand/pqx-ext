@@ -1,0 +1,177 @@
+name: Wheels
+
+# Builds wheels on demand and on version tags, and uploads them as workflow artifacts only.
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_arch_list:
+        description: TORCH_CUDA_ARCH_LIST of the CUDA wheels
+        required: false
+        default: "8.0;8.6;8.9;9.0;10.0a;12.0a;12.1a"
+      rocm_arch_list:
+        description: PYTORCH_ROCM_ARCH of the ROCm wheels (wave32 RDNA only)
+        required: false
+        default: "gfx1100;gfx1151;gfx1200;gfx1201"
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  # Standard GitHub-hosted runners (ubuntu-24.04 and ubuntu-24.04-arm) with the public CUDA 13.0.3 devel
+  # container. CUDA 13.0 builds 10.0a, 12.0a and 12.1a (12.1a needs nvcc >= 12.9). The runners have no GPU,
+  # so this job gates ptxas and SASS and audits the wheel, but does not import it.
+  cuda-wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - { name: x86_64, runs_on: ubuntu-24.04 }
+          - { name: aarch64, runs_on: ubuntu-24.04-arm }
+        python-version: ["3.10", "3.11", "3.12"]
+    runs-on: ${{ matrix.arch.runs_on }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    container:
+      image: nvidia/cuda:13.0.3-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH_INPUT: ${{ inputs.cuda_arch_list }}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Install system packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ninja-build curl ca-certificates
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Validate the arch list
+        run: |
+          arch="${ARCH_INPUT:-8.0;8.6;8.9;9.0;10.0a;12.0a;12.1a}"
+          re='^[0-9]+(\.[0-9]+)?[af]?(\+PTX)?(;[0-9]+(\.[0-9]+)?[af]?(\+PTX)?)*$'
+          if [[ ! $arch =~ $re ]]; then
+            echo "::error::cuda_arch_list is not a TORCH_CUDA_ARCH_LIST"
+            exit 1
+          fi
+          echo "ARCH_LIST=$arch" >> "$GITHUB_ENV"
+          echo "DIST_DIR=$RUNNER_TEMP/dist" >> "$GITHUB_ENV"
+
+      - name: Install PyTorch and build tools
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cu130 torch
+          python -m pip install "setuptools>=77" wheel ninja
+
+      # One module per setup.py run, so each ptxas log holds the records of one module only.
+      - name: Build the modules
+        run: |
+          export TORCH_CUDA_ARCH_LIST="$ARCH_LIST" MAX_JOBS="$(nproc)"
+          nvcc --version
+          mkdir -p "$DIST_DIR"
+          for m in C optionb ext_rates; do
+            PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "$RUNNER_TEMP/${m}_build.log"
+            grep -E "ptxas|bytes stack frame|Compiling entry function|Function properties|Used [0-9]+ registers" \
+              "$RUNNER_TEMP/${m}_build.log" > "$RUNNER_TEMP/${m}_ptxas.log" || true
+          done
+
+      - name: Gate ptxas and SASS of _optionb and _ext_rates
+        run: |
+          python -I -B tools/ptxas_gate.py --ptxas-log "$RUNNER_TEMP/optionb_ptxas.log" --so build/lib*/pqx_ext/_optionb*.so \
+            --expected-kernels 14 --entry-token optb_ --expected-arch "$ARCH_LIST" --out "$DIST_DIR/optionb_gate.json"
+          python -I -B tools/ptxas_gate.py --ptxas-log "$RUNNER_TEMP/ext_rates_ptxas.log" --so build/lib*/pqx_ext/_ext_rates*.so \
+            --expected-kernels 17 --expected-arch "$ARCH_LIST" --out "$DIST_DIR/ext_rates_gate.json"
+          sha256sum build/lib*/pqx_ext/_optionb*.so build/lib*/pqx_ext/_ext_rates*.so > "$RUNNER_TEMP/gated_so.sha256"
+
+      - name: Build and audit the wheel
+        run: |
+          python setup.py build_py
+          python setup.py bdist_wheel --skip-build -d "$DIST_DIR"
+          python -I -B tools/audit_repo.py --wheel "$DIST_DIR"/pqx_ext-*.whl --gated-so "$RUNNER_TEMP/gated_so.sha256"
+          cp "$RUNNER_TEMP/gated_so.sha256" "$DIST_DIR/"
+          (cd "$DIST_DIR" && sha256sum -- * > SHA256SUMS)
+          echo "path=$DIST_DIR" >> "$GITHUB_OUTPUT"
+        id: dist
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pqx-ext-cuda-${{ matrix.arch.name }}-cp${{ matrix.python-version }}-cu130
+          path: ${{ steps.dist.outputs.path }}
+          if-no-files-found: error
+          retention-days: 14
+
+  # The ROCm runner has no GPU, so this job builds and audits the wheel but does not import it.
+  rocm-wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    container:
+      image: rocm/dev-ubuntu-24.04:7.1.1-complete
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARCH_INPUT: ${{ inputs.rocm_arch_list }}
+      ROCM_HOME: /opt/rocm
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Install system packages
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ninja-build curl ca-certificates
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Validate the arch list
+        run: |
+          arch="${ARCH_INPUT:-gfx1100;gfx1151;gfx1200;gfx1201}"
+          re='^gfx1[0-2][0-9]{2}(;gfx1[0-2][0-9]{2})*$'
+          if [[ ! $arch =~ $re ]]; then
+            echo "::error::rocm_arch_list is not a list of wave32 RDNA targets"
+            exit 1
+          fi
+          echo "PYTORCH_ROCM_ARCH=$arch" >> "$GITHUB_ENV"
+          echo "DIST_DIR=$RUNNER_TEMP/dist" >> "$GITHUB_ENV"
+
+      - name: Install PyTorch and build tools
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/rocm7.1 torch
+          python -m pip install "setuptools>=77" wheel ninja
+
+      - name: Build and audit the wheel
+        id: dist
+        run: |
+          export MAX_JOBS="$(nproc)"
+          mkdir -p "$DIST_DIR"
+          python setup.py bdist_wheel -d "$DIST_DIR"
+          python -I -B tools/audit_repo.py --wheel "$DIST_DIR"/pqx_ext-*.whl
+          (cd "$DIST_DIR" && sha256sum -- * > SHA256SUMS)
+          echo "path=$DIST_DIR" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pqx-ext-rocm-x86_64-cp${{ matrix.python-version }}-rocm71
+          path: ${{ steps.dist.outputs.path }}
+          if-no-files-found: error
+          retention-days: 14

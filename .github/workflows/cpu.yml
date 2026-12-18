@@ -1,0 +1,91 @@
+name: CPU
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      TORCH_NUM_THREADS: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install "setuptools>=77" wheel pyyaml
+
+      # setup.py runs "<cpp_extension.CUDA_HOME>/bin/nvcc --version" on a build that is not ROCm, also for sdist,
+      # and CPU torch sets cpp_extension.CUDA_HOME to None. This step points it at a stub nvcc that prints a
+      # release line, then calls the PEP 517 backend in the same process.
+      - name: Build the sdist
+        run: |
+          stub="$RUNNER_TEMP/cuda-stub"
+          sdist_dir="$RUNNER_TEMP/sdist"
+          mkdir -p "$stub/bin" "$sdist_dir"
+          printf '#!/bin/sh\necho "Cuda compilation tools, release 13.0, V13.0.88"\n' > "$stub/bin/nvcc"
+          chmod +x "$stub/bin/nvcc"
+          CUDA_HOME="$stub" python -c 'import os, sys
+          import torch.utils.cpp_extension as c
+          c.CUDA_HOME = os.environ["CUDA_HOME"]
+          from setuptools import build_meta
+          print(build_meta.build_sdist(sys.argv[1]))' "$sdist_dir"
+          shopt -s nullglob
+          found=("$sdist_dir"/*)
+          if [[ ${#found[@]} -ne 1 || ${found[0]##*/} != pqx_ext-0.2.0.tar.gz ]]; then
+            echo "::error::expected one pqx_ext-0.2.0.tar.gz, found ${#found[@]} files"
+            exit 1
+          fi
+
+      - name: Audit the tree, the workflows and the sdist
+        run: |
+          python -I -B tools/audit_repo.py --check-git --strict-clean --check-workflows \
+            --sdist "$RUNNER_TEMP/sdist/pqx_ext-0.2.0.tar.gz"
+
+      - name: Unpack the sdist
+        run: |
+          unpack="$(mktemp -d)"
+          tar -xzf "$RUNNER_TEMP/sdist/pqx_ext-0.2.0.tar.gz" -C "$unpack"
+          test -f "$unpack/pqx_ext-0.2.0/setup.py"
+          test "$(find "$unpack/pqx_ext-0.2.0/csrc" -type f | wc -l)" -eq 221
+
+      - name: Host test of the pqx_compat.cuh reference forms
+        run: |
+          g++ --version | head -n 1
+          g++ -O3 -std=c++17 -Wall -Wextra -Werror -DPQX_COMPAT_HOST_TEST -I csrc \
+            tools/test_pqx_compat_ref.cpp -o "$RUNNER_TEMP/test_pqx_compat_ref"
+          "$RUNNER_TEMP/test_pqx_compat_ref"
+
+      # -O3 must refuse every non-finite or unsupported K; the -Ofast control must not, which is why setup.py omits it.
+      - name: reconstruct_slice K guard at -O3 and the -Ofast control
+        run: python -I -B tools/audit_repo.py --check-k-guard

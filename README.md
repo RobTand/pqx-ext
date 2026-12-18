@@ -1,0 +1,83 @@
+# pqx-ext
+
+`pqx_ext` 0.2.0 is a standalone CUDA and ROCm native extension with EXL3 and
+PQX inference kernels. It has no build or runtime dependency on `exllamav3`.
+The kernels it adapts from `exllamav3` are compiled from the copies in `csrc/`.
+
+## Modules
+
+| Module | Contents |
+|---|---|
+| `pqx_ext._C` | Dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, `mul1_ring` and n-gram, uniform-K MoE |
+| `pqx_ext._optionb` | `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2`: mixed-K MoE decode |
+| `pqx_ext._ext_rates` | `ExtRatesPlan` and `is_serving_k2`: extended half rates (`gemv`, `mma`, `reconstruct`) |
+
+`import pqx_ext` re-exports the public names of the three modules. It also
+adds `pqx_ext.info()`, which returns the build facts of each module, and
+`pqx_ext.recommend_moe_backend(is_mixed_k)`. That function returns
+`"optionb"` for mixed per-expert K. For uniform K, it returns `"stock_coop"`
+on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
+
+- `ExtRatesPlan.mma` is CUDA only. It refuses on HIP.
+- On ROCm, `OptionBMoePlan` emulates MMA on wave32 RDNA (`gfx10xx` to `gfx12xx`).
+- `reconstruct_slice` checks the dtype, shape, device, contiguity, storage
+  bounds, alignment and overlap of its inputs. It accepts the strict rates
+  `1` to `8`, and `1.5`, `2.5` and `3.5` with `mul1`.
+
+## Install from source
+
+Use Python >= 3.10, `setuptools>=77`, `wheel`, `ninja` and an installed
+PyTorch build for your CUDA or ROCm version. Then run:
+
+```bash
+pip install --no-build-isolation --no-deps .
+python -I -c "import pqx_ext; print(pqx_ext.__version__, pqx_ext.info())"
+```
+
+`setup.py` imports `torch`. On a build that is not ROCm, it also runs
+`bin/nvcc --version` from the `CUDA_HOME` of `torch.utils.cpp_extension`.
+Thus every command, including `sdist`, needs a CUDA build of `torch` and
+`nvcc`, or a ROCm build of `torch`. (CPU `torch` sets that `CUDA_HOME` to
+`None`; `.github/workflows/cpu.yml` shows how to make the sdist with it.)
+A ROCm build copies `csrc/` to `build/hip_src` and runs hipify there.
+It does not change `csrc/`.
+
+## Build settings
+
+| Variable | Effect |
+|---|---|
+| `PQX_EXT_MODULES` | Comma-separated subset of `C,optionb,ext_rates` (default: all three). A subset is allowed only with `build_ext`. |
+| `TORCH_CUDA_ARCH_LIST` | CUDA targets. The default is `8.0;8.6;8.9;9.0`, plus `10.0;12.0` with nvcc >= 12.8 and `12.1a` with nvcc >= 12.9. |
+| `PYTORCH_ROCM_ARCH` | ROCm targets (default `gfx1201;gfx1151`). Only wave32 RDNA targets `gfx10xx` to `gfx12xx` are accepted. |
+| `PQX_FORCE_PORTABLE_BITOPS` | `1` (ROCm) uses the exact integer forms in `csrc/pqx_compat.cuh` instead of the AMD builtins. |
+| `OPTB_L2_EVICT_FIRST` | `1` (CUDA) uses `cp.async` with `L2::evict_first` in the Option B stage. |
+| `PQX_EXT_COMPRESS` | `0` stores device code uncompressed (default `1`). |
+| `MAX_JOBS` | Parallel compile jobs (read by PyTorch `cpp_extension`). |
+| `NVCC_THREADS` | Not read. `setup.py` gives nvcc no `--threads`, so nvcc compiles the arches of one file one after another. |
+
+## Verified scope and limits
+
+The 0.2.0 sources were built and import-tested on two targets:
+
+- CUDA `sm_121a` on `aarch64`. The `ptxas` and SASS gate found zero register
+  spills, zero stack frames and zero `LDL`/`STL` in the 14 `_optionb` kernels
+  and the 17 `_ext_rates` kernels.
+- ROCm `gfx1201` on `x86_64`.
+
+Other CUDA and ROCm targets, and the wheels from
+`.github/workflows/wheels.yml`, are built on demand. Validate them on the
+target hardware before use.
+
+## Repository checks
+
+`tools/` is not part of the sdist or the wheel. `tools/audit_repo.py` checks
+the manifest, the sources, the license files, the sdist and the wheels.
+`tools/ptxas_gate.py` refuses a CUDA module with register spills, stack
+frames or local memory instructions. `tools/test_pqx_compat_ref.cpp` tests
+the exact reference forms of `csrc/pqx_compat.cuh` on the host.
+
+## License
+
+MIT (`LICENSE`). `THIRD_PARTY_NOTICES.md` and `PROVENANCE.txt` identify the
+sources copied from [exllamav3](https://github.com/turboderp-org/exllamav3)
+v1.7.4 (commit `813d9d3f`, MIT) and the vendored `rocm_wmma_gemm` (MIT).

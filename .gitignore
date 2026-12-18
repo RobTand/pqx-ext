@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.whl
+*.tar.gz
+*.safetensors
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.cache/
+SHA256SUMS
+*_hip.*
+*.hip
+hip_*
