@@ -22,14 +22,16 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
                        Changes in 0.2.0: one serving scratch buffer per (device, stream), shared by the plans that
                        use it; reconstruct-only plans (max_rows 0, or k2 3, 5 or 7) without scratch.
   csrc/bindings.cpp    adds reconstruct_slice (as exllamav3 bindings.cpp), module info(), and finite_args<>, which refuses
-                       a non-finite float argument of eight vendored entrypoints before they run.
+                       a non-finite float argument of eight vendored entrypoints before they run. On ROCm only, it
+                       adds rdna_moe, rdna_moe_fits and rdna_moe_prewarm, checked wrappers of the vendored
+                       exl3_rocm_moe_decode.
   ROCm staging         csrc/vendor/ stays byte-identical to exllamav3 v1.7.4 on disk and in the sdist. A ROCm build
                        of setup.py rewrites one line of the staged copy of csrc/vendor/exllamav3_ext/ngram.cu in
                        build/hip_src/: std::min(n_runs, r + group) in build_tasks becomes a size_t comparison, so
                        hipify cannot narrow it to int. The build stops if that text does not occur exactly once.
 
 sha256  path
-dd2d54adc7f640a8e208f949ce2b8bd8b81bfd4ceb8cf02adf9ddc05ac4056b7  csrc/bindings.cpp
+f719b8b7e2ec1d1efee8c515b77239d69683d11de91248748e09ae331eba9968  csrc/bindings.cpp
 7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646  csrc/ext_rates/ext_rates_bind.cpp
 4265c08cde6ede7aeec6a1df887cd02acd154da200fc3202aa9061c09e54ebb8  csrc/ext_rates/ext_rates_dev.cuh
 d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729  csrc/ext_rates/ext_rates_host.cu

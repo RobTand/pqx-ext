@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests of the csrc/ guards of issues #1, #6, #7, #9, #11 and #12 (not part of the package; needs g++ and
+"""Host tests of the csrc/ guards of issues #1, #6, #7, #8, #9, #11 and #12 (not part of the package; needs g++ and
 setuptools).
 Each harness compiles a slice of the real source, so the test tracks the code it guards:
   #6  the weight_ranges_ merge and the out-overlap check of OptionBMoePlan, after hipify's literal std max/min
@@ -12,6 +12,10 @@ Each harness compiles a slice of the real source, so the test tracks the code it
   #9  the ExtRatesPlan max_rows range (0 is reconstruct-only), and the serving scratch block of ext_rates_host.cu with
       a stub buffer: layout, sharing and growth per (device, stream), isolation, release with the last plan, capture
       refusals, a failed growth, and 8 threads;
+  #8  the rdna_moe guards of csrc/bindings.cpp (ROCm only): the shape and rate bounds against the vendored
+      exl3_rocm_moe_decode_fits (a positive control) and the vendored int32 trellis index of the dot core, the scalar
+      arguments (with an -Ofast control), the overlap of written and read tensors at 64-bit addresses, checked
+      prewarm publication (with an allocation-failure control), and the USE_ROCM scope of the three bindings;
   #11 the build_tasks run grouping of the vendored ngram.cu as setup.py stages it for ROCm, after hipify, against
       HIP's int-only host min, at 1 to SIZE_MAX / 16 runs; the unstaged source is the control;
   #12 the OptionBMoePlan swiglu_softcap limits, checked after the fp32 cast against FLT_MIN.
@@ -558,6 +562,280 @@ int main() {
 }
 '''
 
+# Issue #8. @DEFINES@: the vendored #defines of the bounds; @GUARDS@: the "rdna_moe guards" lines of csrc/bindings.cpp.
+PRE_8 = PRE + "#include <atomic>\n@DEFINES@\n@GUARDS@\n"
+HARNESS_8_FITS = PRE_8 + r'''
+static_assert(kRdnaMoeSegCounters == EXL3_MGEMV_SEG_COUNTERS && kRdnaMoeRedCounters == EXL3_MGEMV_RED_COUNTERS &&
+              kRdnaMoeWidthMax == EXL3_GEMV_SPLITK_MAX_TILES * 16, "rdna_moe bounds differ from the vendored defines");
+@WIDTH@
+@VENDOR@
+struct I32 { int v; };   // signed 32-bit int that refuses to overflow, as the kernel's int arithmetic must not
+inline I32 chk(bool o, int r) { if (o) throw std::overflow_error("int32"); return I32{ r }; }
+inline I32 operator+(I32 a, I32 b) { int r = 0; const bool o = __builtin_add_overflow(a.v, b.v, &r); return chk(o, r); }
+inline I32 operator*(I32 a, I32 b) { int r = 0; const bool o = __builtin_mul_overflow(a.v, b.v, &r); return chk(o, r); }
+// The vendored trellis offset of the dot core at its largest (k_tile, tile_n) of a size_k x size_n matrix: false on overflow
+template <int bits> static bool index_fits(int64_t size_k, int64_t size_n) {
+    const I32 k_tile{ (int) (size_k / 16 - 1) }, n_tiles{ (int) (size_n / 16) }, tile_n{ (int) (size_n / 16 - 1) };
+    const I32 tile_elements{ Exl3Width<bits>::tile_u16 };
+    try { (void) (@INDEX@); } catch (const std::overflow_error&) { return false; }
+    return true;
+}
+template <int... B> static bool index_fits_k(std::integer_sequence<int, B...>, int64_t K, int64_t size_k, int64_t size_n) {
+    bool r = false;
+    ((r = r || (K == B && index_fits<B>(size_k, size_n))), ...);
+    return r;
+}
+#define RATES 1, 2, 3, 4, 5, 6, 7, 8, EXL3_HALF_BITS(1), EXL3_HALF_BITS(2), EXL3_HALF_BITS(3)
+static bool index_ok(int64_t K, int64_t size_k, int64_t size_n) {
+    return index_fits_k(std::integer_sequence<int, RATES>{}, K, size_k, size_n);
+}
+static bool ours(int64_t S, int64_t Hi, int64_t I, int64_t Ho, int64_t Kg, int64_t cg, int64_t Kd, int64_t cd,
+                 bool gated = true, bool half = true) {
+    return pqx_rdna_moe_shape_and_rate_ok(S, Hi, I, Ho, Kg, cg, Kd, cd, gated, half);
+}
+static bool vendor(int64_t S, int64_t Hi, int64_t I, int64_t Ho, int64_t Kg, int64_t cg, int64_t Kd, int64_t cd, bool gated = true) {
+    return exl3_rocm_moe_decode_fits((int) S, (int) Hi, (int) I, (int) Ho, (int) Kg, (int) cg, (int) Kd, (int) cd, gated);
+}
+int main() {
+    const int64_t T = int64_t(1) << 32;
+    const int64_t a[8] = { 8, 4096, 2048, 4096, 4, 2, 4, 2 };   // S, Hi, I, Ho, K_gu, cb_gu, K_d, cb_d of a served shape
+    expect(ours(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]) && vendor(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
+           "served shape accepted", 0);
+    for (int i = 0; i < 8; ++i) {   // an argument + 2^32 narrows to the accepted int
+        int64_t b[8];
+        std::copy(a, a + 8, b);
+        b[i] += T;
+        expect(!ours(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]) && vendor(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]),
+               "argument + 2^32 refused (control: the vendored check takes it after the int cast)", i);
+    }
+    for (int64_t w : { 0, -128, -4096 })
+        expect(!ours(8, w, 2048, 4096, 4, 2, 4, 2) && !ours(8, 4096, w, 4096, 4, 2, 4, 2) && !ours(8, 4096, 2048, w, 4, 2, 4, 2),
+               "non-positive Hi, I or Ho refused", (double) w);
+    expect(vendor(8, 0, 2048, 4096, 4, 2, 4, 2) && vendor(8, 4096, 0, 4096, 4, 2, 4, 2) && vendor(8, 4096, 2048, 0, 4, 2, 4, 2),
+           "control: the vendored check takes Hi, I or Ho = 0", 0);
+    expect(ours(1, 131072, 32768, 128, 8, 2, 1, 2) && index_ok(8, 131072, 32768), "int32 trellis index: Hi 131072 at I 32768, K 8 fits", 0);
+    for (int64_t hi : { 131200, 262144 })
+        expect(!ours(1, hi, 32768, 128, 8, 2, 1, 2) && !index_ok(8, hi, 32768) && vendor(1, hi, 32768, 128, 8, 2, 1, 2),
+               "int32 trellis index overflow refused (control: the vendored check takes it)", (double) hi);
+    long sweep = 0, differ = 0;   // the guard equals the checked kernel index at every rate, for gate|up and down
+    for (int64_t K : { RATES }) {
+        for (int64_t hi = 128; hi <= kRdnaMoeHiMax; hi += 128)
+            for (int64_t i : { 128, 4096, 32768 }) { ++sweep; differ += ours(1, hi, i, 128, K, 2, 1, 2) != index_ok(K, hi, i); }
+        for (int64_t i = 128; i <= kRdnaMoeWidthMax; i += 128)
+            for (int64_t ho : { 128, 32768 }) { ++sweep; differ += ours(1, 128, i, ho, 1, 2, K, 2) != index_ok(K, i, ho); }
+    }
+    expect(differ == 0, "guard equals the checked int32 kernel index over the sweep", (double) differ);
+    expect(!ours(1, kRdnaMoeHiMax + 128, 128, 128, 1, 2, 1, 2) && vendor(1, kRdnaMoeHiMax + 128, 128, 128, 1, 2, 1, 2),
+           "Hi > 2^20 refused (control: the vendored check has no Hi bound)", 0);
+    expect(!ours(1, 128, 32896, 128, 1, 2, 1, 2) && !ours(1, 128, 128, 32896, 1, 2, 1, 2), "I or Ho > 32768 refused", 0);
+    for (bool g : { true, false })
+        expect(ours(64, 128, 32768, 32768, 1, 2, 1, 2, g) && !ours(0, 128, 128, 128, 1, 2, 1, 2, g) &&
+               !ours(65, 128, 128, 128, 1, 2, 1, 2, g), "S 64 with the arrival counters full accepted, S 0 and 65 refused", g);
+    for (int64_t K = -1; K <= 21; ++K)   // the vendored rates, and the half rates only while EXL3_ROCM_HALF_GEMV is on
+        for (int64_t cb = -1; cb <= 3; ++cb)
+            for (bool half : { false, true }) {
+                const bool want = cb >= 0 && cb <= 2 && exl3_gemv_mr_k_ok((int) K, (int) cb) && (half || K <= 8);
+                expect(ours(8, 4096, 2048, 4096, K, cb, 4, 2, true, half) == want &&
+                       ours(8, 4096, 2048, 4096, 4, 2, K, cb, true, half) == want, "rate", (double) (K * 100 + cb));
+            }
+    long grid = 0, looser = 0;   // the guard accepts only what the vendored check accepts
+    for (int64_t s : { 0, 1, 32, 64, 65 })
+        for (int64_t hi : { -128, 0, 64, 128, 4096, 32768, 32896, 1 << 20 })
+            for (int64_t i : { -128, 0, 64, 128, 4096, 32768, 32896 })
+                for (int64_t ho : { -128, 0, 64, 128, 4096, 32768, 32896 })
+                    for (int64_t k : { 0, 1, 8, 9, 17, 19, 20 })
+                        for (int64_t cb : { -1, 0, 2, 3 })
+                            for (bool g : { false, true }) {
+                                ++grid;
+                                looser += ours(s, hi, i, ho, k, cb, k, cb, g) && !vendor(s, hi, i, ho, k, cb, k, cb, g);
+                            }
+    expect(looser == 0, "no shape or rate accepted that the vendored check refuses", (double) looser);
+    std::printf("index sweep %ld shapes, grid %ld shapes\n", sweep, grid);
+    return done("ISSUE8_FITS");
+}
+'''
+
+HARNESS_8_SCALARS = PRE_8 + r'''
+__attribute__((noinline)) static bool accepts(int64_t act, double limit, double limit2, int64_t min_e, int64_t max_e, int64_t E) {
+    try { pqx_rdna_moe_check_scalars(act, limit, limit2, min_e, max_e, E); } catch (const std::runtime_error&) { return false; }
+    return true;
+}
+int main() {
+    const double q = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+    const double below = std::nextafter((double) FLT_MIN, 0.0);   // rounds to FLT_MIN in fp32
+    const int64_t T = int64_t(1) << 32, E = 8;
+    for (int64_t act = MOE_COOP_ACT_SILU; act <= MOE_COOP_ACT_SOFTCAP; ++act)
+        expect(accepts(act, 1.0, 1.0, -1, 0, E), "act accepted", (double) act);
+    for (int64_t act : { int64_t(-1), int64_t(MOE_COOP_ACT_SOFTCAP + 1), T, T + MOE_COOP_ACT_SOFTCAP, -T })
+        expect(!accepts(act, 1.0, 1.0, -1, 0, E), "act refused (+-2^32: narrows to an accepted int)", (double) act);
+    const double bad[] = { q, -q, std::numeric_limits<double>::signaling_NaN(), inf, -inf, 1e308, -1e308,
+                           std::nextafter((double) FLT_MAX, inf), -std::nextafter((double) FLT_MAX, inf) };
+    for (int64_t act : { MOE_COOP_ACT_SILU, MOE_COOP_ACT_SOFTCAP })
+        for (double v : bad) {
+            expect(!accepts(act, v, 1.0, -1, 0, E), "act_limit not finite in fp32 refused", v);
+            expect(!accepts(act, 1.0, v, -1, 0, E), "act_limit2 not finite in fp32 refused", v);
+        }
+    for (double v : { 0.0, -0.0, 1.0, -1.0, 1e-50, std::numeric_limits<double>::denorm_min(), (double) FLT_MAX, -(double) FLT_MAX })
+        expect(accepts(MOE_COOP_ACT_SILU, v, v, -1, 0, E), "other act: a finite fp32 limit accepted", v);
+    expect((float) below == FLT_MIN, "nextafter((double) FLT_MIN, 0) rounds to FLT_MIN", below);
+    for (double v : { 0.0, -0.0, -1.0, -(double) FLT_MIN, 1e-50, (double) FLT_TRUE_MIN, 1e-40, (double) std::nextafter(FLT_MIN, 0.0f) }) {
+        expect(!accepts(MOE_COOP_ACT_SOFTCAP, v, 1.0, -1, 0, E), "softcap act_limit below FLT_MIN in fp32 refused", v);
+        expect(!accepts(MOE_COOP_ACT_SOFTCAP, 1.0, v, -1, 0, E), "softcap act_limit2 below FLT_MIN in fp32 refused", v);
+    }
+    for (double v : { (double) FLT_MIN, below, 1.0, (double) FLT_MAX })
+        expect(accepts(MOE_COOP_ACT_SOFTCAP, v, 1.0, -1, 0, E) && accepts(MOE_COOP_ACT_SOFTCAP, 1.0, v, -1, 0, E),
+               "softcap limits of at least FLT_MIN in fp32 accepted", v);
+    const int64_t lo = std::numeric_limits<int>::min(), hi = std::numeric_limits<int>::max();
+    const int64_t refused[][2] = { { -T, 0 }, { -1, T - 1 }, { T, T + 4 }, { hi + 1, hi + 2 }, { lo - 1, 0 }, { -1, lo - 1 },
+                                   { 4, 3 }, { 0, E + 1 }, { 16, 17 + E } };
+    const int64_t accepted[][2] = { { 0, 0 }, { 0, E }, { 16, 16 + E }, { -1, -5 }, { lo, hi }, { hi, hi } };
+    for (const auto& r : refused) expect(!accepts(MOE_COOP_ACT_SILU, 1.0, 1.0, r[0], r[1], E), "expert range refused", (double) r[0]);
+    for (const auto& r : accepted) expect(accepts(MOE_COOP_ACT_SILU, 1.0, 1.0, r[0], r[1], E), "expert range accepted", (double) r[0]);
+    return done("ISSUE8_SCALARS");
+}
+'''
+
+HARNESS_8_DISJOINT = PRE_8 + r'''
+static bool accepts(const std::vector<PqxRdnaMoeSpan>& w, const std::vector<PqxRdnaMoeSpan>& r) {
+    try { pqx_rdna_moe_check_disjoint(w.data(), w.size(), r.data(), r.size()); } catch (const std::runtime_error&) { return false; }
+    return true;
+}
+int main() {
+    const uintptr_t W = 0x7f0000000000ull, R = 0x7f0200000000ull, L = 0x1000, G4 = uintptr_t(1) << 32;   // above 2^32
+    const char* wn[] = { "yh", "gu", "a_had", "out", "out_dst" };
+    const char* rn[] = { "y", "sel", "weights", "gu_trellis", "gu_suh", "gu_svh", "d_trellis", "d_suh", "d_svh",
+                         "g_bias", "u_bias", "d_bias" };
+    std::vector<PqxRdnaMoeSpan> w, r;   // a gap of L after each tensor
+    for (uintptr_t i = 0; i < 5; ++i) w.push_back({ W + 2 * i * L, W + (2 * i + 1) * L, wn[i] });
+    for (uintptr_t j = 0; j < 12; ++j) r.push_back({ R + 2 * j * L, R + (2 * j + 1) * L, rn[j] });
+    expect(accepts(w, r) && accepts(w, std::vector<PqxRdnaMoeSpan>(r.begin(), r.begin() + 9)),
+           "disjoint tensors accepted, with and without the optional biases", 0);
+    int pairs = 0, cross = 0;
+    for (size_t i = 0; i < 5; ++i)
+        for (size_t j = 0; j < 5; ++j) {
+            if (i == j) continue;
+            pairs += i < j;
+            auto v = w;
+            for (const PqxRdnaMoeSpan& o : { w[i], PqxRdnaMoeSpan{ w[i].hi - 1, w[i].hi - 1 + L, wn[j] },
+                                             PqxRdnaMoeSpan{ w[i].lo + 1 - L, w[i].lo + 1, wn[j] },
+                                             PqxRdnaMoeSpan{ w[i].lo + 8, w[i].lo + 16, wn[j] } }) {
+                v[j] = { o.lo, o.hi, wn[j] };
+                expect(!accepts(v, r), "two written tensors that overlap refused", (double) (i * 10 + j));
+            }
+            for (const PqxRdnaMoeSpan& o : { PqxRdnaMoeSpan{ w[i].hi, w[i].hi + L, wn[j] }, PqxRdnaMoeSpan{ w[i].lo - L, w[i].lo, wn[j] } }) {
+                v[j] = o;
+                expect(accepts(v, r), "two written tensors that only touch accepted", (double) (i * 10 + j));
+            }
+        }
+    for (size_t i = 0; i < 5; ++i)
+        for (size_t j = 0; j < 12; ++j) {
+            auto v = r;
+            for (const PqxRdnaMoeSpan& o : { w[i], PqxRdnaMoeSpan{ w[i].hi - 1, w[i].hi + 7, rn[j] },
+                                             PqxRdnaMoeSpan{ w[i].lo - 7, w[i].lo + 1, rn[j] },
+                                             PqxRdnaMoeSpan{ w[i].lo + L / 2, w[i].lo + L / 2 + 8, rn[j] } }) {
+                v[j] = { o.lo, o.hi, rn[j] };
+                ++cross;
+                expect(!accepts(w, v), "a written tensor that overlaps an input refused", (double) (i * 100 + j));
+            }
+            for (const PqxRdnaMoeSpan& o : { PqxRdnaMoeSpan{ w[i].lo - 8, w[i].lo, rn[j] }, PqxRdnaMoeSpan{ w[i].hi, w[i].hi + 8, rn[j] } }) {
+                v[j] = o;
+                expect(accepts(w, v), "an input that only touches a written tensor accepted", (double) (i * 100 + j));
+            }
+        }
+    auto v = r;
+    v[1] = v[0];
+    v[8] = v[4];
+    expect(accepts(w, v), "inputs that alias each other accepted", 0);
+    auto x = w;
+    x[4] = { w[0].lo + G4, w[0].hi + G4, "out_dst" };   // the low 32 bits of yh, 4 GiB higher
+    v = r;
+    v[0] = { w[1].lo + G4, w[1].hi + G4, "y" };
+    expect(accepts(x, v), "tensors 4 GiB apart with the same low 32 bits accepted", 0);
+    std::printf("written pairs %d, written-input overlaps %d\n", pairs, cross);
+    return done("ISSUE8_DISJOINT");
+}
+'''
+
+HARNESS_8_PREWARM = PRE_8 + r'''
+int main() {
+    std::atomic<bool> warmed{ false };
+    int prewarm_calls = 0, probe_calls = 0;
+    bool threw = false;
+    try {
+        // Allocation-failure control: void prewarm returns after silent OOM, probe detects null slot-1 block and throws
+        pqx_rdna_moe_run_prewarm(warmed, [&] () { ++prewarm_calls; }, [&] () {
+            ++probe_calls;
+            throw std::runtime_error("moe_decode: parameter block allocation failed");
+        });
+    } catch (const std::runtime_error&) { threw = true; }
+    expect(threw && !warmed.load(std::memory_order_acquire) && prewarm_calls == 1 && probe_calls == 1,
+           "prewarm allocation failure throws and leaves warmed false", 0);
+    bool ok = true;
+    try {
+        pqx_rdna_moe_run_prewarm(warmed, [&] () { ++prewarm_calls; }, [&] () { ++probe_calls; });
+    } catch (...) { ok = false; }
+    expect(ok && warmed.load(std::memory_order_acquire) && prewarm_calls == 2 && probe_calls == 2,
+           "checked prewarm publishes warmed only after probe succeeds", 0);
+    try {
+        pqx_rdna_moe_run_prewarm(warmed, [&] () { ++prewarm_calls; }, [&] () { ++probe_calls; });
+    } catch (...) { ok = false; }
+    expect(ok && warmed.load(std::memory_order_acquire) && prewarm_calls == 3 && probe_calls == 2,
+           "repeat prewarm skips probe once warmed", 0);
+    return done("ISSUE8_PREWARM");
+}
+'''
+
+# Issue #8: the lines that must exist only in a ROCm build of csrc/bindings.cpp
+ROCM_ONLY = ('#include "rocm/quant/exl3_gemv_multirow_rdna.cuh"', 'm.def("rdna_moe",', 'm.def("rdna_moe_fits",',
+             'm.def("rdna_moe_prewarm",')
+ROCM_SCOPE_CONTROLS = {   # source with the needle X -> whether X is ROCm-only
+    "#if defined(USE_ROCM)\nX\n#endif": True, "#if defined(USE_ROCM)\n#ifdef Y\nX\n#endif\n#endif": True,
+    "X": False, "#if defined(USE_ROCM)\n#else\nX\n#endif": False, "#if !defined(USE_ROCM)\nX\n#endif": False,
+    "#if 0\n#elif defined(USE_ROCM)\nX\n#endif": False, "#if defined(USE_ROCM)\n// X\n#endif\nX": False,
+    "#if defined(USE_ROCM)\nX\nX\n#endif": False, "#if defined(USE_ROCM)\n#if !defined(USE_ROCM)\nX\n#endif\n#endif": False,
+    "#if defined(USE_ROCM)\nX": False, "#if defined(USE_ROCM)\n#if 0\nX\n#endif\n#endif": False,
+    "#if defined(USE_ROCM)\n/* X */\n#endif": False, "#if defined(USE_ROCM)\n/* X */\n#endif\nX": False,
+    "/*\n#if defined(USE_ROCM)\n*/\nX": False}
+_CPP_COMMENT_OR_STR = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
+
+
+def rocm_only_findings(text: str, needles=ROCM_ONLY) -> list:
+    """The needles that are not on exactly one code line inside `#if defined(USE_ROCM)`: every enclosing conditional
+    in its #if branch, not disabled by `#if 0`, and no other one that names USE_ROCM. Comments do not count."""
+    cleaned = _CPP_COMMENT_OR_STR.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "\n" * m.group(0).count("\n"), text)
+    stack, found = [], {n: [] for n in needles}
+    for code in cleaned.splitlines():
+        d = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", code)
+        if d and d.group(1).startswith("if"):
+            stack.append(" ".join(f"#{d.group(1)} {d.group(2)}".split()))
+        elif d and not stack:
+            return [f"#{d.group(1)} without #if"]
+        elif d:
+            stack[-1:] = [] if d.group(1) == "endif" else [f"#{d.group(1)}"]   # #elif or #else: not the #if branch
+        else:
+            for n in needles:
+                if n in code:
+                    found[n].append(list(stack))
+    bad = [f"unterminated {stack}"] if stack else []
+    for n, frames in found.items():
+        if len(frames) != 1 or "#if defined(USE_ROCM)" not in frames[0] or any(
+                not f.startswith("#if") or re.fullmatch(r"#if\s+\(*0\)*", f) or ("USE_ROCM" in f and f != "#if defined(USE_ROCM)")
+                for f in frames[0]):
+            bad.append(f"{n} must be on one line inside #if defined(USE_ROCM), found under {frames}")
+    return bad
+
+
+def rocm_scope_control_failures() -> list:
+    return [src for src, want in ROCM_SCOPE_CONTROLS.items() if (not rocm_only_findings(src, ("X",))) != want]
+
+
+def grab(pattern: str, text: str, rel: str) -> str:
+    """The last group (or the whole match) of the first match of pattern."""
+    m = re.search(pattern, text, re.M | re.S)
+    if not m:
+        raise Missing(f"{rel}: no match for {pattern!r}")
+    return m.group(m.lastindex or 0)
+
 
 def declaration(headers: str, fn: str) -> str:
     m = re.search(rf"\bvoid\s+{fn}\s*\((.*?)\);", headers, re.S)
@@ -663,6 +941,33 @@ def main() -> int:
             + "\n    }\n};"))
         run("issue7_C", h7, O3)
         run("issue7_C_ofast_control", h7, OFAST)
+
+        q8 = "csrc/vendor/exllamav3_ext/rocm/quant/"
+        mrel = q8 + "exl3_gemv_multirow_rdna.cu"
+        mr = rd(mrel)
+        bounds = {mrel + "h": ("EXL3_HALF_BITS",), q8 + "exl3_mgemv_rdna.cuh": ("EXL3_MGEMV_SEG_COUNTERS", "EXL3_MGEMV_RED_COUNTERS"),
+                  q8 + "exl3_gemv_kernel_rdna.cuh": ("EXL3_GEMV_SPLITK_MAX_TILES",), "csrc/vendor/exllamav3_ext/quant/exl3_moe_coop.cuh":
+                  tuple(f"MOE_COOP_ACT_{a}" for a in ("SILU", "GELU", "RELU2", "SILU_OAI", "SOFTCAP"))}
+        h8 = lambda body: body.replace("@DEFINES@", "\n".join(
+            grab(rf"^#define\s+{n}\b.*?$", rd(r), r) for r, names in bounds.items() for n in names)).replace(
+            "@GUARDS@", lines_between(bc, "// ---- rdna_moe guards", "// ---- end of rdna_moe guards", "csrc/bindings.cpp"))
+        tiles = q8 + "exl3_gemv_tiles_rdna.cuh"
+        run("issue8_fits", lambda: h8(HARNESS_8_FITS).replace(
+            "@WIDTH@", grab(r"^template <int bits>\s*struct Exl3Width\s*\{.*?\};", rd(tiles), tiles)).replace(
+            "@VENDOR@", lines_between(mr, "static inline bool exl3_gemv_mr_k_ok(", "return K >= EXL3_HALF_BITS(1)", mrel) + "\n}\n"
+            + lines_between(mr, "bool exl3_rocm_moe_decode_fits(int S", "&& exl3_gemv_mr_k_ok(K_gu, cb_gu) &&", mrel) + "\n}").replace(
+            "@INDEX@", grab(r"constexpr int tile_elements = Exl3Width<bits>::tile_u16;.*?"
+                            r"\(B \+ (\(k_tile \* n_tiles \+ tile_n\) \* tile_elements)\);", mr, mrel)), O3)
+        run("issue8_scalars", lambda: h8(HARNESS_8_SCALARS), O3)
+        run("issue8_scalars_ofast_control", lambda: h8(HARNESS_8_SCALARS), OFAST)
+        run("issue8_disjoint", lambda: h8(HARNESS_8_DISJOINT), O3)
+        run("issue8_prewarm", lambda: h8(HARNESS_8_PREWARM), O3)
+    scope = [f"FAIL: scope control {src!r}" for src in rocm_scope_control_failures()] + [
+        f"FAIL: csrc/bindings.cpp: {f}" for f in rocm_only_findings(bc)]
+    results["issue8_rocm_guard"] = (1 if scope else 0, "\n".join(scope + [
+        f"ISSUE8_ROCM_GUARD lines={len(ROCM_ONLY)} controls={len(ROCM_SCOPE_CONTROLS)} fail={len(scope)}"]))
+    print(f"== issue8_rocm_guard rc={results['issue8_rocm_guard'][0]}\n{results['issue8_rocm_guard'][1]}", flush=True)
+
     def control_failed_at_runtime(key: str, tag: str) -> bool:
         rc, out = results[key]
         return rc == 1 and not out.startswith("COMPILE:") and bool(re.search(rf"^{tag} cases=\d+ fail=[1-9]\d*$", out, re.M))
@@ -670,8 +975,10 @@ def main() -> int:
     ok = (results["issue6"][0] == 0 and control_failed_at_runtime("issue6_control_32bit_max", "ISSUE6")
           and results["issue11"][0] == 0 and control_failed_at_runtime("issue11_control_32bit_min", "ISSUE11")
           and results["issue1"][0] == 0 and results["issue7_plan"][0] == 0 and results["issue7_C"][0] == 0
-          and all(results[k][0] == 0 for k in ("issue12", "issue9_max_rows", "issue9_scratch", "issue9_scratch_hip"))
-          and control_failed_at_runtime("issue7_C_ofast_control", "ISSUE7_C") and not unbound)
+          and all(results[k][0] == 0 for k in ("issue12", "issue9_max_rows", "issue9_scratch", "issue9_scratch_hip", "issue8_fits",
+                                               "issue8_scalars", "issue8_disjoint", "issue8_prewarm", "issue8_rocm_guard"))
+          and control_failed_at_runtime("issue7_C_ofast_control", "ISSUE7_C")
+          and control_failed_at_runtime("issue8_scalars_ofast_control", "ISSUE8_SCALARS") and not unbound)
     print("issue7 float arguments checked:", named)
     print("issue7 named arguments:", sum(len(v) for v in FINITE_ROSTER.values()), "in", len(FINITE_ROSTER), "_C entrypoints")
     if unbound:

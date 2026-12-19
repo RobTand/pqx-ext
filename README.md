@@ -8,7 +8,7 @@ The kernels it adapts from `exllamav3` are compiled from the copies in `csrc/`.
 
 | Module | Contents |
 |---|---|
-| `pqx_ext._C` | Dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, `mul1_ring` and n-gram, uniform-K MoE |
+| `pqx_ext._C` | Dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, `mul1_ring` and n-gram, uniform-K MoE (on ROCm also `rdna_moe`) |
 | `pqx_ext._optionb` | `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2`: mixed-K MoE decode |
 | `pqx_ext._ext_rates` | `ExtRatesPlan` and `is_serving_k2`: extended half rates (`gemv`, `mma`, `reconstruct`) |
 
@@ -39,6 +39,27 @@ on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
 - `reconstruct_slice` checks the dtype, shape, device, contiguity, storage
   bounds, alignment and overlap of its inputs. It accepts the strict rates
   `1` to `8`, and `1.5`, `2.5` and `3.5` with `mul1`.
+- On ROCm only, `pqx_ext._C` also has `rdna_moe`, `rdna_moe_fits` and
+  `rdna_moe_prewarm`. A CUDA build does not export them. `rdna_moe` is the
+  fused MoE decode for `bsz * top_k <= 64`, with scratch that the caller
+  owns. It checks the device, dtype, shape, layout, storage bounds,
+  alignment and overlap of its tensors, and its rates, activation limits
+  and expert range. `rdna_moe_fits(S, Hi, I, Ho, K_gu, cb_gu, K_d, cb_d,
+  gated=True)` tells if a shape and rate are in the kernel bounds. The half
+  rates (`K` 17 to 19, `cb` 2) need `EXL3_ROCM_HALF_GEMV` on (the default).
+  With `min_expert < 0`, each `sel` value must be in `[0, E)`; the kernels
+  do not check it. Like `exl3_moe_coop`, the pointer tables (`gu_*`, `d_*`,
+  optional `*_bias`) hold device addresses that `rdna_moe` does not copy to
+  the host so the call stays graph-capturable; the caller must keep their
+  backing weight, scale and bias tensors valid, aligned, live and disjoint
+  from `yh`, `gu`, `a_had`, `out` and `out_dst`.
+- The first `rdna_moe` call on a device allocates a parameter block. Before
+  graph capture, call `rdna_moe_prewarm(device)` (which verifies slot-1
+  allocation via a zero-expert probe synchronized on the current stream) or
+  run `rdna_moe` once without capture. Before that, `rdna_moe` refuses a
+  capturing stream.
+- The parameter block is one per device, not one per stream. Do not run
+  two `rdna_moe` calls on two streams of one device at the same time.
 
 ## Install from source
 
@@ -93,6 +114,9 @@ The 0.2.0 sources were built and import-tested on two targets:
   spills, zero stack frames and zero `LDL`/`STL` in the 14 `_optionb` kernels
   and the 17 `_ext_rates` kernels.
 - ROCm `gfx1201` on `x86_64`.
+
+`rdna_moe`, `rdna_moe_fits` and `rdna_moe_prewarm` were added after that
+test. No ROCm build or GPU run covers them yet.
 
 Other CUDA and ROCm targets, and the wheels from
 `.github/workflows/wheels.yml`, are built on demand. Validate them on the
