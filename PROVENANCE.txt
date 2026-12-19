@@ -23,6 +23,10 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
                        use it; reconstruct-only plans (max_rows 0, or k2 3, 5 or 7) without scratch.
   csrc/bindings.cpp    adds reconstruct_slice (as exllamav3 bindings.cpp), module info(), and finite_args<>, which refuses
                        a non-finite float argument of eight vendored entrypoints before they run.
+  ROCm staging         csrc/vendor/ stays byte-identical to exllamav3 v1.7.4 on disk and in the sdist. A ROCm build
+                       of setup.py rewrites one line of the staged copy of csrc/vendor/exllamav3_ext/ngram.cu in
+                       build/hip_src/: std::min(n_runs, r + group) in build_tasks becomes a size_t comparison, so
+                       hipify cannot narrow it to int. The build stops if that text does not occur exactly once.
 
 sha256  path
 dd2d54adc7f640a8e208f949ce2b8bd8b81bfd4ceb8cf02adf9ddc05ac4056b7  csrc/bindings.cpp

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Host tests of the csrc/ guards of issues #1, #6, #7, #9 and #12 (not part of the package; needs g++).
+"""Host tests of the csrc/ guards of issues #1, #6, #7, #9, #11 and #12 (not part of the package; needs g++ and
+setuptools).
 Each harness compiles a slice of the real source, so the test tracks the code it guards:
   #6  the weight_ranges_ merge and the out-overlap check of OptionBMoePlan, after hipify's literal std max/min
       rewrite, against HIP's int-only host max/min, at 64-bit addresses;
@@ -11,9 +12,12 @@ Each harness compiles a slice of the real source, so the test tracks the code it
   #9  the ExtRatesPlan max_rows range (0 is reconstruct-only), and the serving scratch block of ext_rates_host.cu with
       a stub buffer: layout, sharing and growth per (device, stream), isolation, release with the last plan, capture
       refusals, a failed growth, and 8 threads;
+  #11 the build_tasks run grouping of the vendored ngram.cu as setup.py stages it for ROCm, after hipify, against
+      HIP's int-only host min, at 1 to SIZE_MAX / 16 runs; the unstaged source is the control;
   #12 the OptionBMoePlan swiglu_softcap limits, checked after the fp32 cast against FLT_MIN.
 Usage: python -I -B tools/test_csrc_guards.py [--root REPO]. Exit 0 when every case passes."""
 import argparse
+import importlib.util
 import re
 import subprocess
 import sys
@@ -114,6 +118,43 @@ CONTROL_MERGE_6 = r'''
             weight_ranges_[wr_n++] = r;
     }
     weight_ranges_.resize(wr_n);'''
+
+HARNESS_11 = PRE + r'''
+int max(int a, int b) { return a > b ? a : b; }   // HIP's host global max and min take int only
+int min(int a, int b) { return a < b ? a : b; }
+struct Runs {   // n_ runs of { 2 i, 1 } without storage; an index past the end throws
+    size_t n_;
+    size_t size() const { return n_; }
+    std::pair<int64_t, int64_t> operator[](size_t i) const {
+        if (i >= n_) throw std::out_of_range("runs");
+        return { (int64_t) i * 2, 1 };
+    }
+};
+static void build_tasks(const Runs& runs, std::vector<std::pair<int64_t, int64_t>>& tasks, size_t max_tasks) {
+@BODY@
+}
+int main() {
+    const size_t M = size_t(1) << 31, G = size_t(1) << 32, max_tasks_list[] = { 2, 16, 512 };
+    const size_t ns[] = { 1, 64, 65, 512, 513, 1024, M - 1, M, M + 1, M + 513, G - 1, G, G + 17, (size_t(1) << 40) + 123, SIZE_MAX / 16 };
+    for (size_t max_tasks : max_tasks_list)
+        for (size_t n : ns) {
+            std::vector<std::pair<int64_t, int64_t>> tasks;
+            bool oob = false;
+            try { build_tasks(Runs{ n }, tasks, max_tasks); } catch (const std::out_of_range&) { oob = true; }
+            const size_t group = (n + max_tasks - 1) / max_tasks;
+            size_t r = 0;
+            bool ok = !oob && tasks.size() <= max_tasks;
+            for (const auto& t : tasks) {   // a task covers runs [first / 2, (end + 1) / 2): contiguous, 1 to group runs
+                const size_t r0 = (size_t) t.first / 2, r1 = ((size_t) t.second + 1) / 2;
+                ok = ok && t.first % 2 == 0 && t.second > t.first && t.second % 2 == 1 && r0 == r && r1 > r0 && r1 - r0 <= group;
+                r = r1;
+            }
+            if (!(ok && r == n)) std::printf("max_tasks=%zu tasks=%zu: ", max_tasks, tasks.size());
+            expect(ok && r == n, oob ? "runs[] index past the end" : "tasks partition [0, n_runs)", (double) n);
+        }
+    return done("ISSUE11");
+}
+'''
 
 HARNESS_1 = PRE + r'''
 struct I32 { int v; };   // signed 32-bit int that refuses to overflow, as the kernel's int arithmetic must not
@@ -529,6 +570,15 @@ def float_params(params: str) -> list:
     return [p.split()[-1] for p in (" ".join(x.split()) for x in params.split(",")) if re.match(r"(const )?float \w+$", p)]
 
 
+def staged_source(root: Path, dst: Path, rel: str) -> str:
+    """rel as a ROCm build of root stages it: root's setup.py stage_hip_sources with its default src csrc/."""
+    spec = importlib.util.spec_from_file_location("pqx_setup", root / "setup.py")
+    setup_py = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup_py)
+    setup_py.stage_hip_sources(dst / "csrc")
+    return (dst / rel).read_text(encoding="utf-8")
+
+
 def build_run(td: Path, name: str, code: str, flags: list) -> tuple:
     src, exe = td / f"{name}.cpp", td / name
     src.write_text(code)
@@ -555,7 +605,7 @@ def main() -> int:
         def run(key, make, flags):
             try:
                 results[key] = build_run(td, key, make(), flags)
-            except Missing as exc:
+            except (Missing, SystemExit) as exc:
                 results[key] = (2, f"FAIL: {exc}")
             print(f"== {key} rc={results[key][0]}\n{results[key][1]}", flush=True)
 
@@ -565,6 +615,13 @@ def main() -> int:
         run("issue6", lambda: h6(hipify(lines_between(host, "std::sort(weight_ranges_.begin()", "weight_ranges_.resize(wr_n);", rel))),
             ["-O3", "-Wall", "-Wextra"])
         run("issue6_control_32bit_max", lambda: h6(CONTROL_MERGE_6), ["-O3", "-w"])
+
+        nrel = "csrc/vendor/exllamav3_ext/ngram.cu"
+        h11 = lambda text: HARNESS_11.replace("@BODY@", hipify(lines_between(lines_between(
+            text, "static void build_tasks(", "tasks.emplace_back(", nrel), "size_t n_runs = runs.size();", "tasks.emplace_back(", nrel)
+            + "\n    }"))
+        run("issue11", lambda: h11(staged_source(root, td / "hip_src", nrel)), ["-O3", "-Wall", "-Wextra"])
+        run("issue11_control_32bit_min", lambda: h11(rd(nrel)), ["-O3", "-w"])
 
         packed = re.search(r"g_packed \+= (.+);", vendor).group(1)
         out = re.search(r"\(\(int4\*\) g_unpacked\) \+ (.+);", vendor).group(1)
@@ -611,6 +668,7 @@ def main() -> int:
         return rc == 1 and not out.startswith("COMPILE:") and bool(re.search(rf"^{tag} cases=\d+ fail=[1-9]\d*$", out, re.M))
 
     ok = (results["issue6"][0] == 0 and control_failed_at_runtime("issue6_control_32bit_max", "ISSUE6")
+          and results["issue11"][0] == 0 and control_failed_at_runtime("issue11_control_32bit_min", "ISSUE11")
           and results["issue1"][0] == 0 and results["issue7_plan"][0] == 0 and results["issue7_C"][0] == 0
           and all(results[k][0] == 0 for k in ("issue12", "issue9_max_rows", "issue9_scratch", "issue9_scratch_hip"))
           and control_failed_at_runtime("issue7_C_ofast_control", "ISSUE7_C") and not unbound)

@@ -148,8 +148,10 @@ def sdist_egg_info_and_version_never_import_torch():
             cp = subprocess.run([sys.executable, "-I", "-B", "-c", HOSTILE, *argv], cwd=tree, capture_output=True,
                                 text=True, env={k: v for k, v in os.environ.items() if k not in ("CUDA_HOME", "ROCM_HOME")})
             assert cp.returncode == 0, (argv, cp.stderr[-1500:])
+        (rel,) = S.hip_stage_patches()   # the sdist ships the vendored source unchanged; only ROCm staging rewrites it
         with tarfile.open(out / "pqx_ext-0.2.0.tar.gz") as tf:
             names = [m.name.split("/", 1)[1] for m in tf.getmembers() if m.isfile()]
+            assert tf.extractfile(f"pqx_ext-0.2.0/csrc/{rel.as_posix()}").read() == (ROOT / "csrc" / rel).read_bytes()
         csrc = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "csrc").rglob("*") if p.is_file())
         assert sorted(n for n in names if n.startswith("csrc/")) == csrc, "sdist csrc/ differs from the tree"
         assert {"setup.py", "manifest.json", "pqx_ext/__init__.py", "LICENSE"} <= set(names)
@@ -191,6 +193,64 @@ def stage_hip_sources_tracks_changes():
         assert S.stage_hip_sources(dst, src) == {Path("cuda_drv.cpp"), Path("hip_drv.cpp")}
         assert sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*") if p.is_file()) == [
             "a/foo.cuh", "a/foo_bar.cuh", "a/foo_bar_hip.cuh", "b.cu", "b.hip"]
+
+
+NGRAM_OLD, NGRAM_NEW = b"size_t r1 = std::min(n_runs, r + group);", b"size_t r1 = n_runs < r + group ? n_runs : r + group;"
+
+
+@test
+def rocm_staging_rewrites_ngram_build_tasks():
+    (rel, pair), = S.hip_stage_patches().items()
+    assert pair == (NGRAM_OLD, NGRAM_NEW) and f"csrc/{rel.as_posix()}" in S.M["sources"]["rocm"], (rel, pair)
+    orig = (ROOT / "csrc" / rel).read_bytes()
+    want = orig.replace(NGRAM_OLD, NGRAM_NEW)
+    assert orig.count(NGRAM_OLD) == 1 and want.splitlines()[1043].strip() == NGRAM_NEW, "ngram.cu:1044 is not the rewrite"
+    assert len(want.splitlines()) == len(orig.splitlines())
+    with tempfile.TemporaryDirectory() as td:
+        tree = copy_tree(Path(td) / "t")
+        T, staged = load_setup(tree), tree / "build/hip_src/csrc"
+        other = next(Path(s).relative_to("csrc") for s in T.M["sources"]["rocm"] if Path(s).relative_to("csrc") != rel)
+        with env(ROCM_HOME=td), fake_torch(hip=True):
+            T.extensions(list(T.MODULES))
+        assert (staged / rel).read_bytes() == want and (tree / "csrc" / rel).read_bytes() == orig
+
+        def older_staging():   # staged without the rewrite, with the hipify outputs of ngram.cu and an unrelated source
+            (staged / rel).write_bytes(orig)
+            for r in (rel, other):
+                (staged / T.hip_name(r)).write_text("hipified")
+            for p in staged.rglob("*"):
+                os.utime(p, (1_000_000, 1_000_000))
+
+        def upgraded() -> bool:
+            moved = [p.relative_to(staged) for p in staged.rglob("*") if p.is_file() and p.stat().st_mtime != 1_000_000]
+            assert moved == [rel] and (staged / T.hip_name(other)).exists(), moved
+            return (staged / rel).read_bytes() == want and not (staged / T.hip_name(rel)).exists()
+
+        older_staging()
+        assert T.stage_hip_sources(staged) == {rel, T.hip_name(rel)} and upgraded()
+        older_staging()
+        with env(ROCM_HOME=td), fake_torch(hip=True):
+            T.extensions(["C"])
+        assert upgraded(), "extensions() did not upgrade the staged ngram.cu"
+        (staged / T.hip_name(rel)).write_text("hipified")
+        for p in staged.rglob("*"):
+            os.utime(p, (1_000_000, 1_000_000))
+        assert T.stage_hip_sources(staged, tree / "csrc", require_patches=True) == set()
+        assert all((staged / r).stat().st_mtime == 1_000_000 for r in (rel, T.hip_name(rel))), "a rerun touched ngram.cu"
+        # Fail closed, before any write: the old text 0 or 2 times, a missing target, 0 or 2 manifest entries
+        src, dst = Path(td) / "src", Path(td) / "dst"
+        (src / rel).parent.mkdir(parents=True)
+        for body, n in ((orig.replace(NGRAM_OLD, b""), 0), (NGRAM_OLD + b"\n" + NGRAM_OLD, 2)):
+            (src / rel).write_bytes(body)
+            assert refused(T.stage_hip_sources, dst, src, need=f"occurs {n} times") and not dst.exists(), n
+        (src / rel).unlink()
+        (src / "b.cu").write_text("x")
+        assert refused(lambda: T.stage_hip_sources(dst, src, require_patches=True), need=str(rel)) and not dst.exists()
+        assert T.stage_hip_sources(dst, src) == {Path("b.cu")}
+        rocm = [s for s in T.M["sources"]["rocm"] if Path(s).relative_to("csrc") != rel]
+        for extra in ([], [f"csrc/{rel.as_posix()}", "csrc/other/ngram.cu"]):
+            T.M["sources"]["rocm"] = rocm + extra
+            assert refused(T.stage_hip_sources, dst, src, need=f"lists {len(extra)} ngram.cu"), extra
 
 
 @test
