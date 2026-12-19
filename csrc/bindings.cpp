@@ -1,7 +1,8 @@
 // pqx_ext._C: the minimal EXL3 inference kernel surface (MIT).
-// The m.def lines are taken from exllamav3 v1.7.4 exllamav3_ext/bindings.cpp (MIT, Copyright (c) 2025
-// Turboderp). This file is the root of the source closure that scripts/compute_closure.py computes:
-// each header below, and only these, brings kernel sources into the build. Option B (OptionBMoePlan) and the
+// The m.def lines of the vendored entrypoints are taken from exllamav3 v1.7.4 exllamav3_ext/bindings.cpp (MIT,
+// Copyright (c) 2025 Turboderp). This file is the root of the source closure that scripts/compute_closure.py
+// computes: each header below, and only these, brings kernel sources into the build (pqx_bf16_fused.cuh brings
+// pqx_bf16_fused.cu, the fused BF16 decode helpers). Option B (OptionBMoePlan) and the
 // extended rates (ExtRatesPlan) are the separate modules pqx_ext._optionb and pqx_ext._ext_rates.
 #include <torch/extension.h>
 #include <pybind11/pybind11.h>
@@ -21,6 +22,7 @@
 #include "quant/exl3_devctx.cuh"
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
+#include "pqx_bf16_fused.cuh"
 #if defined(USE_ROCM)
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -429,6 +431,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("K_gu"), py::arg("cb_gu"), py::arg("K_d"), py::arg("cb_d"), py::arg("gated") = true);
     m.def("rdna_moe_prewarm", &pqx_rdna_moe_prewarm, "rdna_moe_prewarm", py::arg("device"));
 #endif
+
+    // Fused BF16 decode helpers (csrc/pqx_bf16_fused.cu), on CUDA and ROCm
+    m.def("bf16_rescale_to_fp16", &bf16_rescale_to_fp16, "bf16_rescale_to_fp16", py::arg("x_bf16"),
+          py::arg("suh_abs") = c10::nullopt, py::arg("suh_max") = c10::nullopt, py::arg("mode") = "auto",
+          py::arg("out_fp16") = c10::nullopt, py::arg("out_scale") = c10::nullopt);
+    m.def("fp32_unscale_to_bf16_into", &fp32_unscale_to_bf16_into, "fp32_unscale_to_bf16_into", py::arg("y"),
+          py::arg("scale"), py::arg("out_bf16"), py::arg("col_offset") = 0, py::arg("bias") = c10::nullopt,
+          py::arg("width") = c10::nullopt);
+    m.def("pqx_multi_gemv_bf16", &pqx_multi_gemv_bf16, "pqx_multi_gemv_bf16", py::arg("x_bf16"), py::arg("trellises"),
+          py::arg("suhs"), py::arg("svhs"), py::arg("widths"), py::arg("fp32_flags"), py::arg("out_bf16"),
+          py::arg("suh_abs") = c10::nullopt, py::arg("suh_max") = c10::nullopt, py::arg("mode") = "auto",
+          py::arg("bias") = c10::nullopt, py::arg("mcg") = false, py::arg("mul1") = true,
+          py::arg("x_fp16_buf") = c10::nullopt, py::arg("a_had_buf") = c10::nullopt, py::arg("scale_buf") = c10::nullopt,
+          py::arg("c_buf") = c10::nullopt);
 
     // mul1_ring embeddings and the ngram embedding sidecar
     m.def("ngram_hash_cpu", &ngram_hash_cpu, "ngram_hash_cpu");

@@ -8,7 +8,7 @@ The kernels it adapts from `exllamav3` are compiled from the copies in `csrc/`.
 
 | Module | Contents |
 |---|---|
-| `pqx_ext._C` | Dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, `mul1_ring` and n-gram, uniform-K MoE (on ROCm also `rdna_moe`) |
+| `pqx_ext._C` | Dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, fused BF16 decode helpers, `mul1_ring` and n-gram, uniform-K MoE (on ROCm also `rdna_moe`) |
 | `pqx_ext._optionb` | `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2`: mixed-K MoE decode |
 | `pqx_ext._ext_rates` | `ExtRatesPlan` and `is_serving_k2`: extended half rates (`gemv`, `mma`, `reconstruct`) |
 
@@ -60,6 +60,61 @@ on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
   capturing stream.
 - The parameter block is one per device, not one per stream. Do not run
   two `rdna_moe` calls on two streams of one device at the same time.
+
+## Fused BF16 decode helpers
+
+`pqx_ext._C` has three helpers for a BF16 activation, on CUDA and on ROCm.
+Each helper checks the device, dtype, shape, contiguity, storage bounds,
+alignment and overlap of its tensors before it starts a kernel. It runs on
+the current stream of the device of its first tensor and does not
+synchronize. With `M == 0` it checks its arguments and starts no kernel.
+
+- `bf16_rescale_to_fp16(x_bf16, suh_abs=None, suh_max=None, mode="auto",
+  out_fp16=None, out_scale=None)` returns `(x_fp16, scale)`. `x_bf16` is
+  `(M, K)` `bfloat16`, with `K` a positive multiple of 128, and `x_fp16`
+  is `(M, K)` `float16`. `mode` is one of these values:
+  - `"off"`: `x_fp16` is `x` in `float16`. `scale` is `None`.
+  - `"clamp"`: `x` is clamped to `[-65504, 65504]` first. `scale` is
+    `None`.
+  - `"auto"`: needs `suh_abs` (`(K,)` `float32`) and `suh_max` (`()` or
+    `(1,)` `float32`). Each row gets a scale `s >= 1` (the formula is in
+    `csrc/pqx_bf16_fused.cuh`). `scale` is `(M, 2)` `float32` and holds
+    `first = sqrt(s)` and `second = s / first`, and
+    `x_fp16 = (x / first) / second`.
+
+  `out_scale` is refused with `"clamp"` and `"off"`.
+- `fp32_unscale_to_bf16_into(y, scale, out_bf16, col_offset=0, bias=None,
+  width=None)` writes `n = width` (default `y.size(1)`) columns of `y` into
+  `out_bf16[:, col_offset:col_offset + n]`. `y` is `(M, y_cols)` `float32`,
+  or `float16` without a scale. With a scale, each value is
+  `bfloat16(clamp((y * first) * second, -BF16_MAX, BF16_MAX))`, else
+  `bfloat16(y)`. A `bias` (`(n,)` `bfloat16`) is added to that value in
+  `float32`, and the sum is rounded to `bfloat16`.
+- `pqx_multi_gemv_bf16(x_bf16, trellises, suhs, svhs, widths, fp32_flags,
+  out_bf16, suh_abs=None, suh_max=None, mode="auto", bias=None, mcg=False,
+  mul1=True, x_fp16_buf=None, a_had_buf=None, scale_buf=None, c_buf=None)`
+  does one rescale, then `exl3_gemm` and the unscale of each of 1 to 4
+  leaves, into adjacent column ranges of `out_bf16` (`(M, sum(widths))`).
+  The trellis of leaf `i` is `(K / 16, n_pad / 16, tile)` `int16`, with
+  `n_pad` a multiple of 128, `0 < widths[i] <= n_pad`, and 1 to 8 bits, or
+  1.5, 2.5 or 3.5 bits with `mul1`. `suhs[i]` is `(K,)` and `svhs[i]` is
+  `(n_pad,)` `float16`. The GEMM output of a leaf is `float32` with mode
+  `"auto"` or with `fp32_flags[i]`, else `float16`.
+- Scratch of `pqx_multi_gemv_bf16`: `x_fp16_buf` `(M, K)` `float16`,
+  `scale_buf` `(M, 2)` `float32` (mode `"auto"` only), `a_had_buf`
+  `(M, K)` `float16`, and `c_buf` with at least `M * max(n_pad)` elements of
+  `float32` when a leaf has a `float32` output, else of `float32` or
+  `float16`. The call allocates each buffer that is not given. With all of
+  them given, the helpers allocate nothing. `exl3_gemm` keeps its own
+  first-use behavior: before graph capture, run each shape once.
+- The written tensors must not overlap each other or an input. Trellises,
+  `suhs`, `svhs` and the scratch buffers must be 16-byte aligned.
+- Each maximum and clamp keeps a NaN. Each `float32` operation gives the
+  IEEE-754 result with subnormals on every denormal mode, also with
+  `--use_fast_math` (CUDA) and `-fgpu-flush-denormals-to-zero` (ROCm).
+  The 128-column block sums of `"auto"` are added in a fixed order: 8
+  columns in each of 16 lanes, then the 16 lanes. A framework that adds in
+  a different order can get a slightly different `s` when `s > 1`.
 
 ## Install from source
 
@@ -118,6 +173,11 @@ The 0.2.0 sources were built and import-tested on two targets:
 `rdna_moe`, `rdna_moe_fits` and `rdna_moe_prewarm` were added after that
 test. No ROCm build or GPU run covers them yet.
 
+The fused BF16 decode helpers were also added after that test. Host tests
+cover their guards and scalar math, and an `nvcc` compile with the `ptxas`
+and SASS gate covers their CUDA kernels. No GPU run and no ROCm compile
+covers them yet.
+
 Other CUDA and ROCm targets, and the wheels from
 `.github/workflows/wheels.yml`, are built on demand. Validate them on the
 target hardware before use.
@@ -127,7 +187,9 @@ target hardware before use.
 `tools/` is not part of the sdist or the wheel. `tools/audit_repo.py` checks
 the manifest, the sources, the license files, the sdist and the wheels.
 `tools/ptxas_gate.py` refuses a CUDA module with register spills, stack
-frames or local memory instructions. `tools/test_pqx_compat_ref.cpp` tests
+frames or local memory instructions. `tools/test_csrc_guards.py` compiles
+slices of `csrc/` and all of `csrc/pqx_bf16_fused.cuh` with `g++` and tests
+the guards and the host forms of the math. `tools/test_pqx_compat_ref.cpp` tests
 the exact reference forms of `csrc/pqx_compat.cuh` on the host. `tools/test_packaging.py`
 tests the command parsing, the ROCm staging and the host-path flags of
 `setup.py` without `torch` or a GPU.

@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MIT
+// Kernels and entrypoints of the fused BF16 decode helpers of pqx_ext._C (contract, guards and scalar math in
+// pqx_bf16_fused.cuh). Each kernel takes 256 threads and makes no assumption about the wave size. Each entrypoint
+// checks every tensor before it launches, runs on the current stream of the device of its first tensor, does not
+// synchronize, and allocates only the outputs and scratch that the caller does not give.
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include "pqx_bf16_fused.cuh"
+#include "quant/exl3_gemm.cuh"
+
+namespace {
+
+constexpr int kThreads = 256;
+constexpr int64_t kGridMax = 65535;
+
+// x (M, K) bf16 -> out (M, K) fp16 and scale (M, 2), mode "auto". The thread block takes rows in turn. It computes each
+// row as the host test computes it (pqx_bf16_lane_sum and pqx_bf16_block_bound in the same order), with the maxima
+// reduced in a tree: the order of a NaN-keeping max can change only which NaN or which sign of zero it gives, and the
+// clamp to 1 removes the sign. Every thread reaches every __syncthreads(): the loops around them have the same trip
+// count in the whole thread block.
+// One block per multiprocessor is enough (a block per row), so ptxas may keep every value in a register.
+__global__ void __launch_bounds__(kThreads, 1) pqx_bf16_rescale_auto_kernel(
+    const uint16_t* __restrict__ x, const float* __restrict__ suh_abs, const float* __restrict__ suh_max_p,
+    uint16_t* __restrict__ out, float* __restrict__ scale, int64_t M, int64_t K)
+{
+    __shared__ float smem[kThreads];
+    const int t = threadIdx.x, lane = t % kPqxBf16Lanes, group = t / kPqxBf16Lanes;
+    const int64_t blocks = K >> 7;
+    const float suh_max = suh_max_p[0];
+    #pragma unroll 1
+    for (int64_t row = blockIdx.x; row < M; row += gridDim.x)
+    {
+        const uint16_t* xr = x + row * K;
+        uint32_t amax = 0;                                 // the largest |x| as bf16 bits; a NaN is above Inf
+        for (int64_t k = t; k < K; k += kThreads)
+            amax = pqx_bf16_umax(amax, xr[k] & 0x7FFFu);
+        __syncthreads();                                   // the previous row has read smem[0]
+        smem[t] = pqx_bf16_ffrom(amax);
+        __syncthreads();
+        for (int s = kThreads / 2; s > 0; s >>= 1)
+        {
+            if (t < s)
+                smem[t] = pqx_bf16_ffrom(pqx_bf16_umax(pqx_bf16_fbits(smem[t]), pqx_bf16_fbits(smem[t + s])));
+            __syncthreads();
+        }
+        const float peak = pqx_bf16_peak(pqx_bf16_fbits(smem[0]));
+        float top = pqx_bf16_ffrom(0xFF800000u);           // -Inf: max(max_k norm_k, bound) of the row so far
+        for (int64_t b0 = 0; b0 < blocks; b0 += kThreads / kPqxBf16Lanes)
+        {
+            const int64_t b = b0 + group;
+            __syncthreads();                               // smem[0] (peak) or the previous lane sums are read
+            smem[t] = b < blocks ? pqx_bf16_lane_sum(xr, suh_abs, b * 128 + lane * kPqxBf16LaneCols, peak, suh_max, top)
+                                 : 0.0f;
+            __syncthreads();
+            if (lane == 0 && b < blocks)
+                top = pqx_fmax_nan(top, pqx_bf16_block_bound(smem + t));
+        }
+        __syncthreads();
+        smem[t] = top;
+        __syncthreads();
+        for (int s = kThreads / 2; s > 0; s >>= 1)
+        {
+            if (t < s)
+                smem[t] = pqx_fmax_nan(smem[t], smem[t + s]);
+            __syncthreads();
+        }
+        float first, second;
+        pqx_bf16_row_scale(peak, suh_max, smem[0], first, second);
+        if (t == 0)
+        {
+            scale[2 * row] = first;
+            scale[2 * row + 1] = second;
+        }
+        for (int64_t k = t; k < K; k += kThreads)
+            out[row * K + k] = pqx_bf16_rescale_one(xr[k], first, second);
+    }
+}
+
+// The element kernels: blockIdx.y and blockIdx.x step over rows and 256-column tiles, both capped at kGridMax. At
+// decode shapes each loop runs once; "unroll 1" keeps nvcc from a 64-bit division for the trip count of an unrolled loop.
+__global__ void __launch_bounds__(kThreads) pqx_bf16_to_fp16_off_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ out, int64_t M, int64_t K)
+{
+    #pragma unroll 1
+    for (int64_t row = blockIdx.y; row < M; row += gridDim.y)
+    {
+        #pragma unroll 1
+        for (int64_t c = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; c < K;
+             c += static_cast<int64_t>(gridDim.x) * kThreads)
+            out[row * K + c] = pqx_bf16_to_f16_off(x[row * K + c]);
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) pqx_bf16_to_fp16_clamp_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ out, int64_t M, int64_t K)
+{
+    #pragma unroll 1
+    for (int64_t row = blockIdx.y; row < M; row += gridDim.y)
+    {
+        #pragma unroll 1
+        for (int64_t c = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; c < K;
+             c += static_cast<int64_t>(gridDim.x) * kThreads)
+            out[row * K + c] = pqx_bf16_to_f16_clamp(x[row * K + c]);
+    }
+}
+
+// y (M, y_cols) fp32 -> out[:, col_offset : col_offset + n] bf16; scale (M, 2) and bias (n) may be null
+__global__ void __launch_bounds__(kThreads) pqx_fp32_unscale_to_bf16_kernel(
+    const float* __restrict__ y, int64_t y_cols, const float* __restrict__ scale, const uint16_t* __restrict__ bias,
+    uint16_t* __restrict__ out, int64_t out_cols, int64_t col_offset, int64_t n, int64_t M)
+{
+    const bool scaled = scale != nullptr, biased = bias != nullptr;
+    #pragma unroll 1
+    for (int64_t row = blockIdx.y; row < M; row += gridDim.y)
+    {
+        const float first = scaled ? scale[2 * row] : 1.0f, second = scaled ? scale[2 * row + 1] : 1.0f;
+        #pragma unroll 1
+        for (int64_t c = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; c < n;
+             c += static_cast<int64_t>(gridDim.x) * kThreads)
+            out[row * out_cols + col_offset + c] =
+                pqx_bf16_unscale_one(y[row * y_cols + c], scaled, first, second, biased, biased ? bias[c] : uint16_t(0));
+    }
+}
+
+// y (M, y_cols) fp16 -> out[:, col_offset : col_offset + n] bf16; bias (n) may be null
+__global__ void __launch_bounds__(kThreads) pqx_fp16_to_bf16_into_kernel(
+    const uint16_t* __restrict__ y, int64_t y_cols, const uint16_t* __restrict__ bias, uint16_t* __restrict__ out,
+    int64_t out_cols, int64_t col_offset, int64_t n, int64_t M)
+{
+    const bool biased = bias != nullptr;
+    #pragma unroll 1
+    for (int64_t row = blockIdx.y; row < M; row += gridDim.y)
+    {
+        #pragma unroll 1
+        for (int64_t c = static_cast<int64_t>(blockIdx.x) * kThreads + threadIdx.x; c < n;
+             c += static_cast<int64_t>(gridDim.x) * kThreads)
+            out[row * out_cols + col_offset + c] = pqx_bf16_unscale_one(pqx_f16_to_f32(y[row * y_cols + c]), false, 1.0f,
+                                                                        1.0f, biased, biased ? bias[c] : uint16_t(0));
+    }
+}
+
+dim3 element_grid(int64_t cols, int64_t rows)
+{
+    return dim3(static_cast<unsigned>(pqx_imin((cols + kThreads - 1) / kThreads, kGridMax)),
+                static_cast<unsigned>(pqx_imin(rows, kGridMax)));
+}
+
+void check_launch(const char* who)
+{
+    const cudaError_t e = cudaPeekAtLastError();
+    TORCH_CHECK(e == cudaSuccess, who, ": kernel launch failed: ", cudaGetErrorString(e));
+}
+
+template <class T> T* ptr(const at::Tensor& t) { return reinterpret_cast<T*>(t.data_ptr()); }
+template <class T> const T* ptr(const c10::optional<at::Tensor>& t) { return t ? reinterpret_cast<const T*>(t->data_ptr()) : nullptr; }
+
+at::Device device_of(const at::Tensor& t, const char* who, const char* name)
+{
+    TORCH_CHECK(t.defined() && t.is_cuda(), who, ": ", name, " must be a device tensor");
+    return t.device();
+}
+
+// The bytes of t after the checks that the kernels do not make: device, dtype, shape (-1: any size), layout, storage
+// and alignment
+PqxBf16Span tensor_span(const at::Tensor& t, const char* who, const char* name, const at::Device& dev,
+                        at::ScalarType dtype, at::IntArrayRef sizes, uintptr_t align)
+{
+    TORCH_CHECK(t.defined() && t.device() == dev, who, ": ", name, " must be a tensor on ", dev);
+    bool shape = t.dim() == static_cast<int64_t>(sizes.size());
+    for (size_t i = 0; shape && i < sizes.size(); ++i)
+        shape = sizes[i] < 0 || t.size(static_cast<int64_t>(i)) == sizes[i];
+    TORCH_CHECK(t.scalar_type() == dtype && shape, who, ": ", name, " must be a ", dtype, " tensor of shape ", sizes,
+                " (-1: any size), got ", t.scalar_type(), " ", t.sizes());
+    TORCH_CHECK(t.is_contiguous() && !t.is_neg() && !t.is_conj() && t.has_storage(), who, ": ", name,
+                " must be contiguous with storage, and not a negated or conjugated view");
+    return pqx_bf16_bytes(reinterpret_cast<uintptr_t>(t.data_ptr()), t.numel(), t.element_size(), t.storage_offset(),
+                          t.storage().nbytes(), align, who, name);
+}
+
+// The inputs of a rescale: x (M, K) bf16 and, for "auto", suh_abs (K) and suh_max (0-D or (1,)) float32
+std::vector<PqxBf16Span> rescale_reads(const at::Tensor& x, const c10::optional<at::Tensor>& suh_abs,
+                                       const c10::optional<at::Tensor>& suh_max, PqxBf16Mode mode, bool has_out_scale,
+                                       const at::Device& dev, const char* who)
+{
+    std::vector<PqxBf16Span> read{ tensor_span(x, who, "x_bf16", dev, at::kBFloat16, { -1, -1 }, 2) };
+    pqx_bf16_check_rescale(x.size(0), x.size(1), mode, suh_abs.has_value(), suh_max.has_value(), has_out_scale, who);
+    if (mode == PqxBf16Mode::kAuto)
+    {
+        read.push_back(tensor_span(*suh_abs, who, "suh_abs", dev, at::kFloat, { x.size(1) }, 4));
+        const std::vector<int64_t> max_shape(suh_max->dim() == 0 ? 0 : 1, 1);
+        read.push_back(tensor_span(*suh_max, who, "suh_max", dev, at::kFloat, max_shape, 4));
+    }
+    return read;
+}
+
+// Checked (M >= 1) launches of the rescale and of the unscale of columns [col_offset, col_offset + n) of out
+void launch_rescale(PqxBf16Mode mode, const at::Tensor& x, const c10::optional<at::Tensor>& suh_abs,
+                    const c10::optional<at::Tensor>& suh_max, const at::Tensor& x16,
+                    const c10::optional<at::Tensor>& scale, cudaStream_t stream, const char* who)
+{
+    const int64_t M = x.size(0), K = x.size(1);
+    const uint16_t* xp = ptr<uint16_t>(x);
+    uint16_t* op = ptr<uint16_t>(x16);
+    const dim3 rows(static_cast<unsigned>(pqx_imin(M, kGridMax))), tiles = element_grid(K, M);
+    if (mode == PqxBf16Mode::kAuto)
+        pqx_bf16_rescale_auto_kernel<<<rows, kThreads, 0, stream>>>(
+            xp, ptr<float>(*suh_abs), ptr<float>(*suh_max), op, ptr<float>(*scale), M, K);
+    else if (mode == PqxBf16Mode::kClamp)
+        pqx_bf16_to_fp16_clamp_kernel<<<tiles, kThreads, 0, stream>>>(xp, op, M, K);
+    else
+        pqx_bf16_to_fp16_off_kernel<<<tiles, kThreads, 0, stream>>>(xp, op, M, K);
+    check_launch(who);
+}
+
+void launch_unscale(const at::Tensor& y, const float* scale, const uint16_t* bias, at::Tensor& out, int64_t col_offset,
+                    int64_t n, cudaStream_t stream, const char* who)
+{
+    const int64_t M = y.size(0);
+    const dim3 tiles = element_grid(n, M);
+    if (y.scalar_type() == at::kHalf)
+        pqx_fp16_to_bf16_into_kernel<<<tiles, kThreads, 0, stream>>>(
+            ptr<uint16_t>(y), y.size(1), bias, ptr<uint16_t>(out), out.size(1), col_offset, n, M);
+    else
+        pqx_fp32_unscale_to_bf16_kernel<<<tiles, kThreads, 0, stream>>>(
+            ptr<float>(y), y.size(1), scale, bias, ptr<uint16_t>(out), out.size(1), col_offset, n, M);
+    check_launch(who);
+}
+
+}  // namespace
+
+std::tuple<at::Tensor, c10::optional<at::Tensor>> bf16_rescale_to_fp16(
+    const at::Tensor& x_bf16,
+    const c10::optional<at::Tensor>& suh_abs,
+    const c10::optional<at::Tensor>& suh_max,
+    const std::string& mode,
+    const c10::optional<at::Tensor>& out_fp16,
+    const c10::optional<at::Tensor>& out_scale)
+{
+    const char* who = "bf16_rescale_to_fp16";
+    const PqxBf16Mode m = pqx_bf16_mode(mode, who);
+    const at::Device dev = device_of(x_bf16, who, "x_bf16");
+    const at::cuda::CUDAGuard device_guard(dev);
+    const std::vector<PqxBf16Span> read = rescale_reads(x_bf16, suh_abs, suh_max, m, out_scale.has_value(), dev, who);
+    const int64_t M = x_bf16.size(0), K = x_bf16.size(1);
+    const auto opts = x_bf16.options();
+    const at::Tensor x16 = out_fp16 ? *out_fp16 : at::empty({ M, K }, opts.dtype(at::kHalf));
+    std::vector<PqxBf16Span> written{ tensor_span(x16, who, "out_fp16", dev, at::kHalf, { M, K }, 2) };
+    c10::optional<at::Tensor> scale;
+    if (m == PqxBf16Mode::kAuto)
+    {
+        scale = out_scale ? *out_scale : at::empty({ M, 2 }, opts.dtype(at::kFloat));
+        written.push_back(tensor_span(*scale, who, "out_scale", dev, at::kFloat, { M, 2 }, 4));
+    }
+    pqx_bf16_check_disjoint(written.data(), written.size(), read.data(), read.size(), who);
+    if (M > 0)
+        launch_rescale(m, x_bf16, suh_abs, suh_max, x16, scale, at::cuda::getCurrentCUDAStream(dev.index()).stream(), who);
+    return { x16, scale };
+}
+
+void fp32_unscale_to_bf16_into(
+    const at::Tensor& y,
+    const c10::optional<at::Tensor>& scale,
+    at::Tensor& out_bf16,
+    int64_t col_offset,
+    const c10::optional<at::Tensor>& bias,
+    const c10::optional<int64_t>& width)
+{
+    const char* who = "fp32_unscale_to_bf16_into";
+    const at::Device dev = device_of(y, who, "y");
+    const at::cuda::CUDAGuard device_guard(dev);
+    const bool y_half = y.scalar_type() == at::kHalf;
+    std::vector<PqxBf16Span> read{ tensor_span(y, who, "y", dev, y_half ? at::kHalf : at::kFloat, { -1, -1 },
+                                               y_half ? 2 : 4) };
+    const PqxBf16Span out = tensor_span(out_bf16, who, "out_bf16", dev, at::kBFloat16, { -1, -1 }, 2);
+    const int64_t M = y.size(0);
+    const int64_t n = pqx_bf16_check_unscale(M, y.size(1), y_half, scale.has_value(), out_bf16.size(0), out_bf16.size(1),
+                                             col_offset, width.has_value(), width.value_or(0), bias.has_value(),
+                                             bias && bias->dim() == 1 ? bias->size(0) : -1, who);
+    if (scale)
+        read.push_back(tensor_span(*scale, who, "scale", dev, at::kFloat, { M, 2 }, 4));
+    if (bias)
+        read.push_back(tensor_span(*bias, who, "bias", dev, at::kBFloat16, { n }, 2));
+    pqx_bf16_check_disjoint(&out, 1, read.data(), read.size(), who);
+    if (M > 0)
+        launch_unscale(y, ptr<float>(scale), ptr<uint16_t>(bias), out_bf16, col_offset, n,
+                       at::cuda::getCurrentCUDAStream(dev.index()).stream(), who);
+}
+
+void pqx_multi_gemv_bf16(
+    const at::Tensor& x_bf16,
+    const std::vector<at::Tensor>& trellises,
+    const std::vector<c10::optional<at::Tensor>>& suhs,
+    const std::vector<c10::optional<at::Tensor>>& svhs,
+    const std::vector<int64_t>& widths,
+    const std::vector<bool>& fp32_flags,
+    at::Tensor& out_bf16,
+    const c10::optional<at::Tensor>& suh_abs,
+    const c10::optional<at::Tensor>& suh_max,
+    const std::string& mode,
+    const c10::optional<at::Tensor>& bias,
+    bool mcg,
+    bool mul1,
+    const c10::optional<at::Tensor>& x_fp16_buf,
+    const c10::optional<at::Tensor>& a_had_buf,
+    const c10::optional<at::Tensor>& scale_buf,
+    const c10::optional<at::Tensor>& c_buf)
+{
+    static const char* const kTrellis[] = { "trellises[0]", "trellises[1]", "trellises[2]", "trellises[3]" };
+    static const char* const kSuh[] = { "suhs[0]", "suhs[1]", "suhs[2]", "suhs[3]" };
+    static const char* const kSvh[] = { "svhs[0]", "svhs[1]", "svhs[2]", "svhs[3]" };
+    const char* who = "pqx_multi_gemv_bf16";
+    const PqxBf16Mode m = pqx_bf16_mode(mode, who);
+    const size_t L = trellises.size();
+    pqx_bf16_check_lists(L, suhs.size(), svhs.size(), widths.size(), fp32_flags.size(), mcg, mul1, who);
+    const at::Device dev = device_of(x_bf16, who, "x_bf16");
+    const at::cuda::CUDAGuard device_guard(dev);
+    std::vector<PqxBf16Span> read = rescale_reads(x_bf16, suh_abs, suh_max, m, scale_buf.has_value(), dev, who);
+    const int64_t M = x_bf16.size(0), K = x_bf16.size(1);
+    std::vector<PqxBf16Span> written{ tensor_span(out_bf16, who, "out_bf16", dev, at::kBFloat16, { M, -1 }, 2) };
+    int64_t shapes[kPqxBf16MaxLeaves][3], n_pad[kPqxBf16MaxLeaves];
+    for (size_t i = 0; i < L; ++i)
+    {
+        read.push_back(tensor_span(trellises[i], who, kTrellis[i], dev, at::kShort, { -1, -1, -1 }, 16));
+        for (int d = 0; d < 3; ++d)
+            shapes[i][d] = trellises[i].size(d);
+    }
+    const int64_t max_n_pad = pqx_bf16_check_leaves(M, K, shapes, widths.data(), L, out_bf16.size(1), mul1, n_pad, who);
+    bool any_suh = false, any_fp32 = m == PqxBf16Mode::kAuto;
+    for (size_t i = 0; i < L; ++i)
+    {
+        if (suhs[i])
+            read.push_back(tensor_span(*suhs[i], who, kSuh[i], dev, at::kHalf, { K }, 16));
+        if (svhs[i])
+            read.push_back(tensor_span(*svhs[i], who, kSvh[i], dev, at::kHalf, { n_pad[i] }, 16));
+        any_suh = any_suh || suhs[i].has_value();
+        any_fp32 = any_fp32 || fp32_flags[i];
+    }
+    if (bias)
+        read.push_back(tensor_span(*bias, who, "bias", dev, at::kBFloat16, { out_bf16.size(1) }, 2));
+
+    // Scratch: the caller's buffers, else one allocation each. With every buffer given, the call allocates nothing.
+    const auto opts = x_bf16.options();
+    const at::Tensor x16 = x_fp16_buf ? *x_fp16_buf : at::empty({ M, K }, opts.dtype(at::kHalf));
+    written.push_back(tensor_span(x16, who, "x_fp16_buf", dev, at::kHalf, { M, K }, 16));
+    c10::optional<at::Tensor> scale;
+    if (m == PqxBf16Mode::kAuto)
+    {
+        scale = scale_buf ? *scale_buf : at::empty({ M, 2 }, opts.dtype(at::kFloat));
+        written.push_back(tensor_span(*scale, who, "scale_buf", dev, at::kFloat, { M, 2 }, 4));
+    }
+    at::Tensor a_had;
+    if (a_had_buf || any_suh)
+    {
+        a_had = a_had_buf ? *a_had_buf : at::empty({ M, K }, opts.dtype(at::kHalf));
+        written.push_back(tensor_span(a_had, who, "a_had_buf", dev, at::kHalf, { M, K }, 16));
+    }
+    const at::Tensor c = c_buf ? *c_buf : at::empty({ M, max_n_pad }, opts.dtype(any_fp32 ? at::kFloat : at::kHalf));
+    const bool c_float = c.defined() && c.scalar_type() == at::kFloat;
+    TORCH_CHECK(c.defined() && (c_float || c.scalar_type() == at::kHalf), who, ": c_buf must be float32 or float16");
+    written.push_back(tensor_span(c, who, "c_buf", dev, c.scalar_type(), std::vector<int64_t>(c.dim(), -1), 16));
+    pqx_bf16_check_c_buf(c_float, c.numel() * c.element_size(), any_fp32, M, max_n_pad, who);
+    pqx_bf16_check_disjoint(written.data(), written.size(), read.data(), read.size(), who);
+    if (M == 0)
+        return;
+
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
+    launch_rescale(m, x_bf16, suh_abs, suh_max, x16, scale, stream, who);
+    const at::Tensor c_bytes = c.reshape({ -1 }).view(at::kByte);
+    int64_t col = 0;
+    for (size_t i = 0; i < L; ++i)
+    {
+        const bool leaf_fp32 = fp32_flags[i] || m == PqxBf16Mode::kAuto;
+        at::Tensor c_i = c_bytes.narrow(0, 0, M * n_pad[i] * (leaf_fp32 ? 4 : 2))
+                             .view(leaf_fp32 ? at::kFloat : at::kHalf).view({ M, n_pad[i] });
+        exl3_gemm(x16, trellises[i], c_i, suhs[i], suhs[i] ? c10::optional<at::Tensor>(a_had) : c10::nullopt, svhs[i], -1,
+                  mcg, mul1, 0);
+        const uint16_t* leaf_bias = bias ? ptr<uint16_t>(*bias) + col : nullptr;
+        launch_unscale(c_i, ptr<float>(scale), leaf_bias, out_bf16, col, widths[i], stream, who);
+        col += widths[i];
+    }
+}
