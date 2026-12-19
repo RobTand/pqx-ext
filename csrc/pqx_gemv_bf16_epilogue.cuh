@@ -210,7 +210,7 @@ static inline int pqx_epi_choose_ksplit(int64_t total_groups, int64_t K, int64_t
     const int64_t rows = pqx_epi_rows(M), base = total_groups * ((M + rows - 1) / rows);
     if (M < 1 || base < 1 || base >= num_sms || weight_bytes < kPqxEpiSplitMinBytes || tiles_k < kPqxEpiSplitMinTilesK)
         return 1;
-    int64_t ks = (num_sms + base - 1) / base;
+    int64_t ks = 1 + (num_sms - 1) / base;
     const int64_t cap = tiles_k / kPqxEpiSliceMinTiles;
     ks = ks < cap ? ks : cap;
     ks = ks < kPqxEpiMaxSplitK ? ks : kPqxEpiMaxSplitK;
@@ -263,7 +263,7 @@ static inline int64_t pqx_epi_workspace_bytes(int64_t M, int64_t K, const int64_
 
 // Entrypoints (defined in csrc/pqx_bf16_fused.cu beside the other fused BF16 helpers; the kernels are in
 // csrc/pqx_gemv_bf16_epilogue.cu). Neither synchronizes. Each allocates only what the caller does not give: the scale of
-// mode "auto", and splitk_buf when ksplit > 1, which is refused under graph capture.
+// mode "auto", and splitk_buf when ksplit > 1; both implicit allocations are refused under graph capture.
 c10::optional<at::Tensor> pqx_bf16_rescale_had128(
     const at::Tensor& x_bf16,
     const std::vector<at::Tensor>& suhs,

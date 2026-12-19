@@ -68,7 +68,9 @@ jobs:
           unpack="$(mktemp -d)"
           tar -xzf "$RUNNER_TEMP/sdist/pqx_ext-0.2.0.tar.gz" -C "$unpack"
           test -f "$unpack/pqx_ext-0.2.0/setup.py"
-          test "$(find "$unpack/pqx_ext-0.2.0/csrc" -type f | wc -l)" -eq 223
+          expected="$(python -I -c 'import json; m = json.load(open("manifest.json")); print(sum(1 for k in m["files"] if k.startswith("csrc/")))')"
+          test "$expected" -gt 0
+          test "$(find "$unpack/pqx_ext-0.2.0/csrc" -type f | wc -l)" -eq "$expected"
 
       - name: Host test of the pqx_compat.cuh reference forms
         run: |

@@ -644,10 +644,21 @@ c10::optional<at::Tensor> pqx_bf16_rescale_had128(
     }
     std::vector<PqxBf16Span> written{ tensor_span(out_a_had, who, "out_a_had", dev, at::kFloat, { ns, M, K }, 16),
                                       tensor_span(out_sa_part, who, "out_sa_part", dev, at::kFloat, { ns, M, K / 128 }, 4) };
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
     c10::optional<at::Tensor> scale;
     if (m == PqxBf16Mode::kAuto)
     {
-        scale = out_scale ? *out_scale : at::empty({ M, 2 }, x_bf16.options().dtype(at::kFloat));
+        if (out_scale)
+            scale = *out_scale;
+        else
+        {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            const cudaError_t e = cudaStreamIsCapturing(stream, &st);
+            TORCH_CHECK(e == cudaSuccess, who, ": cudaStreamIsCapturing failed: ", cudaGetErrorString(e));
+            TORCH_CHECK(st == cudaStreamCaptureStatusNone, who, ": mode \"auto\" needs a preallocated out_scale of shape (",
+                        M, ", 2) float32 under graph capture; the call allocates nothing while capturing");
+            scale = at::empty({ M, 2 }, x_bf16.options().dtype(at::kFloat));
+        }
         written.push_back(tensor_span(*scale, who, "out_scale", dev, at::kFloat, { M, 2 }, 4));
     }
     pqx_bf16_check_disjoint(written.data(), written.size(), read.data(), read.size(), who);
@@ -664,7 +675,7 @@ c10::optional<at::Tensor> pqx_bf16_rescale_had128(
     p.K = K;
     p.num_suh = static_cast<int>(S);
     p.mode = static_cast<int>(m);
-    const char* why = pqx_rescale_had128_launch(p, at::cuda::getCurrentCUDAStream(dev.index()).stream());
+    const char* why = pqx_rescale_had128_launch(p, stream);
     TORCH_CHECK(why == nullptr, who, ": ", why ? why : "");
     return scale;
 }

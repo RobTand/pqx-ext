@@ -348,8 +348,11 @@ def _():
     for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "atomicAdd", "cudaGetLastError"):
         assert bad not in eh and bad not in ec, f"pqx_gemv_bf16_epilogue: {bad}"
     for guard in ('#include "pqx_gemv_bf16_epilogue.cuh"', "cudaStreamIsCapturing(stream, &st)", "cudaDevAttrWarpSize",
-                  "pqx_epi_choose_ksplit(d.total_groups,", "epi_check_waves(dev.index(), who);"):
+                  "pqx_epi_choose_ksplit(d.total_groups,", "epi_check_waves(dev.index(), who);",
+                  "needs a preallocated out_scale"):
         assert guard in fc, f"pqx_bf16_fused.cu missing (stacked entrypoints): {guard}"
+    assert fc.count("cudaStreamIsCapturing(stream, &st)") >= 2, (
+        "pqx_bf16_fused.cu: both pqx_bf16_rescale_had128 and pqx_stacked_gemv_bf16 must refuse implicit allocation under graph capture")
     assert "pqx_rdna_moe_run_prewarm" in bc and "cudaStreamSynchronize" in bc, "rdna_moe: checked prewarm publication"
     hc = read("csrc/optionb/optionb_moe_host.cu")
     assert "#include <cmath>" in hc and hc.index("std::isfinite(act_limit2)") < hc.index("act_limit_ = (float) act_limit;"), (

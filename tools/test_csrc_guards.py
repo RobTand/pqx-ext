@@ -1770,11 +1770,18 @@ int main() {
     expect(ks_of(4, 2048, 1, 0, 0, 17, &why) == 0 && has(why, "0 (auto) or in [1, 16]"), "explicit 17 refused", 0);
     expect(ks_of(4, 2048, 1, 0, 0, -1, &why) == 0 && has(why, "0 (auto) or in [1, 16]"), "explicit -1 refused", 0);
     expect(ks_of(4, 2048, 1, 393216, 0, 0, &why) == 0 && has(why, "num_sms"), "auto without SMs refused", 0);
+    // Overflow guard at INT64_MAX multiprocessors (ceil(num_sms / base) = 1 + (num_sms - 1) / base)
+    const int64_t i64_max = std::numeric_limits<int64_t>::max();
+    for (int64_t base : { int64_t(1), int64_t(2), int64_t(3), int64_t(4) }) {
+        expect(ks_of(base, 2048, 1, 393216, i64_max, 0, &why) == 8 && why == nullptr, "INT64_MAX SMs caps to 8 without overflow", static_cast<double>(base));
+        expect(ks_of(base, 4096, 1, 393216, i64_max, 0, &why) == 16 && why == nullptr, "INT64_MAX SMs caps to 16 at K 4096", static_cast<double>(base));
+    }
 
     // Workspace bytes: ksplit * M * (sum of n_pad) * 4, 0 at ksplit 1 or M 0, and refusals by name
     int64_t r = 0;
-    const int64_t np1[1] = { 512 }, k1[1] = { 10 };
+    const int64_t np1[1] = { 512 }, k1[1] = { 10 }, k1_6[1] = { 6 };
     expect(pqx_epi_workspace_bytes(1, 2048, np1, k1, 1, 48, 0, &r, &why) == 8 * 1 * 512 * 4 && r == 8, "auto bytes N 512", 0);
+    expect(pqx_epi_workspace_bytes(1, 2048, np1, k1_6, 1, i64_max, 0, &r, &why) == 16384 && r == 8 && why == nullptr, "INT64_MAX SMs workspace bytes exact", 0);
     expect(pqx_epi_workspace_bytes(0, 2048, np1, k1, 1, 48, 0, &r, &why) == 0 && r == 1 && why == nullptr, "M 0 -> 0 bytes", 0);
     expect(pqx_epi_workspace_bytes(1, 2048, np1, k1, 1, 48, 1, &r, &why) == 0 && r == 1, "ksplit 1 -> 0 bytes", 0);
     expect(pqx_epi_workspace_bytes(3, 2048, np1, k1, 1, 48, 5, &r, &why) == 5 * 3 * 512 * 4 && r == 5, "explicit 5, M 3", 0);

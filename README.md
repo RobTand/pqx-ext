@@ -177,7 +177,7 @@ start no kernel; the leaf layout, `ksplit`, `M <= 8` and (for the rescale)
   into `out_sa_part[j]` (`(len(suhs), M, K / 128)` `float32`). `x_fp16` and
   the scale are those of `bf16_rescale_to_fp16` with the same `mode`, bit
   for bit. The call allocates only `scale` for `"auto"` when `out_scale` is
-  not given.
+  not given, and refuses that allocation under graph capture.
 - `pqx_stacked_gemv_bf16(a_had, sa_part, trellises, svhs, widths,
   col_offsets, a_had_idx, out_bf16, scale=None, biases=None,
   splitk_buf=None, ksplit=0)` writes `out_bf16` (`(M, out_cols)`
@@ -262,10 +262,11 @@ The 0.2.0 sources were built and import-tested on two targets:
 `rdna_moe`, `rdna_moe_fits` and `rdna_moe_prewarm` were added after that
 test. No ROCm build or GPU run covers them yet.
 
-The fused BF16 decode helpers were also added after that test. Host tests
-cover their guards and scalar math, and an `nvcc` compile with the `ptxas`
-and SASS gate covers their CUDA kernels. No GPU run and no ROCm compile
-covers them yet.
+The fused BF16 decode helpers and stacked BF16 kernels were also added after
+that test. Host tests cover their guards and math, an `nvcc` compile with the
+`ptxas` and SASS gate covers their CUDA kernels, and a `hipcc` compile screen
+covers their ROCm kernels (`gfx1201`, `gfx1151`, zero scratch). No GPU run
+covers the stacked kernels yet.
 
 Other CUDA and ROCm targets, and the wheels from
 `.github/workflows/wheels.yml`, are built on demand. Validate them on the
