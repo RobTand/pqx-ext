@@ -41,7 +41,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: python -m pip install "setuptools>=77" wheel ninja build pyyaml
+        run: python -m pip install --no-cache-dir "setuptools>=77" wheel ninja build pyyaml
 
       # setup.py imports no torch and runs no nvcc for sdist, so no torch is installed here.
       - name: Build the sdist
@@ -54,6 +54,9 @@ jobs:
             echo "::error::expected one pqx_ext-0.2.0.tar.gz, found ${#found[@]} files"
             exit 1
           fi
+
+      - name: Rules of the workflows
+        run: python -I -B tools/test_wheels_workflow.py
 
       - name: Packaging tests of setup.py
         run: python -I -B tools/test_packaging.py
