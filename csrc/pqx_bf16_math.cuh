@@ -1,7 +1,7 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// The torch-free scalar math of the fused BF16 decode kernels of csrc/pqx_bf16_fused.cu:
+// The torch-free scalar math of the fused BF16 decode kernels (csrc/pqx_bf16_fused.cu, csrc/pqx_gemv_bf16_epilogue.cu):
 // fp32 operations that give the IEEE-754 result on every denormal mode, the bf16 / fp16 conversions, and the "auto"
 // scale of one row. csrc/pqx_bf16_fused.cuh states the contract. Device code, and host code with -DPQX_BF16_HOST_TEST
 // -DPQX_COMPAT_HOST_TEST (tools/test_csrc_guards.py); a host-only translation unit that includes it gets nothing.

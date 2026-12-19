@@ -24,7 +24,12 @@ Each harness compiles a slice of the real source, so the test tracks the code it
       largest admitted shapes; the suh and svh that every leaf needs; the exl3_gemm device bound; the per-device
       order of the ROCm calls (cold, eager, capture, a launch that throws); the scalar math against IEEE-754 oracles
       of the compiler, with the x86 FTZ and DAZ bits off and on (a positive control proves the second arm flushes);
-      and the USE_ROCM-free scope of their bindings.
+      and the USE_ROCM-free scope of their bindings;
+  bf16_epi the stacked BF16 kernels (csrc/pqx_gemv_bf16_epilogue.cuh, compiled whole): the host guards, the split-K
+      chooser and workspace size, the split-K store coverage; the MAGIC_U / MAGIC_F weight decode on every 16-bit window,
+      the trellis windows of k2 = 3..12 against a bit ring and the exl3_dq.cuh formulas, and the kernels' block schedule
+      (direct and split-K) emulated with the header's device helpers against an fp64 pipeline, with the FTZ and DAZ bits
+      off and on; each with a RED control that must fail.
 Usage: python -I -B tools/test_csrc_guards.py [--root REPO]. Exit 0 when every case passes."""
 import argparse
 import importlib.util
@@ -1608,6 +1613,738 @@ int main() {
 '''
 
 
+PRE_BF16_EPI = PRE_BF16 + r'''#include "pqx_gemv_bf16_epilogue.cuh"
+static inline uint32_t fb(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static inline float ff(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+static inline bool has(const char* got, const char* want) { return want ? (got && std::strstr(got, want)) : got == nullptr; }
+'''
+
+HARNESS_BF16_EPI_GUARDS = PRE_BF16_EPI + r'''
+static void want(const char* got, const char* w, const char* what) {
+    ++cases;
+    if (!has(got, w) && ++fail <= 40) std::printf("FAIL: %s: want [%s] got [%s]\n", what, w ? w : "null", got ? got : "null");
+}
+
+static PqxRescaleHadParams base_p() {
+    PqxRescaleHadParams p{};
+    p.x = reinterpret_cast<const uint16_t*>(0x100000); p.suh_abs = reinterpret_cast<const float*>(0x110000);
+    p.suh_max = reinterpret_cast<const float*>(0x120000); p.suh[0] = reinterpret_cast<const uint16_t*>(0x130000);
+    p.suh[1] = reinterpret_cast<const uint16_t*>(0x140000); p.scale = reinterpret_cast<float*>(0x150000);
+    p.a_had = reinterpret_cast<float*>(0x200000); p.sa_part = reinterpret_cast<float*>(0x300000);
+    p.M = 2; p.K = 256; p.num_suh = 2; p.mode = kPqxEpiAuto;
+    return p;
+}
+
+// M = 4, K = 256 (16 k tiles), two leaves (n_pad 256 and 128), out_cols = 256 + 100
+static PqxStackedGemvDesc base_d() {
+    PqxStackedGemvDesc d{};
+    d.num_leaves = 2; d.M = 4; d.K = 256; d.out_cols = 356; d.num_suh = 2; d.ksplit = 1;
+    d.leaf[0] = { reinterpret_cast<const uint32_t*>(0x1000000), reinterpret_cast<const uint16_t*>(0x2000000), nullptr, 256, 256, 0, 4, 0, 0 };
+    d.leaf[1] = { reinterpret_cast<const uint32_t*>(0x3000000), reinterpret_cast<const uint16_t*>(0x4000000),
+                  reinterpret_cast<const uint16_t*>(0x5000000), 128, 100, 256, 7, 1, 0 };
+    d.a_had = reinterpret_cast<const float*>(0x6000000); d.sa_part = reinterpret_cast<const float*>(0x7000000);
+    d.scale = reinterpret_cast<const float*>(0x8000000); d.out = reinterpret_cast<uint16_t*>(0x9000000);
+    return d;
+}
+
+static int ks_of(int64_t groups, int64_t K, int64_t M, int64_t bytes, int64_t sms, int64_t req, const char** why) {
+    return pqx_epi_choose_ksplit(groups, K, M, bytes, sms, req, why);
+}
+
+int main() {
+    struct RCase { const char* w; void (*mut)(PqxRescaleHadParams&); };
+    const RCase rc[] = {
+        { nullptr, [] (PqxRescaleHadParams&) {} },
+        { "M must", [] (PqxRescaleHadParams& p) { p.M = 0; } },
+        { "M must", [] (PqxRescaleHadParams& p) { p.M = 9; } },
+        { "K must", [] (PqxRescaleHadParams& p) { p.K = 0; } },
+        { "K must", [] (PqxRescaleHadParams& p) { p.K = 200; } },
+        { "K must", [] (PqxRescaleHadParams& p) { p.K = 16384 + 128; } },
+        { "num_suh", [] (PqxRescaleHadParams& p) { p.num_suh = 0; } },
+        { "num_suh", [] (PqxRescaleHadParams& p) { p.num_suh = 5; } },
+        { "mode", [] (PqxRescaleHadParams& p) { p.mode = 3; } },
+        { "mode auto only", [] (PqxRescaleHadParams& p) { p.suh_abs = nullptr; } },
+        { "mode auto only", [] (PqxRescaleHadParams& p) { p.mode = kPqxEpiClamp; } },
+        { "suh[j] is required", [] (PqxRescaleHadParams& p) { p.suh[1] = nullptr; } },
+        { "a_had", [] (PqxRescaleHadParams& p) { p.a_had = reinterpret_cast<float*>(0x200008); } },
+        { "suh[j]", [] (PqxRescaleHadParams& p) { p.suh[0] = reinterpret_cast<const uint16_t*>(0x130002); } },
+        { "scale", [] (PqxRescaleHadParams& p) { p.scale = reinterpret_cast<float*>(0x150002); } },
+        { "overlaps an input", [] (PqxRescaleHadParams& p) { p.a_had = reinterpret_cast<float*>(0x100000); } },
+        { "written buffers overlap", [] (PqxRescaleHadParams& p) { p.scale = reinterpret_cast<float*>(0x300000); } },
+        { "overlaps an input", [] (PqxRescaleHadParams& p) { p.sa_part = reinterpret_cast<float*>(0x110010); } },
+    };
+    for (const RCase& c : rc) { PqxRescaleHadParams p = base_p(); c.mut(p); want(pqx_rescale_had128_check(p), c.w, "rescale"); }
+    { PqxRescaleHadParams p = base_p(); p.mode = kPqxEpiOff; p.suh_abs = nullptr; p.suh_max = nullptr; p.scale = nullptr;
+      want(pqx_rescale_had128_check(p), nullptr, "rescale off"); }
+
+    struct DCase { const char* w; void (*mut)(PqxStackedGemvDesc&); };
+    const DCase dc[] = {
+        { nullptr, [] (PqxStackedGemvDesc&) {} },
+        { "num_leaves", [] (PqxStackedGemvDesc& d) { d.num_leaves = 0; } },
+        { "num_leaves", [] (PqxStackedGemvDesc& d) { d.num_leaves = 5; } },
+        { "M must", [] (PqxStackedGemvDesc& d) { d.M = 0; } },
+        { "M must", [] (PqxStackedGemvDesc& d) { d.M = 9; } },
+        { "K must", [] (PqxStackedGemvDesc& d) { d.K = 0; } },
+        { "K must", [] (PqxStackedGemvDesc& d) { d.K = 300; } },
+        { "num_suh", [] (PqxStackedGemvDesc& d) { d.num_suh = 0; } },
+        { "num_suh", [] (PqxStackedGemvDesc& d) { d.num_suh = 5; } },
+        { "num_suh * M * K", [] (PqxStackedGemvDesc& d) { d.K = 128 * 4194304; } },
+        { "ksplit must", [] (PqxStackedGemvDesc& d) { d.ksplit = 0; } },
+        { "ksplit must", [] (PqxStackedGemvDesc& d) { d.ksplit = 17; } },
+        { "ksplit must", [] (PqxStackedGemvDesc& d) { d.K = 128; d.ksplit = 9; } },
+        { "k2", [] (PqxStackedGemvDesc& d) { d.leaf[0].k2 = 2; } },
+        { "k2", [] (PqxStackedGemvDesc& d) { d.leaf[1].k2 = 13; } },
+        { "n_pad", [] (PqxStackedGemvDesc& d) { d.leaf[0].n_pad = 0; } },
+        { "n_pad", [] (PqxStackedGemvDesc& d) { d.leaf[1].n_pad = 192; d.leaf[1].width = 100; } },
+        { "width", [] (PqxStackedGemvDesc& d) { d.leaf[1].width = 0; } },
+        { "width", [] (PqxStackedGemvDesc& d) { d.leaf[1].width = 129; } },
+        { "pass out_cols", [] (PqxStackedGemvDesc& d) { d.leaf[1].col_offset = 257; } },
+        { "pass out_cols", [] (PqxStackedGemvDesc& d) { d.leaf[0].col_offset = -1; } },
+        { "a_had_idx", [] (PqxStackedGemvDesc& d) { d.leaf[1].a_had_idx = 2; } },
+        { "a_had_idx", [] (PqxStackedGemvDesc& d) { d.leaf[0].a_had_idx = -1; } },
+        { "trellis and svh", [] (PqxStackedGemvDesc& d) { d.leaf[0].trellis = nullptr; } },
+        { "trellis and svh", [] (PqxStackedGemvDesc& d) { d.leaf[1].svh = nullptr; } },
+        { "overlap", [] (PqxStackedGemvDesc& d) { d.leaf[1].col_offset = 200; } },
+        { "sum to out_cols", [] (PqxStackedGemvDesc& d) { d.out_cols = 400; } },
+        { "out_cols must be positive", [] (PqxStackedGemvDesc& d) { d.out_cols = 0; } },
+        { "out", [] (PqxStackedGemvDesc& d) { d.out = nullptr; } },
+        { "out", [] (PqxStackedGemvDesc& d) { d.out = reinterpret_cast<uint16_t*>(0x9000001); } },
+        { "trellis word count", [] (PqxStackedGemvDesc& d) { d.K = 16384; d.M = 1; d.num_suh = 1; d.leaf[1].a_had_idx = 0;
+                                                             d.leaf[0].n_pad = 1 << 20; d.leaf[0].width = 256; d.leaf[0].k2 = 12; } },
+        { "a_had", [] (PqxStackedGemvDesc& d) { d.a_had = reinterpret_cast<const float*>(0x6000004); } },
+        { "svh", [] (PqxStackedGemvDesc& d) { d.leaf[0].svh = reinterpret_cast<const uint16_t*>(0x2000002); } },
+        { "trellis", [] (PqxStackedGemvDesc& d) { d.leaf[1].trellis = reinterpret_cast<const uint32_t*>(0x3000004); } },
+        { "scale", [] (PqxStackedGemvDesc& d) { d.scale = reinterpret_cast<const float*>(0x8000002); } },
+        { "overlaps an input", [] (PqxStackedGemvDesc& d) { d.out = reinterpret_cast<uint16_t*>(0x6000100); } },
+        { "overlaps an input", [] (PqxStackedGemvDesc& d) { d.out = reinterpret_cast<uint16_t*>(0x1000010); } },
+        { "overlaps an input", [] (PqxStackedGemvDesc& d) { d.out = reinterpret_cast<uint16_t*>(0x5000000); } },
+        // split-K: the partial sums are a written buffer of ksplit * M * total_groups * 512 bytes, 16-byte aligned
+        { "splitk", [] (PqxStackedGemvDesc& d) { d.ksplit = 2; } },
+        { "splitk", [] (PqxStackedGemvDesc& d) { d.ksplit = 2; d.splitk = reinterpret_cast<float*>(0xA000004); } },
+        { nullptr, [] (PqxStackedGemvDesc& d) { d.ksplit = 2; d.splitk = reinterpret_cast<float*>(0xA000000); } },
+        { nullptr, [] (PqxStackedGemvDesc& d) { d.ksplit = 16; d.splitk = reinterpret_cast<float*>(0xA000000); } },
+        { "overlaps an input", [] (PqxStackedGemvDesc& d) { d.ksplit = 3; d.splitk = reinterpret_cast<float*>(0x6000000 - 3 * 4 * 3 * 512 + 16); } },
+        { "written buffers overlap", [] (PqxStackedGemvDesc& d) { d.ksplit = 2; d.splitk = reinterpret_cast<float*>(0x9000000 - 4096); } },
+        { nullptr, [] (PqxStackedGemvDesc& d) { d.ksplit = 2; d.splitk = reinterpret_cast<float*>(0x9000000 - 2 * 4 * 3 * 512); } },
+    };
+    for (const DCase& c : dc) { PqxStackedGemvDesc d = base_d(); c.mut(d); want(pqx_epilogue_check_desc(d), c.w, "desc"); }
+    { PqxStackedGemvDesc d = base_d(); want(pqx_epilogue_check_desc(d), nullptr, "desc groups");
+      expect(d.total_groups == 3 && d.leaf[0].group_begin == 0 && d.leaf[1].group_begin == 2, "total_groups and group_begin", 0);
+      expect(pqx_epi_leaf_of(d, 0) == 0 && pqx_epi_leaf_of(d, 1) == 0 && pqx_epi_leaf_of(d, 2) == 1, "leaf of a group", 0); }
+
+    // The split-K chooser at 48 multiprocessors on dense decode shapes (k2 = 10, 5 bits). Expected: the blocks of one
+    // pass (N / 128 groups, M in row chunks of 1, 2 or 4) fill 48 SMs or the call stays at 1; N >= 6144 always stays 1.
+    const char* why = nullptr;
+    const int64_t sms = 48;
+    long auto_split = 0, auto_one = 0;
+    for (int64_t N : { 512, 1024, 2048, 4096, 6144, 248320 })
+        for (int64_t K : { 2048, 4096, 6144 })
+            for (int64_t M = 1; M <= 8; ++M) {
+                const int64_t bytes = K / 16 * N * 10, tiles_k = K / 16, groups = N / 128;
+                const int64_t rows = M <= 1 ? 1 : M <= 2 ? 2 : 4, base = groups * ((M + rows - 1) / rows);
+                const int ks = ks_of(groups, K, M, bytes, sms, 0, &why);
+                expect(why == nullptr && ks >= 1 && ks <= 16 && ks <= tiles_k / 16, "auto ksplit in [1, min(16, K / 256)]", ks);
+                expect(ks == 1 || base < sms, "auto split only when one pass has fewer blocks than SMs", ks);
+                expect(N < 6144 || ks == 1, "N >= 6144 stays at ksplit 1 on 48 SMs", ks);
+                expect(base >= sms || ks > 1, "N <= 4096 with fewer blocks than SMs splits", ks);
+                expect(ks == 1 || base * ks >= sms || ks == 16 || ks == tiles_k / 16, "the split fills the SMs or hits a cap", ks);
+                expect(ks <= 2 || base * (ks - 1) < sms, "the split is the smallest that fills the SMs", ks);
+                (ks > 1 ? auto_split : auto_one) += 1;
+            }
+    // Hand-computed points: ceil(48 / base), capped by 16 and by K / 256
+    expect(ks_of(4, 2048, 1, 2048 / 16 * 512 * 10, sms, 0, &why) == 8, "N 512 K 2048 M 1 -> 8 (cap K / 256)", 0);
+    expect(ks_of(8, 4096, 1, 4096 / 16 * 1024 * 10, sms, 0, &why) == 6, "N 1024 K 4096 M 1 -> 6", 0);
+    expect(ks_of(32, 2048, 1, 2048 / 16 * 4096 * 10, sms, 0, &why) == 2, "N 4096 K 2048 M 1 -> 2", 0);
+    expect(ks_of(32, 2048, 8, 2048 / 16 * 4096 * 10, sms, 0, &why) == 1, "N 4096 K 2048 M 8 (64 blocks) -> 1", 0);
+    expect(ks_of(16, 6144, 4, 6144 / 16 * 2048 * 10, sms, 0, &why) == 3, "N 2048 K 6144 M 4 -> 3", 0);
+    expect(ks_of(4, 256, 1, 256 / 16 * 512 * 10, sms, 0, &why) == 1, "K 256 (16 k tiles) -> 1", 0);
+    expect(ks_of(1, 512, 1, 512 / 16 * 128 * 3, sms, 0, &why) == 1, "12 KiB of trellis -> 1", 0);
+    expect(ks_of(4, 2048, 1, 393216, sms, 0, &why) == 8, "trellis bytes at the threshold (K 2048, N 512, k2 6) split", 0);
+    expect(ks_of(4, 2048, 1, 327680, sms, 0, &why) == 1, "trellis bytes below the threshold (k2 5) stay at 1", 0);
+    expect(ks_of(4, 2048, 0, 393216, sms, 0, &why) == 1 && why == nullptr, "M 0 -> 1", 0);
+    // Explicit ksplit and refusals
+    expect(ks_of(4, 2048, 1, 0, 0, 1, &why) == 1 && why == nullptr, "explicit 1", 0);
+    expect(ks_of(4, 256, 1, 0, 0, 16, &why) == 16 && why == nullptr, "explicit 16 at 16 k tiles", 0);
+    expect(ks_of(4, 128, 1, 0, 0, 3, &why) == 3 && why == nullptr, "explicit 3 at 8 k tiles", 0);
+    expect(ks_of(4, 128, 1, 0, 0, 9, &why) == 0 && has(why, "at most K / 16"), "explicit 9 at 8 k tiles refused", 0);
+    expect(ks_of(4, 2048, 1, 0, 0, 17, &why) == 0 && has(why, "0 (auto) or in [1, 16]"), "explicit 17 refused", 0);
+    expect(ks_of(4, 2048, 1, 0, 0, -1, &why) == 0 && has(why, "0 (auto) or in [1, 16]"), "explicit -1 refused", 0);
+    expect(ks_of(4, 2048, 1, 393216, 0, 0, &why) == 0 && has(why, "num_sms"), "auto without SMs refused", 0);
+
+    // Workspace bytes: ksplit * M * (sum of n_pad) * 4, 0 at ksplit 1 or M 0, and refusals by name
+    int64_t r = 0;
+    const int64_t np1[1] = { 512 }, k1[1] = { 10 };
+    expect(pqx_epi_workspace_bytes(1, 2048, np1, k1, 1, 48, 0, &r, &why) == 8 * 1 * 512 * 4 && r == 8, "auto bytes N 512", 0);
+    expect(pqx_epi_workspace_bytes(0, 2048, np1, k1, 1, 48, 0, &r, &why) == 0 && r == 1 && why == nullptr, "M 0 -> 0 bytes", 0);
+    expect(pqx_epi_workspace_bytes(1, 2048, np1, k1, 1, 48, 1, &r, &why) == 0 && r == 1, "ksplit 1 -> 0 bytes", 0);
+    expect(pqx_epi_workspace_bytes(3, 2048, np1, k1, 1, 48, 5, &r, &why) == 5 * 3 * 512 * 4 && r == 5, "explicit 5, M 3", 0);
+    const int64_t np3[3] = { 2048, 512, 512 }, k3[3] = { 10, 10, 12 };
+    for (int64_t M = 1; M <= 8; ++M) {
+        const int64_t bytes = pqx_epi_workspace_bytes(M, 2048, np3, k3, 3, 48, 0, &r, &why);
+        const int ks = ks_of(24, 2048, M, 2048 / 16 * (2048 * 10 + 512 * 10 + 512 * 12), 48, 0, &why);
+        expect(r == ks && bytes == (ks > 1 ? ks * M * 3072 * 4 : 0), "workspace bytes follow the chooser (QKV stack)", static_cast<double>(M));
+    }
+    const int64_t big[4] = { 2147483520, 2147483520, 128, 128 }, bk[4] = { 12, 12, 12, 12 };
+    expect(pqx_epi_workspace_bytes(8, 16384, big, bk, 4, 48, 16, &r, &why) == -1 && has(why, "groups"), "column overflow refused", 0);
+    const int64_t bad_n[1] = { 100 }, bad_k[1] = { 13 };
+    expect(pqx_epi_workspace_bytes(1, 2048, bad_n, k1, 1, 48, 0, &r, &why) == -1 && has(why, "n_pads"), "n_pad 100 refused", 0);
+    expect(pqx_epi_workspace_bytes(1, 2048, np1, bad_k, 1, 48, 0, &r, &why) == -1 && has(why, "k2s"), "k2 13 refused", 0);
+    expect(pqx_epi_workspace_bytes(9, 2048, np1, k1, 1, 48, 0, &r, &why) == -1 && has(why, "M must"), "M 9 refused", 0);
+    expect(pqx_epi_workspace_bytes(-1, 2048, np1, k1, 1, 48, 0, &r, &why) == -1 && has(why, "M must"), "M -1 refused", 0);
+    expect(pqx_epi_workspace_bytes(1, 16512, np1, k1, 1, 48, 0, &r, &why) == -1 && has(why, "K must"), "K 16512 refused", 0);
+    expect(pqx_epi_workspace_bytes(1, 2048, np1, k1, 0, 48, 0, &r, &why) == -1 && has(why, "1 to 4 leaves"), "0 leaves refused", 0);
+    expect(pqx_epi_workspace_bytes(1, 2048, np1, k1, 1, 48, 17, &r, &why) == -1 && has(why, "ksplit"), "ksplit 17 refused", 0);
+
+    // Split-K partial stores of the kernel, (ks * M + row0 + q) * cols + 128 g + c for row0 + q < M, cover every slot of
+    // the exact-size buffer once. RED: without the row mask, M = 3, 5, 6, 7 leave the buffer or write another row's slot.
+    long red = 0;
+    for (int M = 1; M <= 8; ++M)
+        for (int masked = 1; masked >= 0; --masked) {
+            const int rows = pqx_epi_rows(M), groups = 3, ksplit = 3;
+            const int64_t cols = 128 * groups, size = static_cast<int64_t>(ksplit) * M * cols;
+            std::vector<int> hits(static_cast<size_t>(size), 0);
+            long outside = 0;
+            for (int ks = 0; ks < ksplit; ++ks)
+                for (int g = 0; g < groups; ++g)
+                    for (int row0 = 0; row0 < M; row0 += rows)
+                        for (int i = 0; i < rows * 128; ++i) {
+                            const int q = i >> 7, c = i & 127;
+                            if (masked && row0 + q >= M) continue;
+                            const int64_t idx = (static_cast<int64_t>(ks) * M + row0 + q) * cols + static_cast<int64_t>(g) * 128 + c;
+                            if (idx < 0 || idx >= size) ++outside; else ++hits[static_cast<size_t>(idx)];
+                        }
+            long twice = 0, none = 0;
+            for (int h : hits) { twice += h > 1; none += h == 0; }
+            if (masked) expect(outside == 0 && twice == 0 && none == 0, "masked split-K stores cover the buffer once", M);
+            else red += (outside + twice) > 0;
+            if (!masked && M % 4 != 0 && M > 2) expect(outside + twice > 0, "RED: unmasked stores escape at M = 3, 5, 6, 7", M);
+        }
+    std::printf("RED split-K stores without the row mask escape the buffer at %ld of 8 row counts (must be 4)\n", red);
+    std::printf("chooser grid: %ld split, %ld unsplit of %d dense decode shapes\n", auto_split, auto_one, 6 * 3 * 8);
+    expect(red == 4, "RED count", static_cast<double>(red));
+    return done("BF16_EPI_GUARDS");
+}
+'''
+
+HARNESS_BF16_EPI_MATH = PRE_BF16_EPI + r'''
+#if !defined(__SSE__)
+#error "bf16_epi_math needs the x86 MXCSR for its FTZ arm"
+#endif
+static bool g_ftz = false;
+static unsigned g_csr = 0;
+static void dev_mode() { _mm_setcsr(g_ftz ? (g_csr | 0x8040u) : g_csr); }   // FTZ bit 15, DAZ bit 6
+static void ieee_mode() { _mm_setcsr(g_csr); }
+static double gam(double n) { const double u = std::ldexp(1.0, -24); return n * u / (1.0 - n * u); }
+
+// ---- MAGIC_U / MAGIC_F decode: every 16-bit window, both arms, against float(int(byte sum) - 510)
+static int oracle_sum(uint32_t w) {
+    const uint32_t p = static_cast<uint32_t>((static_cast<uint64_t>(w) * 0x83DCD12Dull) & 0xFFFFFFFFull);
+    int s = 0;
+    for (int i = 0; i < 4; ++i) s += (p >> (8 * i)) & 255;
+    return s;
+}
+__attribute__((noinline)) static void dev_centered(std::vector<float>& out, float magic_f) {
+    dev_mode();
+    for (uint32_t w = 0; w < 65536; ++w)
+        out[w] = magic_f == kPqxEpiMagicF ? pqx_epi_centered(w)
+                                          : pqx_bf16_fadd_hw(pqx_bf16_ffrom(pqx_epi_bytesum_add(w * kPqxMul1M, kPqxEpiMagicU)), -magic_f);
+    ieee_mode();
+}
+static void test_magic() {
+    long red = 0;
+    for (int arm = 0; arm < 2; ++arm) {
+        g_ftz = arm == 1;
+        std::vector<float> got(65536), off(65536);
+        dev_centered(got, kPqxEpiMagicF);
+        dev_centered(off, kPqxEpiMagicF + 1.0f);              // RED: MAGIC_F one too large
+        int lo = 1 << 30, hi = -(1 << 30);
+        for (uint32_t w = 0; w < 65536; ++w) {
+            const float want = static_cast<float>(oracle_sum(w) - 510);
+            expect(fb(got[w]) == fb(want), g_ftz ? "MAGIC decode, FTZ arm" : "MAGIC decode, IEEE arm", w);
+            red += fb(off[w]) != fb(want);
+            lo = oracle_sum(w) < lo ? oracle_sum(w) : lo; hi = oracle_sum(w) > hi ? oracle_sum(w) : hi;
+        }
+        expect(lo >= 0 && hi <= 1020, "byte sums in [0, 1020]", hi);
+    }
+    std::printf("magic decode: 2 x 65536 windows; RED MAGIC_F + 1 mismatches %ld (must be 131072)\n", red);
+    expect(red == 131072, "RED MAGIC_F + 1", static_cast<double>(red));
+}
+
+// ---- trellis windows: the 3-word extractor vs an independent bit-ring reader vs the literal exl3_dq.cuh formulas
+static uint32_t ref_window_ring(const uint32_t* tile, int k2, int t) {
+    const int ring = 128 * k2, e = ((t + 1) * k2) >> 1;
+    uint32_t w = 0;
+    for (int j = 0; j < 16; ++j) {
+        const int p = ((e - 16 + j) % ring + ring) % ring;
+        w = (w << 1) | ((tile[p >> 5] >> (31 - (p & 31))) & 1u);
+    }
+    return w;
+}
+static uint32_t ref_window_dq(const uint32_t* tile, int k2, int t) {
+    if (k2 % 2 == 0) {                                       // dq<bits>: integer rates
+        const int bits = k2 / 2, words = bits * 256 / 32;
+        const int b0 = t * bits + bits - 16 + 256 * bits, b1 = b0 + 16, i0 = b0 / 32, i1 = (b1 - 1) / 32, s0 = (i1 + 1) * 32 - b1;
+        const uint64_t m = (static_cast<uint64_t>(tile[i0 % words]) << 32) | tile[i1 % words];
+        return static_cast<uint32_t>(m >> s0) & 0xFFFFu;
+    }
+    const int KA = k2 / 2, bits2 = k2, words = 4 * bits2, gspan = 18 + 3 * KA;   // dq8_half<KA>
+    const int t0 = t & ~7, J = t & 7;
+    const int e7 = ((t0 >> 1) + 4) * bits2 + 128 * bits2, e = J >= 4 ? e7 : e7 - 2 * bits2;
+    const auto wrap = [&] (int i) { return i >= words ? i - words : i; };
+    const int hi = (e - 1) >> 5, lo = (e - gspan) >> 5, s = (-e) & 31;
+    const uint32_t tt = static_cast<uint32_t>(((static_cast<uint64_t>(tile[wrap(lo)]) << 32) | tile[wrap(hi)]) >> s);
+    const int pos[4] = { 3 * KA + 2, 2 * KA + 1, KA + 1, 0 };
+    return (tt >> pos[J & 3]) & 0xFFFFu;
+}
+static float ref_centered(uint32_t w) { return static_cast<float>(oracle_sum(w) - 510); }
+template <int K2> static void ext(const uint32_t* tile, int lane, uint32_t (&w)[8]) { pqx_epi_extract8<K2>(tile, pqx_epi_lane_meta(K2, lane), w); }
+static void ext_rt(int k2, const uint32_t* tile, int lane, uint32_t (&w)[8]) {
+    switch (k2) {
+        case 3: ext<3>(tile, lane, w); break;   case 4: ext<4>(tile, lane, w); break;
+        case 5: ext<5>(tile, lane, w); break;   case 6: ext<6>(tile, lane, w); break;
+        case 7: ext<7>(tile, lane, w); break;   case 8: ext<8>(tile, lane, w); break;
+        case 9: ext<9>(tile, lane, w); break;   case 10: ext<10>(tile, lane, w); break;
+        case 11: ext<11>(tile, lane, w); break; default: ext<12>(tile, lane, w); break;
+    }
+}
+static void test_extraction(std::mt19937_64& rng) {
+    long red = 0, dq_checked = 0;
+    for (int k2 = 3; k2 <= 12; ++k2) {
+        const bool dq_ok = k2 % 2 == 0 || 18 + 3 * (k2 / 2) <= 32;   // dq8_half holds four windows in 32 bits up to KA = 4
+        const int wrong_k2 = k2 == 12 ? 11 : k2 + 1;
+        std::vector<uint32_t> tile(4 * k2), wrong_tile(4 * wrong_k2);
+        for (int rep = 0; rep < 300; ++rep) {
+            const auto fill = [&] () { return rep < 3 ? (rep == 0 ? 0u : rep == 1 ? 0xFFFFFFFFu : 0xA5A5A5A5u) : static_cast<uint32_t>(rng()); };
+            for (auto& u : tile) u = fill();
+            for (size_t idx = 0; idx < wrong_tile.size(); ++idx) wrong_tile[idx] = idx < tile.size() ? tile[idx] : fill();
+            for (int lane = 0; lane < 32; ++lane) {
+                uint32_t w[8], wr[8];
+                ext_rt(k2, tile.data(), lane, w);
+                ext_rt(wrong_k2, wrong_tile.data(), lane, wr);   // RED: the next rate's reader on a full-sized buffer
+                for (int j = 0; j < 8; ++j) {
+                    const int t = 8 * lane + j;
+                    const uint32_t a = ref_window_ring(tile.data(), k2, t), b = dq_ok ? ref_window_dq(tile.data(), k2, t) : a;
+                    dq_checked += dq_ok;
+                    expect(w[j] == a, "window vs bit ring", k2);
+                    expect(a == b, "bit ring vs exl3_dq.cuh", k2);
+                    expect(fb(pqx_epi_centered(w[j])) == fb(ref_centered(a)), "decoded weight", k2);
+                    red += wr[j] != a;
+                }
+            }
+        }
+    }
+    std::printf("extraction k2=3..12: %ld windows also against the literal exl3_dq.cuh formulas; RED wrong-rate reader mismatches %ld (must be > 0)\n",
+                dq_checked, red);
+    expect(red > 0, "RED wrong-rate reader", 0);
+}
+
+// ---- end to end: the kernels' block schedule, emulated with the device helpers of the header, vs an fp64 pipeline
+static void emu_had128(float* v) {   // the warp had128 of the kernels, in index space (lane l holds 4l .. 4l + 3)
+    float h[128];
+    for (int l = 0; l < 32; ++l) {
+        const float* q = v + 4 * l;
+        const float s0 = q[0] + q[1], d0 = q[0] - q[1], s1 = q[2] + q[3], d1 = q[2] - q[3];
+        h[4 * l] = s0 + s1; h[4 * l + 1] = d0 + d1; h[4 * l + 2] = s0 - s1; h[4 * l + 3] = d0 - d1;
+    }
+    for (int i = 1; i < 32; i <<= 1) {
+        float n[128];
+        for (int l = 0; l < 32; ++l)
+            for (int j = 0; j < 4; ++j) {
+                const float o = h[4 * (l ^ i) + j];
+                n[4 * l + j] = (l & i) ? o - h[4 * l + j] : h[4 * l + j] + o;
+            }
+        std::memcpy(h, n, sizeof(h));
+    }
+    for (int j = 0; j < 128; ++j) v[j] = pqx_bf16_fmul_hw(h[j], kPqxRScale);
+}
+static float emu_warp_sum(float* s) {   // xor tree 16 .. 1 over 32 lane values; lane 0's result
+    for (int o = 16; o > 0; o >>= 1) {
+        float n[32];
+        for (int l = 0; l < 32; ++l) n[l] = pqx_bf16_fadd_hw(s[l], s[l ^ o]);
+        std::memcpy(s, n, sizeof(n));
+    }
+    return s[0];
+}
+// The original kernel's row scale (no fast path), in its order: the oracle of the scale
+static void orig_row_scale(const uint16_t* x, const float* suh_abs, float suh_max, int64_t K, float& first, float& second) {
+    uint32_t amax = 0;
+    for (int64_t k = 0; k < K; ++k) amax = pqx_bf16_umax(amax, x[k] & 0x7FFFu);
+    const float peak = pqx_bf16_peak(amax);
+    const int64_t blocks = K >> 7;
+    std::vector<float> top(256, ff(0xFF800000u)), sm(256);
+    for (int64_t b0 = 0; b0 < blocks; b0 += 16) {
+        for (int t = 0; t < 256; ++t) {
+            const int64_t b = b0 + t / 16;
+            sm[t] = b < blocks ? pqx_bf16_lane_sum(x, suh_abs, b * 128 + (t % 16) * 8, peak, suh_max, top[t]) : 0.0f;
+        }
+        for (int t = 0; t < 256; t += 16)
+            if (b0 + t / 16 < blocks) top[t] = pqx_fmax_nan(top[t], pqx_bf16_block_bound(&sm[t]));
+    }
+    for (int s = 128; s > 0; s >>= 1)
+        for (int t = 0; t < s; ++t) top[t] = pqx_fmax_nan(top[t], top[t + s]);
+    pqx_bf16_row_scale(peak, suh_max, top[0], first, second);
+}
+// Kernel 1: the unit-scale test first, then the slow path of the original kernel
+__attribute__((noinline)) static void emu_rescale_had(const PqxRescaleHadParams& p) {
+    dev_mode();
+    const int64_t K = p.K, blocks = K >> 7;
+    for (int64_t row = 0; row < p.M; ++row) {
+        const uint16_t* xr = p.x + row * K;
+        bool unit = false;
+        float first = 1.0f, second = 1.0f;
+        if (p.mode == kPqxEpiAuto) {
+            uint32_t amax = 0;
+            for (int64_t k = 0; k < K; ++k) amax = pqx_bf16_umax(amax, xr[k] & 0x7FFFu);
+            unit = pqx_bf16_auto_is_unit_scale(amax, p.suh_max[0]);
+            if (!unit) orig_row_scale(xr, p.suh_abs, p.suh_max[0], K, first, second);
+            p.scale[2 * row] = first; p.scale[2 * row + 1] = second;
+        }
+        for (int64_t b = 0; b < blocks; ++b) {
+            float xf[128];
+            for (int c = 0; c < 128; ++c) xf[c] = pqx_f16_to_f32(pqx_epi_to_f16(xr[b * 128 + c], p.mode, unit, first, second));
+            for (int j = 0; j < p.num_suh; ++j) {
+                float v[128], s[32];
+                for (int c = 0; c < 128; ++c) v[c] = pqx_bf16_fmul_hw(xf[c], pqx_f16_to_f32(p.suh[j][b * 128 + c]));
+                emu_had128(v);
+                const int64_t r = j * p.M + row;
+                std::memcpy(p.a_had + r * K + b * 128, v, sizeof(v));
+                for (int l = 0; l < 32; ++l) s[l] = pqx_bf16_fadd_hw(pqx_bf16_fadd_hw(pqx_bf16_fadd_hw(v[4 * l], v[4 * l + 1]), v[4 * l + 2]), v[4 * l + 3]);
+                p.sa_part[r * blocks + b] = emu_warp_sum(s);
+            }
+        }
+    }
+    ieee_mode();
+}
+template <int K2, int ROWS>
+static void lane_gemv(const PqxStackedLeaf& L, int tn, int kt_beg, int kt_end, int lane, const float* const (&a)[ROWS], float (&acc)[2 * ROWS]) {
+    pqx_epi_gemv_range<K2, ROWS>(L.trellis, tn, L.n_pad >> 4, kt_beg, kt_end, pqx_epi_lane_meta(K2, lane), a, acc);
+}
+// pqx_epi_block_gemv: s_y[q][c] of one block over the k tiles [kt_beg, kt_end)
+template <int ROWS>
+static void emu_block_gemv(const PqxStackedGemvDesc& d, const PqxStackedLeaf& L, int gl, int row0, int kt_beg, int kt_end, float (&s_y)[ROWS][128]) {
+    for (int warp = 0; warp < 8; ++warp) {
+        float accs[32][2 * ROWS];
+        for (int lane = 0; lane < 32; ++lane) {
+            const float* a[ROWS];
+            for (int q = 0; q < ROWS; ++q) {
+                const int row = row0 + q < d.M ? row0 + q : d.M - 1;
+                a[q] = d.a_had + (static_cast<int64_t>(L.a_had_idx) * d.M + row) * d.K + 2 * (lane & 3);
+            }
+            float (&acc)[2 * ROWS] = accs[lane];
+            for (int i = 0; i < 2 * ROWS; ++i) acc[i] = 0.0f;
+            const int tn = gl * 8 + warp;
+            switch (L.k2) {
+                case 3: lane_gemv<3, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                case 4: lane_gemv<4, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                case 5: lane_gemv<5, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                case 6: lane_gemv<6, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                case 7: lane_gemv<7, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                case 8: lane_gemv<8, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                case 9: lane_gemv<9, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                case 10: lane_gemv<10, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                case 11: lane_gemv<11, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+                default: lane_gemv<12, ROWS>(L, tn, kt_beg, kt_end, lane, a, acc); break;
+            }
+        }
+        for (int i = 0; i < 2 * ROWS; ++i) {
+            float s1[32], s2[32];
+            for (int l = 0; l < 32; ++l) s1[l] = pqx_bf16_fadd_hw(accs[l][i], accs[l ^ 1][i]);
+            for (int l = 0; l < 32; ++l) s2[l] = pqx_bf16_fadd_hw(s1[l], s1[l ^ 2]);
+            for (int l = 0; l < 32; l += 4) s_y[i / 2][warp * 16 + (l >> 2) + 8 * (i & 1)] = s2[l];
+        }
+    }
+}
+// pqx_epi_finish; v_pre receives the fp32 value that the epilogue unscales (for the bit-exact unscale check)
+template <int ROWS>
+static void emu_finish(const PqxStackedGemvDesc& d, const PqxStackedLeaf& L, int gl, int row0, const float (&s_y)[ROWS][128], std::vector<float>& v_pre) {
+    for (int q = 0; q < ROWS && row0 + q < d.M; ++q) {
+        const int row = row0 + q, nb = d.K >> 7;
+        const float* sp = d.sa_part + (static_cast<int64_t>(L.a_had_idx) * d.M + row) * nb;
+        float s[32];
+        for (int l = 0; l < 32; ++l) {
+            s[l] = 0.0f;
+            for (int b = l; b < nb; b += 32) s[l] = pqx_bf16_fadd_hw(s[l], sp[b]);
+        }
+        const float rb = pqx_bf16_fmul_hw(kPqxKResid, emu_warp_sum(s));
+        float v[128];
+        for (int c = 0; c < 128; ++c) v[c] = PQX_EPI_FMA(kPqxKInv, s_y[q][c], rb);
+        emu_had128(v);
+        const bool scaled = d.scale != nullptr, biased = L.bias != nullptr;
+        const float first = scaled ? d.scale[2 * row] : 1.0f, second = scaled ? d.scale[2 * row + 1] : 1.0f;
+        for (int c = 0; c < 128; ++c) {
+            const int col = gl * 128 + c;
+            if (col >= L.width) continue;
+            const int64_t o = static_cast<int64_t>(row) * d.out_cols + L.col_offset + col;
+            v_pre[o] = pqx_bf16_fmul(v[c], pqx_f16_to_f32(L.svh[col]));
+            d.out[o] = pqx_epi_out_one(v[c], L.svh[col], scaled, first, second, biased, biased ? L.bias[col] : static_cast<uint16_t>(0));
+        }
+    }
+}
+// slicer: 0 the kernel's pqx_epi_slice_begin; 1 (RED) equal floor-size slices that drop the remainder tiles
+template <int ROWS>
+static void emu_stacked_rows(const PqxStackedGemvDesc& d, std::vector<float>& v_pre, int slicer) {
+    const int tiles_k = d.K >> 4;
+    const int64_t cols = static_cast<int64_t>(d.total_groups) * 128, slice = static_cast<int64_t>(d.M) * cols;
+    std::vector<float> part(d.ksplit > 1 ? static_cast<size_t>(d.ksplit) * slice : 0, NAN);
+    for (int g = 0; g < d.total_groups; ++g)
+        for (int row0 = 0; row0 < d.M; row0 += ROWS) {
+            const PqxStackedLeaf L = pqx_epi_pick_leaf(d, pqx_epi_leaf_of(d, g));
+            const int gl = g - L.group_begin;
+            float s_y[ROWS][128];
+            if (d.ksplit == 1) {
+                emu_block_gemv<ROWS>(d, L, gl, row0, 0, tiles_k, s_y);
+                emu_finish<ROWS>(d, L, gl, row0, s_y, v_pre);
+                continue;
+            }
+            for (int ks = 0; ks < d.ksplit; ++ks) {                  // pqx_stacked_gemv_bf16_splitk_kernel
+                const int beg = slicer ? ks * (tiles_k / d.ksplit) : pqx_epi_slice_begin(tiles_k, ks, d.ksplit);
+                const int end = slicer ? beg + tiles_k / d.ksplit : pqx_epi_slice_begin(tiles_k, ks + 1, d.ksplit);
+                emu_block_gemv<ROWS>(d, L, gl, row0, beg, end, s_y);
+                for (int i = 0; i < ROWS * 128; ++i) {
+                    const int q = i >> 7, c = i & 127;
+                    if (row0 + q < d.M) part[static_cast<size_t>((static_cast<int64_t>(ks) * d.M + row0 + q) * cols + static_cast<int64_t>(g) * 128 + c)] = s_y[q][c];
+                }
+            }
+            for (int i = 0; i < ROWS * 128; ++i) {                    // pqx_stacked_gemv_bf16_reduce_kernel
+                const int q = i >> 7, c = i & 127;
+                if (row0 + q >= d.M) continue;
+                const float* p = part.data() + static_cast<int64_t>(row0 + q) * cols + static_cast<int64_t>(g) * 128 + c;
+                float s = p[0];
+                for (int ks = 1; ks < d.ksplit; ++ks) s = pqx_bf16_fadd_hw(s, p[ks * slice]);
+                s_y[q][c] = s;
+            }
+            emu_finish<ROWS>(d, L, gl, row0, s_y, v_pre);
+        }
+}
+__attribute__((noinline)) static void emu_stacked(const PqxStackedGemvDesc& d, std::vector<float>& v_pre, int slicer) {
+    dev_mode();
+    const int rows = pqx_epi_rows(d.M);                           // the launcher's choice
+    if (rows == 1) emu_stacked_rows<1>(d, v_pre, slicer);
+    else if (rows == 2) emu_stacked_rows<2>(d, v_pre, slicer);
+    else emu_stacked_rows<4>(d, v_pre, slicer);
+    ieee_mode();
+}
+static void had64(double* v) {
+    for (int s = 1; s < 128; s <<= 1)
+        for (int j = 0; j < 128; ++j)
+            if (!(j & s)) { const double a = v[j], b = v[j | s]; v[j] = a + b; v[j | s] = a - b; }
+    for (int j = 0; j < 128; ++j) v[j] *= 0.08838834764831844055;   // 1 / sqrt(128)
+}
+static double ulp_bf16(double x) {
+    x = std::fabs(x);
+    if (!(x >= std::ldexp(1.0, -126))) return std::ldexp(1.0, -133);
+    return std::ldexp(1.0, std::ilogb(x) - 7);
+}
+struct LeafData { int k2, n_pad, width, a_had_idx; std::vector<uint32_t> trellis; std::vector<uint16_t> svh, bias; std::vector<double> w; };
+
+static void test_end_to_end(std::mt19937_64& rng) {
+    constexpr int64_t K = 256;                                  // 16 k tiles: ksplit 2 and 16 divide them, 3 and 5 do not
+    long configs = 0, unscale_bits = 0, nonfinite = 0, red_ulp = 0, red_slice = 0, red_slice_runs = 0, runs[2][2] = { { 0, 0 }, { 0, 0 } };
+    long seen_leaves[4] = { 0, 0, 0, 0 }, seen_suh[4] = { 0, 0, 0, 0 };
+    double worst = 0.0;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> ud(0.5f, 2.0f);
+    const int alt_ks[4] = { 2, 3, 5, 16 };
+    for (int k2 = 3; k2 <= 12; ++k2)
+        for (int M = 1; M <= 8; ++M)
+            for (int mode : { kPqxEpiAuto, kPqxEpiClamp, kPqxEpiOff }) {
+                // stacks (leaves, suh): (1, 1), (2, 1), (2, 2), (3, 1), (3, 3), (4, 2), (4, 4); M = 1..8 meets all 7
+                static const int kStackLeaves[7] = { 1, 2, 2, 3, 3, 4, 4 }, kStackSuh[7] = { 1, 1, 2, 1, 3, 2, 4 };
+                const int stack = (k2 + M + mode) % 7, with_bias = (k2 + mode) & 1, cfg = static_cast<int>(configs++);
+                const int nl = kStackLeaves[stack], num_suh = kStackSuh[stack];
+                ++seen_leaves[nl - 1]; ++seen_suh[num_suh - 1];
+                std::vector<LeafData> leaves(nl);
+                int out_cols = 0;
+                for (int i = 0; i < nl; ++i) {
+                    LeafData& l = leaves[i];
+                    l.k2 = 3 + (k2 - 3 + i) % 10;                     // mixed rates across the stack
+                    l.n_pad = 128 * (1 + (i + M) % 2);
+                    l.width = i % 2 ? l.n_pad - 37 : l.n_pad;          // a width below n_pad
+                    l.a_had_idx = i % num_suh;
+                    l.trellis.resize(static_cast<size_t>(K / 16) * (l.n_pad / 16) * 4 * l.k2);
+                    for (auto& u : l.trellis) u = static_cast<uint32_t>(rng());
+                    l.svh.resize(l.n_pad);
+                    for (auto& h : l.svh) h = pqx_f32_to_f16((rng() & 1 ? -1.0f : 1.0f) * ud(rng));
+                    if (with_bias) { l.bias.resize(l.width); for (auto& b : l.bias) b = pqx_f32_to_bf16(nd(rng) * 4.0f); }
+                    out_cols += l.width;
+                    l.w.resize(static_cast<size_t>(K) * l.n_pad);   // the decoded weights (s - 510), from the bit ring
+                    const int tiles_n = l.n_pad / 16;
+                    for (int64_t k = 0; k < K; ++k)
+                        for (int n = 0; n < l.n_pad; ++n) {
+                            const int kk = static_cast<int>(k % 16), nn = n % 16;
+                            const int L8 = 4 * (nn % 8) + (kk % 8) / 2, J = (kk % 2) + 2 * (kk / 8) + 4 * (nn / 8);
+                            const uint32_t* tile = l.trellis.data() + (static_cast<size_t>(k / 16) * tiles_n + n / 16) * 4 * l.k2;
+                            l.w[static_cast<size_t>(k) * l.n_pad + n] = ref_centered(ref_window_ring(tile, l.k2, 8 * L8 + J));
+                        }
+                }
+                std::vector<std::vector<uint16_t>> suh(num_suh, std::vector<uint16_t>(K));
+                std::vector<float> suh_abs(K, 0.0f);
+                for (auto& s : suh) for (int64_t k = 0; k < K; ++k) s[k] = pqx_f32_to_f16((rng() & 1 ? -1.0f : 1.0f) * ud(rng));
+                for (int64_t k = 0; k < K; ++k) for (auto& s : suh) suh_abs[k] = std::max(suh_abs[k], std::fabs(pqx_f16_to_f32(s[k])));
+                float suh_max = 0.0f;
+                for (float v : suh_abs) suh_max = std::max(suh_max, v);
+                std::vector<uint16_t> x(static_cast<size_t>(M) * K);   // rows: normal, tiny, large, NaN, Inf, spikes
+                for (int r = 0; r < M; ++r) {
+                    const int kind = (r + k2 + stack) % 6;
+                    for (int64_t k = 0; k < K; ++k) {
+                        float v = nd(rng);
+                        if (kind == 1) v *= 1e-39f;
+                        if (kind == 2) v *= 30000.0f;
+                        if (kind == 5 && k % 50 == 3) v = 2.0e4f;
+                        uint16_t b = pqx_f32_to_bf16(v);
+                        if (kind == 1 && k % 9 == 0) b = k % 2 ? 0x8000u : 0x0000u;
+                        if (kind == 3 && k == 77) b = 0x7FC0u;
+                        if (kind == 4 && k == 130) b = (r & 1) ? 0xFF80u : 0x7F80u;
+                        x[static_cast<size_t>(r) * K + k] = b;
+                    }
+                }
+                // two runs per config: ksplit 1 and a split, each on one arm (the arms swap with the config)
+                for (int run = 0; run < 3; ++run) {
+                    const int ks = run == 0 ? 1 : alt_ks[cfg % 4];
+                    const int slicer = run == 2 ? 1 : 0;
+                    if (run == 2 && (ks == 2 || ks == 16 || cfg % 3 != 0)) continue;   // RED: non-divisor splits, a third of them
+                    g_ftz = ((cfg + run) & 1) != 0;
+                    std::vector<float> scale(2 * M), a_had(static_cast<size_t>(num_suh) * M * K), sa_part(static_cast<size_t>(num_suh) * M * (K / 128));
+                    const float smax_arr[1] = { suh_max };
+                    PqxRescaleHadParams p{};
+                    p.x = x.data(); p.M = M; p.K = K; p.num_suh = num_suh; p.mode = mode;
+                    for (int j = 0; j < num_suh; ++j) p.suh[j] = suh[j].data();
+                    p.a_had = a_had.data(); p.sa_part = sa_part.data();
+                    if (mode == kPqxEpiAuto) { p.suh_abs = suh_abs.data(); p.suh_max = smax_arr; p.scale = scale.data(); }
+                    expect(pqx_rescale_had128_check(p) == nullptr, "rescale check accepts a valid call", cfg);
+                    emu_rescale_had(p);
+                    PqxStackedGemvDesc d{};
+                    d.num_leaves = nl; d.M = M; d.K = static_cast<int>(K); d.out_cols = out_cols; d.num_suh = num_suh; d.ksplit = ks;
+                    d.a_had = a_had.data(); d.sa_part = sa_part.data(); d.scale = mode == kPqxEpiAuto ? scale.data() : nullptr;
+                    std::vector<uint16_t> out(static_cast<size_t>(M) * out_cols, 0xFFFFu);
+                    std::vector<float> part_mem(ks > 1 ? static_cast<size_t>(ks) * M * 1024 + 4 : 0);
+                    d.out = out.data();
+                    d.splitk = ks > 1 ? reinterpret_cast<float*>((reinterpret_cast<uintptr_t>(part_mem.data()) + 15) & ~uintptr_t(15)) : nullptr;
+                    int off = 0;
+                    for (int i = 0; i < nl; ++i) {                    // leaves in reverse column order
+                        const LeafData& l = leaves[i];
+                        d.leaf[i] = { l.trellis.data(), l.svh.data(), with_bias ? l.bias.data() : nullptr, l.n_pad, l.width,
+                                      out_cols - off - l.width, l.k2, l.a_had_idx, 0 };
+                        off += l.width;
+                    }
+                    const char* why = pqx_epilogue_check_desc(d);
+                    expect(why == nullptr, why ? why : "desc check accepts a valid call", cfg);
+                    if (why) continue;
+                    std::vector<float> v_pre(out.size(), NAN);
+                    emu_stacked(d, v_pre, slicer);
+                    if (run < 2) runs[run][g_ftz ? 1 : 0] += 1; else ++red_slice_runs;
+                    long slice_bad = 0;
+                    for (int r = 0; r < M; ++r) {                     // oracle: original scale and x16, fp64 had, fp64 chain
+                        const uint16_t* xr = x.data() + static_cast<size_t>(r) * K;
+                        float of = 1.0f, os = 1.0f;
+                        if (mode == kPqxEpiAuto) {
+                            orig_row_scale(xr, suh_abs.data(), suh_max, K, of, os);
+                            if (run < 2) expect(fb(of) == fb(scale[2 * r]) && fb(os) == fb(scale[2 * r + 1]), "auto scale", r);
+                        }
+                        std::vector<double> x16(K);
+                        for (int64_t k = 0; k < K; ++k)
+                            x16[k] = pqx_f16_to_f32(mode == kPqxEpiAuto ? pqx_bf16_rescale_one(xr[k], of, os)
+                                                    : mode == kPqxEpiClamp ? pqx_bf16_to_f16_clamp(xr[k]) : pqx_bf16_to_f16_off(xr[k]));
+                        for (int i = 0; i < nl; ++i) {
+                            const LeafData& l = leaves[i];
+                            const PqxStackedLeaf& dl = d.leaf[i];
+                            std::vector<double> a(K), ea(K);
+                            for (int64_t b = 0; b < K / 128; ++b) {
+                                double blk[128], l1 = 0.0;
+                                for (int c = 0; c < 128; ++c) { blk[c] = x16[b * 128 + c] * pqx_f16_to_f32(suh[l.a_had_idx][b * 128 + c]); l1 += std::fabs(blk[c]); }
+                                had64(blk);
+                                for (int c = 0; c < 128; ++c) { a[b * 128 + c] = blk[c]; ea[b * 128 + c] = gam(9) * l1 * 0.0883883476483184; }
+                            }
+                            double suma = 0.0, sabs = 0.0;
+                            for (int64_t k = 0; k < K; ++k) { suma += a[k]; sabs += std::fabs(a[k]); }
+                            std::vector<double> y(l.n_pad), ey(l.n_pad);
+                            for (int n = 0; n < l.n_pad; ++n) {
+                                double acc = 0.0, s1 = 0.0, e1 = 0.0;
+                                for (int64_t k = 0; k < K; ++k) {
+                                    const double f = l.w[static_cast<size_t>(k) * l.n_pad + n];
+                                    acc += a[k] * f; s1 += std::fabs(a[k] * f);
+                                    e1 += ea[k] * (std::fabs(f) * kPqxKInv + std::fabs(kPqxKResid));
+                                }
+                                y[n] = static_cast<double>(kPqxKInv) * acc + static_cast<double>(kPqxKResid) * suma;
+                                ey[n] = e1 + gam(4.0 * (K / 16) + 4 + ks) * kPqxKInv * s1 + gam(K / 128 + 14) * std::fabs(kPqxKResid) * sabs;
+                            }
+                            for (int g = 0; g < l.n_pad / 128; ++g) {
+                                double h[128], hl1 = 0.0, el1 = 0.0;
+                                for (int c = 0; c < 128; ++c) { h[c] = y[g * 128 + c]; hl1 += std::fabs(h[c]); el1 += ey[g * 128 + c]; }
+                                had64(h);
+                                for (int c = 0; c < 128; ++c) {
+                                    const int col = g * 128 + c;
+                                    if (col >= l.width) continue;
+                                    const double sv = pqx_f16_to_f32(l.svh[col]);
+                                    const double eh = (el1 + gam(9) * hl1) * 0.0883883476483184;
+                                    double v = h[c] * sv, ev = std::fabs(sv) * eh + gam(1) * std::fabs(sv) * (std::fabs(h[c]) + eh);
+                                    const size_t o = static_cast<size_t>(r) * out_cols + dl.col_offset + col;
+                                    const bool scaled = mode == kPqxEpiAuto, biased = with_bias != 0;
+                                    if (run < 2) {                     // the epilogue bits against pqx_bf16_unscale_one, IEEE
+                                        ++unscale_bits;
+                                        expect(pqx_bf16_unscale_one(v_pre[o], scaled, of, os, biased, biased ? l.bias[col] : 0) == out[o],
+                                               "unscale bits", static_cast<double>(o));
+                                    }
+                                    if (scaled) {
+                                        const double v0 = v;
+                                        v = v0 * of * os; ev = (ev + gam(2) * (std::fabs(v0) + ev)) * of * os;
+                                        const double bm = pqx_bf16_to_f32(0x7F7Fu);
+                                        if (!std::isnan(v)) v = std::min(std::max(v, -bm), bm);
+                                    }
+                                    double tol = ev + ulp_bf16(std::fabs(v) + ev);
+                                    if (biased) { v += pqx_bf16_to_f32(l.bias[col]); tol += ulp_bf16(std::fabs(v) + tol); }
+                                    const double got = pqx_bf16_to_f32(out[o]);
+                                    if (!std::isfinite(v) || !std::isfinite(got)) {
+                                        const bool same = (std::isnan(v) && std::isnan(got)) || (v == got);
+                                        if (run < 2) { ++nonfinite; expect(same, "non-finite class", v); } else slice_bad += !same;
+                                        continue;
+                                    }
+                                    const double err = std::fabs(got - v);
+                                    if (run == 2) { slice_bad += err > tol; continue; }
+                                    worst = std::max(worst, tol > 0 ? err / tol : 0.0);
+                                    expect(err <= tol, ks > 1 ? "finite tolerance, split-K" : "finite tolerance, direct", err / tol);
+                                    red_ulp += std::fabs(pqx_bf16_to_f32(static_cast<uint16_t>(out[o] + 2)) - v) > tol;
+                                }
+                            }
+                        }
+                    }
+                    if (run == 2) red_slice += slice_bad > 0;
+                    for (size_t o = 0; o < out.size(); ++o)          // every column written
+                        if (run < 2) expect(!(std::isnan(v_pre[o]) && out[o] == 0xFFFFu), "every column written", static_cast<double>(o));
+                }
+            }
+    std::printf("end to end: configs=%ld runs direct ieee/ftz=%ld/%ld split ieee/ftz=%ld/%ld unscale_bit_checks=%ld nonfinite=%ld worst_err_over_tol=%.4f\n",
+                configs, runs[0][0], runs[0][1], runs[1][0], runs[1][1], unscale_bits, nonfinite, worst);
+    std::printf("RED output moved by 2 bf16 ulps: %ld finite checks fail (must be > 0)\n", red_ulp);
+    std::printf("RED floor-size slices at ksplit 3 and 5: %ld of %ld runs fail (must be all)\n", red_slice, red_slice_runs);
+    expect(red_ulp > 0, "RED 2 bf16 ulps", 0);
+    expect(red_slice_runs > 0 && red_slice == red_slice_runs, "RED floor-size slices", static_cast<double>(red_slice));
+    expect(runs[0][0] > 0 && runs[0][1] > 0 && runs[1][0] > 0 && runs[1][1] > 0, "both paths on both arms", 0);
+    std::printf("end to end stacks: leaves 1..4 = %ld %ld %ld %ld configs, suh 1..4 = %ld %ld %ld %ld configs\n", seen_leaves[0],
+                seen_leaves[1], seen_leaves[2], seen_leaves[3], seen_suh[0], seen_suh[1], seen_suh[2], seen_suh[3]);
+    for (int i = 0; i < 4; ++i)
+        expect(seen_leaves[i] > 0 && seen_suh[i] > 0, "every leaf count and suh count 1..4 runs", i + 1);
+}
+
+int main() {
+    g_csr = _mm_getcsr() & ~0x8040u;
+    ieee_mode();
+    { volatile float tiny = 1e-40f, two = 2.0f; g_ftz = true; dev_mode(); const float r = tiny * two; ieee_mode(); g_ftz = false;
+      std::printf("FTZ arm probe 1e-40 * 2 = %g\n", static_cast<double>(r));
+      expect(r == 0.0f, "the FTZ arm flushes", static_cast<double>(r)); }
+    std::mt19937_64 rng(0x5EEDF00Dull);
+    try {
+        test_magic();
+        test_extraction(rng);
+        test_end_to_end(rng);
+    } catch (const std::exception& e) {
+        std::printf("FAIL: exception %s\n", e.what());
+        ++fail;
+    }
+    return done("BF16_EPI_MATH");
+}
+'''
+
 # Issue #8: the lines that must exist only in a ROCm build of csrc/bindings.cpp
 ROCM_ONLY = ('#include "rocm/quant/exl3_gemv_multirow_rdna.cuh"', 'm.def("rdna_moe",', 'm.def("rdna_moe_fits",',
              'm.def("rdna_moe_prewarm",')
@@ -1661,6 +2398,8 @@ def rocm_scope_control_failures() -> list:
 
 # The fused BF16 helpers: lines that every build of csrc/bindings.cpp (CUDA and ROCm) must hold
 BF16_BINDINGS = ('#include "pqx_bf16_fused.cuh"', 'm.def("bf16_rescale_to_fp16",', 'm.def("fp32_unscale_to_bf16_into",',
+                 '#include "pqx_gemv_bf16_epilogue.cuh"', 'm.def("pqx_bf16_rescale_had128",', 'm.def("pqx_stacked_gemv_bf16",',
+                 'm.def("pqx_stacked_gemv_bf16_workspace_bytes",',
                  'm.def("pqx_multi_gemv_bf16",')
 BOTH_SCOPE_CONTROLS = {   # source with the needle X -> whether X is in every build
     "X": True, "#if defined(USE_ROCM)\n#endif\nX": True, "#if defined(USE_ROCM)\nX\n#endif": False,
@@ -1855,6 +2594,17 @@ def main() -> int:
         run("bf16_rotations", bf16(HARNESS_BF16_ROTATIONS), bf16_flags)
         run("bf16_device", bf16(HARNESS_BF16_DEVICE), bf16_flags)
         run("bf16_order", bf16(HARNESS_BF16_ORDER), bf16_flags)
+
+        def bf16_epi(harness):   # the stacked kernels' header and math; a tree without them fails here, by name
+            def make():
+                missing = [r for r in ("csrc/pqx_bf16_math.cuh", "csrc/pqx_gemv_bf16_epilogue.cuh", "csrc/pqx_gemv_bf16_epilogue.cu")
+                           if not (root / r).is_file()]
+                if missing:
+                    raise Missing(f"no {', '.join(missing)}")
+                return harness
+            return make
+        run("bf16_epi_guards", bf16_epi(HARNESS_BF16_EPI_GUARDS), bf16_flags)
+        run("bf16_epi_math", bf16_epi(HARNESS_BF16_EPI_MATH), bf16_flags)
     scope = [f"FAIL: scope control {src!r}" for src in rocm_scope_control_failures()] + [
         f"FAIL: csrc/bindings.cpp: {f}" for f in rocm_only_findings(bc)]
     results["issue8_rocm_guard"] = (1 if scope else 0, "\n".join(scope + [
@@ -1876,7 +2626,7 @@ def main() -> int:
           and all(results[k][0] == 0 for k in ("issue12", "issue9_max_rows", "issue9_scratch", "issue9_scratch_hip", "issue8_fits",
                                                "issue8_scalars", "issue8_disjoint", "issue8_prewarm", "issue8_rocm_guard",
                                                "bf16_guards", "bf16_math", "bf16_bindings", "bf16_rotations",
-                                               "bf16_device", "bf16_order"))
+                                               "bf16_device", "bf16_order", "bf16_epi_guards", "bf16_epi_math"))
           and control_failed_at_runtime("issue7_C_ofast_control", "ISSUE7_C")
           and control_failed_at_runtime("issue8_scalars_ofast_control", "ISSUE8_SCALARS") and not unbound)
     print("issue7 float arguments checked:", named)

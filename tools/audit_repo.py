@@ -165,8 +165,9 @@ def _():
     assert M["version"] == VERSION and M["compat_header"] == "csrc/pqx_compat.cuh"
     assert M["files"] == CSRC, "manifest files map differs from csrc/"
     counts = {k: len(v) for k, v in M["sources"].items()}
-    assert counts == {"cuda": 126, "rocm": 105, "optionb": 6, "ext_rates": 2}, counts
-    both = [s for s in ("csrc/pqx_bf16_fused.cu",) if s not in M["sources"]["cuda"] or s not in M["sources"]["rocm"]]
+    assert counts == {"cuda": 127, "rocm": 106, "optionb": 6, "ext_rates": 2}, counts
+    both = [s for s in ("csrc/pqx_bf16_fused.cu", "csrc/pqx_gemv_bf16_epilogue.cu")
+            if s not in M["sources"]["cuda"] or s not in M["sources"]["rocm"]]
     assert not both, f"not in the CUDA and the ROCm _C sources: {both}"
     missing = [s for s in sum(M["sources"].values(), []) if s not in CSRC]
     assert not missing, missing
@@ -332,6 +333,23 @@ def _():
         assert guard in fc, f"pqx_bf16_fused.cu missing: {guard}"
     for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "__fmaf", "fmaf("):
         assert bad not in fc and bad not in fh, f"pqx_bf16_fused: {bad}"
+    mh = read("csrc/pqx_bf16_math.cuh")   # the shared scalar math: torch-free, never fused into an add
+    assert mh.startswith("#pragma once\n") and '#include "pqx_bf16_math.cuh"' in fh and "pqx_bf16_auto_is_unit_scale" in mh
+    for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "__fmaf", "fmaf(", "ATen", "torch/"):
+        assert bad not in mh, f"pqx_bf16_math.cuh: {bad}"
+    eh, ec = read("csrc/pqx_gemv_bf16_epilogue.cuh"), read("csrc/pqx_gemv_bf16_epilogue.cu")
+    for guard in ("// ---- bf16 epilogue guards", "// ---- end of bf16 epilogue guards", "kPqxEpiMagicU = 0x4B000000u",
+                  "kPqxEpiMagicF = 8389118.0f", '#include "pqx_bf16_math.cuh"', "pqx_epi_choose_ksplit(", "pqx_epi_workspace_bytes(",
+                  "ksplit must be in [1, 16] and at most K / 16", "a written buffer overlaps an input", "return pqx_fshr(lo, hi, n);",
+                  "return pqx_bytesum_add(a, c);"):
+        assert guard in eh, f"pqx_gemv_bf16_epilogue.cuh missing: {guard}"
+    assert ec.count("pqx_epi_finish<ROWS>(d, L, g - L.group_begin, row0, s_y);") == 2, "one epilogue for the direct and reduce kernels"
+    assert ec.count("cudaPeekAtLastError()") == 3 and "row0 + q < d.M" in ec, "launch checks and the split-K row mask"
+    for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "atomicAdd", "cudaGetLastError"):
+        assert bad not in eh and bad not in ec, f"pqx_gemv_bf16_epilogue: {bad}"
+    for guard in ('#include "pqx_gemv_bf16_epilogue.cuh"', "cudaStreamIsCapturing(stream, &st)", "cudaDevAttrWarpSize",
+                  "pqx_epi_choose_ksplit(d.total_groups,", "epi_check_waves(dev.index(), who);"):
+        assert guard in fc, f"pqx_bf16_fused.cu missing (stacked entrypoints): {guard}"
     assert "pqx_rdna_moe_run_prewarm" in bc and "cudaStreamSynchronize" in bc, "rdna_moe: checked prewarm publication"
     hc = read("csrc/optionb/optionb_moe_host.cu")
     assert "#include <cmath>" in hc and hc.index("std::isfinite(act_limit2)") < hc.index("act_limit_ = (float) act_limit;"), (
@@ -344,8 +362,8 @@ def _():
         "xh_" not in read("csrc/ext_rates/ext_rates_plan.h")), "ExtRatesPlan: reconstruct-only plans and a guarded weak-reference scratch pool (#9)"
     ps = xh[xh.index("ExtRatesPlan::poison_scratch()"):xh.index("ExtRatesPlan::info()")]
     assert "check_prepared();" in ps and "CUDAGuard guard(device_);" in ps and "fill_(" not in ps, "ExtRatesPlan::poison_scratch guards (#9)"
-    return ("reconstruct_slice guards, ROCm-only rdna_moe, both-platform fused BF16 helpers and their guards, "
-            "OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present")
+    return ("reconstruct_slice guards, ROCm-only rdna_moe, both-platform fused BF16 helpers, their stacked kernels and "
+            "guards, OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present")
 
 
 FAKE_TORCH = r'''

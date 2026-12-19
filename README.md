@@ -156,6 +156,55 @@ does not synchronize on the warm path only (see the scratch item below).
   columns in each of 16 lanes, then the 16 lanes. A framework that adds in
   a different order can get a slightly different `s` when `s > 1`.
 
+### Stacked BF16 decode (M = 1..8)
+
+Three more helpers run the same decode in two steps, without the `float16`
+input, the per-leaf input Hadamard and the `c_buf` round trip. They run on
+CUDA and ROCm (ROCm: 32-lane waves only), check their tensors as the helpers
+above do, and never synchronize. With `M == 0` they check the tensors and
+start no kernel; the leaf layout, `ksplit`, `M <= 8` and (for the rescale)
+`K <= 16384` are checked only when `M > 0`. The kernels are in
+`csrc/pqx_gemv_bf16_epilogue.cu`.
+
+- `pqx_bf16_rescale_had128(x_bf16, suhs, out_a_had, out_sa_part,
+  suh_abs=None, suh_max=None, mode="auto", out_scale=None)` returns `scale`
+  (`(M, 2)` `float32` for `"auto"`, else `None`). `x_bf16` is `(M, K)`
+  `bfloat16` with `M <= 8` and `K` a multiple of 128 up to 16384. `suhs` is a
+  list of 1 to 4 `(K,)` `float16` tensors (one for each distinct `suh` of the
+  stacked leaves). For each `suh` `j`, the call writes
+  `out_a_had[j] = had128(float32(x_fp16) * suh_j)` (`(len(suhs), M, K)`
+  `float32`, 16-byte aligned) and the sum of each 128-column block of it
+  into `out_sa_part[j]` (`(len(suhs), M, K / 128)` `float32`). `x_fp16` and
+  the scale are those of `bf16_rescale_to_fp16` with the same `mode`, bit
+  for bit. The call allocates only `scale` for `"auto"` when `out_scale` is
+  not given.
+- `pqx_stacked_gemv_bf16(a_had, sa_part, trellises, svhs, widths,
+  col_offsets, a_had_idx, out_bf16, scale=None, biases=None,
+  splitk_buf=None, ksplit=0)` writes `out_bf16` (`(M, out_cols)`
+  `bfloat16`). Leaf `i` has a mul1 trellis `(K / 16, n_pad / 16, 8 * k2)`
+  `int16` with `k2` in 3..12 (1.5 to 6 bits), `svhs[i]` (`(n_pad,)`
+  `float16`), an optional `biases[i]` (`(widths[i],)` `bfloat16`), and reads
+  `a_had[a_had_idx[i]]`. It writes `out_bf16[:, col_offsets[i] :
+  col_offsets[i] + widths[i]]`; the column ranges must tile `out_bf16`.
+  Give `scale` (the output of the rescale) for `"auto"`, and `None` for
+  `"clamp"` and `"off"`. Each output is `pqx_bf16_unscale_one` of
+  `had128(K_INV * acc + K_RESID * sum(a_had)) * svh`, as the unscale above.
+- `ksplit`: `1` runs one kernel over all of `K`. `2..16` (at most `K / 16`)
+  splits `K` into that many slices: a split-K kernel writes `float32`
+  partial sums into `splitk_buf` and a reduce kernel adds them in slice
+  order (no atomics, so the result is deterministic) and runs the same
+  epilogue. `0` (auto) splits only when the blocks of one pass fill fewer
+  multiprocessors than the device has, the trellises hold at least
+  393216 bytes and `K >= 512`; each slice keeps at least 16 k tiles.
+  This rule is a projection, not a measurement. The bits of a split
+  result differ from those of `ksplit=1` within the `float32` error bound.
+- `pqx_stacked_gemv_bf16_workspace_bytes(M, K, n_pads, k2s, device=0,
+  ksplit=0, num_sms=0)` returns the `splitk_buf` bytes (`float32`, 16-byte
+  aligned) that a call with these shapes needs, `0` when it does not split.
+  `num_sms=0` reads the multiprocessor count of `device`. Under graph
+  capture, a split call without `splitk_buf` is refused: give a buffer of
+  this size, so the call allocates nothing.
+
 ## Install from source
 
 Use Python >= 3.10, `setuptools>=77`, `wheel`, `ninja` and an installed
@@ -228,7 +277,7 @@ target hardware before use.
 the manifest, the sources, the license files, the sdist and the wheels.
 `tools/ptxas_gate.py` refuses a CUDA module with register spills, stack
 frames or local memory instructions. `tools/test_csrc_guards.py` compiles
-slices of `csrc/` and all of `csrc/pqx_bf16_fused.cuh` with `g++` and tests
+slices of `csrc/`, all of `csrc/pqx_bf16_fused.cuh` and `csrc/pqx_gemv_bf16_epilogue.cuh` with `g++` and tests
 the guards and the host forms of the math. `tools/test_pqx_compat_ref.cpp` tests
 the exact reference forms of `csrc/pqx_compat.cuh` on the host. `tools/test_packaging.py`
 tests the command parsing, the ROCm staging and the host-path flags of
