@@ -18,7 +18,8 @@
   "csrc/optionb/optionb_moe_plan.h": "2a08590d91784de8f5ccfb14ca12903453f992391053ae85c13f500064c89acf",
   "csrc/optionb/optionb_moe_smem.h": "ead1cbd146d6da1cc87b929ff11390ed0296bc372605b291fe9f7d94cbd6599d",
   "csrc/pqx_bf16_fused.cu": "3c2d66674a6b677932333c964c251adb2acafb4cce0d0a83b30d52cbe64d9931",
-  "csrc/pqx_bf16_fused.cuh": "7e13567c6189c7934cbd2ffd666ac855e41aa2f641732c1c37f290d9c784f333",
+  "csrc/pqx_bf16_fused.cuh": "7b23cf861aa2def8f350fc511b80f887b538f6133e41bee30e3d208a4d158955",
+  "csrc/pqx_bf16_math.cuh": "301950f1773204174381f2d5c66ad764ae40b9d64eb27b6fe1e27d011cd6abca",
   "csrc/pqx_compat.cuh": "ef48ae11d93642430b59810ae2b845e6ef434614c11f29a0ec7b76c53ca7de49",
   "csrc/vendor/LICENSE": "27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff",
   "csrc/vendor/exllamav3_ext/arch.cuh": "02de42ead5036b863b088ff5eef1e2bc3ff00ef2a78c47b7e3c032641bb62b58",
@@ -233,9 +234,9 @@
  "rocm_force_include": "csrc/vendor/exllamav3_ext/rocm/compat.h",
  "rocm_include_dir": "csrc/vendor/exllamav3_ext/rocm/include",
  "source_digests": {
-  "cuda": "217b3a87cf2f5b6c53c650f00de1f7a9d1bd62497f5de50e47f0f21e6577cd7f",
-  "rocm": "22113a826d28932389ca355efa14cea4ebb18ce3f314a6e0e7e01d0e96ab97ee",
-  "rocm-portable": "af8973c51ecee0aaf748e76d0d918a52d048357d258176eaf73de03900d904d0"
+  "cuda": "8f831239da6d31fc209d8c1c566ae60f97b421e586a328b35337ca2123e6c8fa",
+  "rocm": "fb6ce7afbf2b44ec40f049b75b4a20af93d6b2e515720c4fe60b46894fbb04bd",
+  "rocm-portable": "ddeeba45dbf6f76e38d7a8bf87874b03f68ba8655dce07692dd8365a9b227327"
  },
  "sources": {
   "cuda": [
@@ -487,7 +488,7 @@
   ]
  },
  "stats": {
-  "cuda_headers": 71,
+  "cuda_headers": 72,
   "cuda_loc": 32182,
   "cuda_tus": 125,
   "ext_rates_tus": 2,
@@ -495,7 +496,7 @@
   "instance_tus_upstream": 115,
   "missing_includes": 0,
   "optionb_tus": 6,
-  "rocm_headers": 71,
+  "rocm_headers": 72,
   "rocm_tus": 104,
   "so_bytes_estimate_by_instance_tus": 129405087,
   "so_bytes_upstream": 140392312,
