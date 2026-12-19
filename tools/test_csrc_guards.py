@@ -827,10 +827,12 @@ static const char* const W = "bf16";
 struct I32 { int v; };   // signed 32-bit int that refuses to overflow, as the kernel's int arithmetic must not
 inline I32 chk(bool o, int r) { if (o) throw std::overflow_error("int32"); return I32{ r }; }
 inline I32 operator+(I32 a, I32 b) { int r = 0; const bool o = __builtin_add_overflow(a.v, b.v, &r); return chk(o, r); }
+inline I32 operator+(I32 a, int b) { return a + I32{ b }; }
 inline I32 operator*(I32 a, I32 b) { int r = 0; const bool o = __builtin_mul_overflow(a.v, b.v, &r); return chk(o, r); }
-// The vendored int offsets of the last tile of a (k_tiles, n_tiles, tile) trellis, false on overflow: the GEMV of
-// exl3_gemv_multirow_rdna.cu, and the coop GEMM of exl3_gemm_inner.cuh and exl3_gemm_inner_rdna.cuh at each tile size
-static bool vendored_fits(int64_t k_tiles, int64_t n_tiles_, int64_t tile) {
+// The vendored int offsets of the last tile of a (k_tiles, n_tiles, tile) trellis with num_slices slices, false on
+// overflow: the GEMV of exl3_gemv_multirow_rdna.cu, and the coop GEMM of exl3_gemm_inner.cuh and
+// exl3_gemm_inner_rdna.cuh (trellis stride/index, slice_end and slot reduction total * (b + 1)) at each tile size.
+static bool vendored_fits(int64_t k_tiles, int64_t n_tiles_, int64_t tile, int64_t num_slices = 1) {
     try {
         const I32 k_tile{ (int) (k_tiles - 1) }, n_tiles{ (int) n_tiles_ }, tile_n{ (int) (n_tiles_ - 1) };
         const I32 tile_elements{ (int) tile };
@@ -839,21 +841,28 @@ static bool vendored_fits(int64_t k_tiles, int64_t n_tiles_, int64_t tile) {
             for (int tn : { 128, 256, 384, 512 }) {
                 if (k_tiles % (tk / 16) || n_tiles_ % (tn / 16)) continue;
                 const I32 blocks_n_full{ (int) n_tiles_ }, TILEBLOCKS_K{ tk / 16 }, TILEBLOCKS_N{ tn / 16 }, TILE_U16{ (int) tile };
-                const I32 slice0_k{ (int) (k_tiles / (tk / 16) - 1) }, slice0_n{ (int) (n_tiles_ / (tn / 16) - 1) };
+                const I32 tiles_k{ (int) (k_tiles / (tk / 16)) }, tiles_n{ (int) (n_tiles_ / (tn / 16)) };
+                const I32 slice0_k{ tiles_k.v - 1 }, slice0_n{ tiles_n.v - 1 };
                 const I32 gl_b_stride_k = @GEMM_STRIDE_K@;
                 const I32 gl_b_stride_n = @GEMM_STRIDE_N@;
                 (void) (@GEMM_INDEX@);
+                const struct { I32 x; } blockIdx{ I32{ (int) (num_slices - 1) } };
+                (void) (@GEMM_SLICE_END@);
+                const I32 total = tiles_k * tiles_n;
+                const I32 b{ (int) (num_slices - 1) };
+                (void) (@GEMM_REDUCE_END@);
             }
     } catch (const std::overflow_error&) { return false; }
     return true;
 }
 static bool leaves(int64_t M, int64_t K, const std::vector<std::array<int64_t, 3>>& sh, const std::vector<int64_t>& w,
-                   int64_t out_cols, bool mul1, int64_t* mx = nullptr, int64_t* np_out = nullptr) {
+                   int64_t out_cols, bool mul1, int64_t* mx = nullptr, int64_t* np_out = nullptr,
+                   int64_t max_slices = 1) {
     int64_t shapes[4][3] = {}, np[4] = {};
     for (size_t i = 0; i < sh.size() && i < 4; ++i)
         for (int d = 0; d < 3; ++d) shapes[i][d] = sh[i][d];
     try {
-        const int64_t m = pqx_bf16_check_leaves(M, K, shapes, w.data(), sh.size(), out_cols, mul1, np, W);
+        const int64_t m = pqx_bf16_check_leaves(M, K, shapes, w.data(), sh.size(), out_cols, mul1, max_slices, np, W);
         if (mx) *mx = m;
         if (np_out) for (int i = 0; i < 4; ++i) np_out[i] = np[i];
     } catch (const std::runtime_error&) { return false; }
@@ -974,23 +983,44 @@ int main() {
     expect(!leaves(1, KR + 128, { { KR / 16 + 8, 8, 16 } }, { 128 }, 128, true), "K one block past INT_MAX / TILESIZE_M refused", 0);
     expect(leaves(1, 128, { { 8, KR / 16, 16 } }, { KR }, KR, true), "n_pad at INT_MAX / TILESIZE_M accepted", (double) KR);
     expect(!leaves(1, 128, { { 8, KR / 16 + 8, 16 } }, { KR + 128 }, KR + 128, true), "n_pad one block past INT_MAX / TILESIZE_M refused", 0);
-    long tsweep = 0, tdiffer = 0, tunsafe = 0, tover = 0;   // the guard equals the word and row tile rules, and is safe
-    for (int64_t t : { 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128 })
-        for (int64_t k : { 8, 64, 2048, 16384, 131072 }) {
-            const int64_t top = IMAX / (k * t) / 8 * 8;   // the widest n_tiles, a multiple of 8, of at most INT_MAX words
-            for (int64_t n : { top - 8, top, top + 8, top + 16 }) {
-                if (n <= 0 || n > IMAX / 16) continue;
-                ++tsweep;
-                const bool ok = leaves(1, 16 * k, { { k, n, t } }, { 16 * n }, 16 * n, true);
-                tdiffer += ok != (k * n * t <= IMAX && 16 * k <= IMAX / R && 16 * n <= IMAX / R);
-                tunsafe += ok && !vendored_fits(k, n, t);
-                tover += k * n * t > IMAX && !vendored_fits(k, n, t);
+    // slice-end / slot-reduction bound: (K / 16) * (n_pad / 128) * max_slices <= INT_MAX
+    expect(!leaves(2, 131072, { { 8192, 16376, 16 } }, { 262016 }, 262016, false, nullptr, nullptr, 132) &&
+           !vendored_fits(8192, 16376, 16, 132),
+           "M 2, K 131072, n_pad 262016, 1-bit refused at 132 slices (control: total * (b + 1) overflows)", 0);
+    expect(leaves(2, 131072, { { 8192, 16376, 16 } }, { 262016 }, 262016, false, nullptr, nullptr, 1) &&
+           vendored_fits(8192, 16376, 16, 1),
+           "M 2, K 131072, n_pad 262016, 1-bit accepted at 1 slice", 0);
+    const int64_t n132 = IMAX / 132 / 8192;
+    expect(leaves(2, 131072, { { 8192, n132 * 8, 16 } }, { n132 * 128 }, n132 * 128, false, nullptr, nullptr, 132) &&
+           vendored_fits(8192, n132 * 8, 16, 132),
+           "widest n_pad at K 131072, 1-bit, 132 slices accepted", (double) (n132 * 128));
+    expect(!leaves(2, 131072, { { 8192, (n132 + 1) * 8, 16 } }, { (n132 + 1) * 128 }, (n132 + 1) * 128, false, nullptr, nullptr, 132) &&
+           !vendored_fits(8192, (n132 + 1) * 8, 16, 132),
+           "one more 128-column block past INT_MAX / 132 slices refused", 0);
+    for (int64_t bad_s : { int64_t(0), int64_t(-1), IMAX + 1 })
+        expect(!leaves(1, 128, { { 8, 8, 64 } }, { 128 }, 128, true, nullptr, nullptr, bad_s),
+               "max_slices outside [1, INT_MAX] refused", (double) bad_s);
+    long tsweep = 0, tdiffer = 0, tunsafe = 0, tover = 0;   // the guard equals the word, slice and row tile rules, and is safe
+    for (int64_t s : { 1, 64, 132, 256 })
+        for (int64_t t : { 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128 })
+            for (int64_t k : { 8, 64, 2048, 8192, 16384, 131072 }) {
+                const int64_t top_w = IMAX / (k * t) / 8 * 8;
+                const int64_t top_s = IMAX / (k * s) * 8;
+                const int64_t top = top_w < top_s ? top_w : top_s;
+                for (int64_t n : { top - 8, top, top + 8, top + 16 }) {
+                    if (n <= 0 || n > IMAX / 16) continue;
+                    ++tsweep;
+                    const bool ok = leaves(1, 16 * k, { { k, n, t } }, { 16 * n }, 16 * n, true, nullptr, nullptr, s);
+                    const bool want = k * n * t <= IMAX && k * (n / 8) * s <= IMAX && 16 * k <= IMAX / R && 16 * n <= IMAX / R;
+                    tdiffer += ok != want;
+                    tunsafe += ok && !vendored_fits(k, n, t, s);
+                    tover += !want && !vendored_fits(k, n, t, s);
+                }
             }
-        }
-    expect(tdiffer == 0, "the trellis guard equals K / 16 * n_pad / 16 * tile <= INT_MAX and the row tile bound", (double) tdiffer);
+    expect(tdiffer == 0, "the trellis guard equals the word, slice and row tile bounds", (double) tdiffer);
     expect(tunsafe == 0, "no accepted trellis overflows a vendored int offset", (double) tunsafe);
     expect(tover > 0, "control: the sweep reaches shapes whose vendored offsets overflow", (double) tover);
-    std::printf("trellis sweep %ld shapes, %ld past INT_MAX words overflow a vendored offset\n", tsweep, tover);
+    std::printf("trellis sweep %ld shapes, %ld past bounds overflow a vendored offset\n", tsweep, tover);
 
     // c_buf: float32 when a leaf has an fp32 output, and M * max_n_pad elements of the widest output dtype
     const int64_t M = 4, N = 4096;
@@ -1435,13 +1465,14 @@ int main() {
 HARNESS_BF16_ORDER = PRE_BF16 + r'''
 struct Ops {
     int warp = 32, capturing_stream = -1, events = 0, prewarms = 0;
+    bool fail_new = false, fail_prewarm = false, fail_wait = false, fail_record = false;
     std::vector<std::string> log;
     int warp_size() { log.push_back("warp"); return warp; }
     bool capturing(int s) const { return s == capturing_stream; }
-    void prewarm() { ++prewarms; log.push_back("prewarm"); }
-    int new_event() { log.push_back("new"); return 100 + events++; }
-    void wait(int s, int e) { log.push_back("wait " + std::to_string(s) + " " + std::to_string(e)); }
-    void record(int e, int s) { log.push_back("record " + std::to_string(e) + " " + std::to_string(s)); }
+    void prewarm(int s) { ++prewarms; log.push_back("prewarm " + std::to_string(s)); if (fail_prewarm) throw std::runtime_error("prewarm failed"); }
+    int new_event() { log.push_back("new"); if (fail_new) throw std::runtime_error("new_event failed"); return 100 + events++; }
+    void wait(int s, int e) { log.push_back("wait " + std::to_string(s) + " " + std::to_string(e)); if (fail_wait) throw std::runtime_error("wait failed"); }
+    void record(int e, int s) { log.push_back("record " + std::to_string(e) + " " + std::to_string(s)); if (fail_record) throw std::runtime_error("record failed"); }
 };
 using Order = PqxBf16DeviceOrder<int, int>;
 static std::string call(Order& o, Ops& ops, int s, bool throws = false) {
@@ -1464,15 +1495,19 @@ int main() {
     ops.capturing_stream = 1;
     std::string r = call(o, ops, 1);
     expect(r.rfind("warp | ", 0) == 0 && has(r, "first call on device 3") && has(r, "outside graph capture") && !o.warm &&
-           !o.has_tail && ops.prewarms == 0, "cold: a capturing stream refused before any launch", 0);
+           !o.has_event && !o.has_tail && !o.faulted && ops.prewarms == 0, "cold: a capturing stream refused before any launch", 0);
     ops.capturing_stream = -1;
     ops.warp = 64;
     r = call(o, ops, 1);
-    expect(r.rfind("warp | ", 0) == 0 && has(r, "32-lane waves") && has(r, "warpSize 64") && !o.warm && ops.prewarms == 0,
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "32-lane waves") && has(r, "warpSize 64") && !o.warm && !o.has_event && ops.prewarms == 0,
            "cold: warpSize 64 refused before any launch", 0);
     ops.warp = 32;
-    is(call(o, ops, 1), "warp, prewarm, launch, new, record 100 1", "cold eager call: prewarm, launch, then a new tail event");
-    expect(o.warm && o.has_tail && o.tail_stream == 1 && o.tail == 100, "the first completed call warms the device", 0);
+    ops.fail_new = true;
+    is(call(o, ops, 1), "warp, new | new_event failed", "cold: event creation failure happens before prewarm and launch");
+    expect(!o.warm && !o.has_event && !o.has_tail && !o.faulted && ops.prewarms == 0, "failed event creation leaves clean state", 0);
+    ops.fail_new = false;
+    is(call(o, ops, 1), "warp, new, prewarm 1, launch, record 100 1", "cold eager call: event before prewarm and launch, then record");
+    expect(o.warm && o.has_event && o.has_tail && !o.faulted && o.tail_stream == 1 && o.tail == 100, "the first completed call warms the device", 0);
     is(call(o, ops, 1), "launch, record 100 1", "same stream: no wait, the tail recorded again");
     is(call(o, ops, 2), "wait 2 100, launch, record 100 2", "another stream: wait for the tail first, then record");
     expect(o.tail_stream == 2, "the tail moves to the stream of the last eager call", 0);
@@ -1482,19 +1517,50 @@ int main() {
     ops.capturing_stream = -1;
     is(call(o, ops, 2), "launch, record 100 2", "eager call on the tail stream after a capture: no wait");
     is(call(o, ops, 1, true), "wait 1 100, launch, record 100 1 | launch failed", "a launch that throws still records its tail");
-    expect(o.tail_stream == 1 && o.warm, "the tail follows the failed call", 0);
+    expect(o.tail_stream == 1 && o.warm && !o.faulted, "the tail follows the failed call", 0);
     expect(ops.events == 1 && ops.prewarms == 1, "one event and one prewarm for the device", 0);
 
+    // Cold prewarm failure (e.g. slot 0 allocation failed): never launches, never marks warm, refuses capture
+    Order p;
+    Ops pops;
+    pops.fail_prewarm = true;
+    is(call(p, pops, 1), "warp, new, prewarm 1, record 100 1 | prewarm failed", "failed prewarm refuses before launch");
+    expect(!p.warm && p.has_event && p.has_tail && !p.faulted && p.tail_stream == 1, "failed prewarm leaves device cold", 0);
+    pops.capturing_stream = 2;
+    r = call(p, pops, 2);
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "outside graph capture"), "capture still refused after failed prewarm", 0);
+    pops.capturing_stream = -1;
+    pops.fail_prewarm = false;
+    is(call(p, pops, 2), "warp, wait 2 100, prewarm 2, launch, record 100 2", "retry waits on previous tail before prewarm");
+    expect(p.warm && !p.faulted, "device warms once prewarm and launch succeed", 0);
+
+    // Cold call whose launch throws: retry on another stream waits BEFORE prewarm
     Order c;
     Ops cops;
-    is(call(c, cops, 1, true), "warp, prewarm, launch, new, record 100 1 | launch failed", "cold call whose launch throws");
+    is(call(c, cops, 1, true), "warp, new, prewarm 1, launch, record 100 1 | launch failed", "cold call whose launch throws");
     expect(!c.warm && c.has_tail && c.tail_stream == 1, "a failed cold call records its tail but does not warm the device", 0);
     cops.capturing_stream = 2;
     r = call(c, cops, 2);
     expect(r.rfind("warp | ", 0) == 0 && has(r, "outside graph capture"), "capture still refused after a failed cold call", 0);
     cops.capturing_stream = -1;
-    is(call(c, cops, 2), "warp, prewarm, wait 2 100, launch, record 100 2", "the next eager call orders after the failed one");
+    is(call(c, cops, 2), "warp, wait 2 100, prewarm 2, launch, record 100 2", "the next eager call orders before prewarm and launch");
     expect(c.warm, "then the device is warm", 0);
+
+    // Record failure after launch: device is faulted; all subsequent eager and capture calls refused without launching
+    Order f;
+    Ops fops;
+    is(call(f, fops, 1), "warp, new, prewarm 1, launch, record 100 1", "warm device before record failure");
+    fops.fail_record = true;
+    is(call(f, fops, 1), "launch, record 100 1 | record failed", "record failure propagates");
+    expect(f.faulted && !f.has_tail, "record failure marks device faulted and clears tail", 0);
+    fops.fail_record = false;
+    r = call(f, fops, 1);
+    expect(r.rfind(" | ", 0) == 0 && has(r, "ordering event record failed on device 3"), "faulted: same-stream eager refused without launch", 0);
+    r = call(f, fops, 2);
+    expect(r.rfind(" | ", 0) == 0 && has(r, "ordering event record failed on device 3"), "faulted: cross-stream eager refused without launch", 0);
+    fops.capturing_stream = 3;
+    r = call(f, fops, 3);
+    expect(r.rfind(" | ", 0) == 0 && has(r, "ordering event record failed on device 3"), "faulted: capture refused without launch", 0);
     return done("BF16_ORDER");
 }
 '''
@@ -1726,6 +1792,8 @@ def main() -> int:
             "@GEMM_STRIDE_K@": lambda: gemm_expr(r"\bint gl_b_stride_k = (blocks_n_full \* TILEBLOCKS_K \* TILE_U16);"),
             "@GEMM_STRIDE_N@": lambda: gemm_expr(r"\bint gl_b_stride_n = (TILEBLOCKS_N \* TILE_U16);"),
             "@GEMM_INDEX@": lambda: gemm_expr(r"gl_b_ptr = B \+ (slice0_k \* gl_b_stride_k \+ slice0_n \* gl_b_stride_n);"),
+            "@GEMM_SLICE_END@": lambda: gemm_expr(r"\bslice_end\s*=\s*(tiles_k \* tiles_n \* \(blockIdx\.x \+ 1\)) / num_slices;"),
+            "@GEMM_REDUCE_END@": lambda: grab(r"if \((total \* \(b \+ 1\)) / num_slices > beg\)", rd(q + "exl3_gemm_inner.cuh"), q + "exl3_gemm_inner.cuh"),
             "@TILE_ROWS_MAX@": tile_rows,
             "@MAX_DEVICES@": lambda: grab(r"^#define\s+MAX_DEVICES\s+(\d+)\s*$", rd(q + "exl3_devctx.cuh"), q + "exl3_devctx.cuh")}
 

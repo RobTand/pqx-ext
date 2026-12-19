@@ -106,10 +106,12 @@ does not synchronize on the warm path only (see the scratch item below).
   `float16`.
 - `exl3_gemm` computes its offsets with `int`, so the call refuses a leaf
   whose trellis has more than `INT_MAX` words
-  (`K / 16 * n_pad / 16 * tile > INT_MAX`), `M * K` or `M * n_pad` above
-  `INT_MAX`, and `K` or `n_pad` above `INT_MAX / 128` (128 is the largest
-  row tile of the `exl3_gemm` shapes). It also refuses a device ordinal
-  outside `[0, 16)`, the size of the per-device tables of `exl3_gemm`.
+  (`K / 16 * n_pad / 16 * tile > INT_MAX`), whose tile-slice product
+  `(K / 16) * (n_pad / 128) * max_slices` exceeds `INT_MAX` (where
+  `max_slices` bounds `gridDim.x` on the device), `M * K` or `M * n_pad`
+  above `INT_MAX`, and `K` or `n_pad` above `INT_MAX / 128` (128 is the
+  largest row tile of the `exl3_gemm` shapes). It also refuses a device
+  ordinal outside `[0, 16)`, the size of the per-device tables of `exl3_gemm`.
 - Scratch of `pqx_multi_gemv_bf16`: `x_fp16_buf` `(M, K)` `float16`,
   `scale_buf` `(M, 2)` `float32` (mode `"auto"` only), `a_had_buf`
   `(M, K)` `float16`, and `c_buf` with at least `M * max(n_pad)` elements of
@@ -124,19 +126,25 @@ does not synchronize on the warm path only (see the scratch item below).
   allocates the GEMV parameter block of the device. Before graph capture,
   run each shape once outside capture.
 - ROCm only: `exl3_gemm` runs `M = 1..8` through the multirow GEMV, which
-  keeps one parameter block per device. Each `exl3_gemm` call on the device
-  uses this block (`rdna_moe` has its own); other `M` share the grid barrier
-  and the locks of the device. `pqx_multi_gemv_bf16` calls on one device run
-  one at a time under a lock. Each eager call waits for the last eager call
-  of the device on the GPU if that call used another stream, and records
-  an event for the next call. The call does not synchronize the host. The
-  first call on a device needs 32-lane waves and is refused under graph
-  capture. Graph replay does not use this lock or event. Do not replay a
-  captured graph on a device at the same time as another replay or an
-  eager `pqx_multi_gemv_bf16` or `exl3_gemm` call on that device, also
-  with different scratch buffers. Before you replay a graph on a new
-  stream, let the work on the other streams finish. Direct `exl3_gemm`
-  calls are not ordered by this lock.
+  keeps one parameter block per device (slot 0). Each `exl3_gemm` and
+  `exl3_mgemm` call on the device uses this block (`rdna_moe` has its own
+  slot 1); other `M` share the grid barrier and the locks of the device.
+  `pqx_multi_gemv_bf16` calls on one device run one at a time under a lock.
+  Each eager call waits for the last eager call of the device on the GPU if
+  that call used another stream, pre-creates its ordering event before any
+  kernel launches, and records that event for the next call (refusing
+  further launches on the device if recording ever fails). On the first call
+  on a device, it requires 32-lane waves, refuses graph capture, and runs a
+  minimal multirow probe to verify slot 0 exists before marking the device
+  warm; the call does not synchronize the host. Graph replay does
+  not use this lock or event. Do not replay a captured graph on a device at
+  the same time as another replay or an eager `pqx_multi_gemv_bf16`,
+  `exl3_gemm` or `exl3_mgemm` call on that device, also with different
+  scratch buffers. Within a multistream graph replay, serialize all streams
+  that replay these calls on the same device (for example with graph events),
+  and before replaying a graph on a new stream, let work on other streams
+  finish. Direct `exl3_gemm` and `exl3_mgemm` calls are not ordered by this
+  lock.
 - The written tensors must not overlap each other or an input. Trellises,
   `suhs`, `svhs` and the scratch buffers must be 16-byte aligned.
 - Each maximum and clamp keeps a NaN. Each `float32` operation gives the

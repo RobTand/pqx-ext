@@ -109,13 +109,17 @@ static inline void pqx_bf16_check_lists(size_t L, size_t n_suhs, size_t n_svhs, 
 // Leaf i has trellis shape shapes[i] = (K / 16, n_pad / 16, tile_u16) and writes widths[i] <= n_pad columns; the widths
 // fill out_bf16.size(1) = out_cols. Every n_pad is a multiple of 128 at most INT_MAX, so the sum of at most
 // kPqxBf16MaxLeaves widths cannot overflow. The kernels of exl3_gemm compute these offsets in int: trellis words,
-// e.g. (k_tile * n_tiles + tile_n) * tile_u16, below the word count of the trellis; M * K and M * n_pad; and
-// TILESIZE_M * K and TILESIZE_M * n_pad for every row tile of the shape table.
+// e.g. (k_tile * n_tiles + tile_n) * tile_u16, below the word count of the trellis; tiles_k * tiles_n * num_slices
+// for slice endpoints and slot reductions (with TILESIZE_K >= 16, TILESIZE_N >= 128 and num_slices <= max_slices);
+// M * K and M * n_pad; and TILESIZE_M * K and TILESIZE_M * n_pad for every row tile of the shape table.
 // Writes n_pad[i]; returns the largest n_pad.
 static inline int64_t pqx_bf16_check_leaves(int64_t M, int64_t K, const int64_t (*shapes)[3], const int64_t* widths,
-                                            size_t L, int64_t out_cols, bool mul1, int64_t* n_pad, const char* who)
+                                            size_t L, int64_t out_cols, bool mul1, int64_t max_slices, int64_t* n_pad,
+                                            const char* who)
 {
     const int64_t int_max = std::numeric_limits<int>::max();
+    TORCH_CHECK(max_slices >= 1 && max_slices <= int_max, who, ": max_slices must be in [1, INT_MAX] (got ",
+                max_slices, ")");
     int64_t sum = 0, max_n_pad = 0;
     for (size_t i = 0; i < L; ++i)
     {
@@ -127,6 +131,10 @@ static inline int64_t pqx_bf16_check_leaves(int64_t M, int64_t K, const int64_t 
                     " is not a tile of 1 to 8 bits, or of 1.5, 2.5 or 3.5 bits with mul1");
         TORCH_CHECK(shapes[i][0] <= int_max / shapes[i][2] / shapes[i][1], who, ": trellises[", i, "] of shape (",
                     shapes[i][0], ", ", shapes[i][1], ", ", shapes[i][2], ") has more than INT_MAX words, which exl3_gemm "
+                    "indexes in int");
+        const int64_t tiles_n_min = shapes[i][1] / 8;
+        TORCH_CHECK(shapes[i][0] <= int_max / max_slices / tiles_n_min, who, ": trellises[", i, "] tile grid (",
+                    shapes[i][0], ", ", tiles_n_min, ") * ", max_slices, " slices exceeds INT_MAX, which exl3_gemm "
                     "indexes in int");
         n_pad[i] = shapes[i][1] * 16;
         TORCH_CHECK(widths[i] > 0 && widths[i] <= n_pad[i], who, ": widths[", i, "] must be in [1, n_pad = ", n_pad[i],
@@ -193,15 +201,18 @@ static inline void pqx_bf16_check_disjoint(const PqxBf16Span* written, size_t n_
 // device that its GEMV kernel reads (exl3_mgemm uses the same block; rdna_moe has its own). Other M use the grid barrier
 // and the locks of the device. pqx_bf16_ordered runs the launches of one pqx_multi_gemv_bf16 call under the order of
 // its device; the caller holds the mutex of the device. The transitions:
-//   cold     needs 32-lane waves, refuses a capturing stream, and allocates the parameter block (prewarm);
-//   eager    waits for the tail of the previous eager call if that call used another stream, then records its own tail,
-//            also when a launch throws; a completed call makes the device warm;
-//   capture  (warm only) no external wait or record: graph replay bypasses this order, so the caller orders replays.
-// ops: warp_size(), capturing(stream), prewarm(), new_event(), wait(stream, event), record(event, stream).
+//   cold     needs 32-lane waves, refuses a capturing stream, and allocates and verifies slot 0 (prewarm);
+//   eager    waits for the tail of the previous eager call if that call used another stream, pre-creates the tail event
+//            before any kernel launches, runs prewarm (if cold) and launch, then records its tail, also when prewarm or
+//            launch throws; if recording fails, the device is marked faulted and further launches are refused; a
+//            completed call makes the device warm;
+//   capture  (warm and unfaulted only) no external wait or record: graph replay bypasses this order, so the caller
+//            orders replays (including across streams within a multistream graph).
+// ops: warp_size(), capturing(stream), prewarm(stream), new_event(), wait(stream, event), record(event, stream).
 template <class Stream, class Event>
 struct PqxBf16DeviceOrder
 {
-    bool warm = false, has_tail = false;
+    bool warm = false, has_event = false, has_tail = false, faulted = false;
     Stream tail_stream{};
     Event tail{};
 };
@@ -210,6 +221,8 @@ template <class Stream, class Event, class Ops, class Launch>
 static inline void pqx_bf16_ordered(PqxBf16DeviceOrder<Stream, Event>& s, Stream stream, Ops& ops, int64_t dev,
                                     const char* who, Launch&& launch)
 {
+    TORCH_CHECK(!s.faulted, who, ": a previous ROCm ordering event record failed on device ", dev,
+                "; refusing further launches without a verified ordering point");
     const bool capturing = ops.capturing(stream);
     if (!s.warm)
     {
@@ -218,22 +231,29 @@ static inline void pqx_bf16_ordered(PqxBf16DeviceOrder<Stream, Event>& s, Stream
                     warp);
         TORCH_CHECK(!capturing, who, ": the first call on device ", dev, " allocates the exl3_gemm parameter block; run ",
                     "pqx_multi_gemv_bf16 once outside graph capture first");
-        ops.prewarm();
     }
     if (capturing)
         return launch();
     if (s.has_tail && s.tail_stream != stream)
         ops.wait(stream, s.tail);
+    if (!s.has_event)
+    {
+        s.tail = ops.new_event();
+        s.has_event = true;
+    }
     const auto record = [&]
     {
-        if (!s.has_tail)
-            s.tail = ops.new_event();
+        s.faulted = true;
+        s.has_tail = false;
         ops.record(s.tail, stream);
         s.tail_stream = stream;
         s.has_tail = true;
+        s.faulted = false;
     };
     try
     {
+        if (!s.warm)
+            ops.prewarm(stream);
         launch();
     }
     catch (...)

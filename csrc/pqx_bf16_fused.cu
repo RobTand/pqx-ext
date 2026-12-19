@@ -17,6 +17,7 @@
 #include "quant/exl3_devctx.cuh"
 #include "quant/exl3_gemm.cuh"
 #if defined(USE_ROCM)
+#include <cstdlib>
 #include <mutex>
 #include "rocm/quant/exl3_gemv_multirow_rdna.cuh"
 #endif
@@ -241,6 +242,26 @@ void launch_unscale(const at::Tensor& y, const float* scale, const uint16_t* bia
     check_launch(who);
 }
 
+// Upper bound on exl3_gemm gridDim.x (num_slices) on dev: num_sms on CUDA; num_sms * max blocks/WGP on ROCm
+int64_t gemm_max_slices(int dev, const char* who)
+{
+    int num_sms = 0;
+    cudaError_t e = cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev);
+    TORCH_CHECK(e == cudaSuccess && num_sms > 0, who, ": cudaDeviceGetAttribute(multiProcessorCount) failed on device ",
+                dev, ": ", cudaGetErrorString(e));
+#if defined(USE_ROCM)
+    int max_threads = 0;
+    e = cudaDeviceGetAttribute(&max_threads, cudaDevAttrMaxThreadsPerMultiProcessor, dev);
+    TORCH_CHECK(e == cudaSuccess && max_threads > 0, who,
+                ": cudaDeviceGetAttribute(maxThreadsPerMultiProcessor) failed on device ", dev, ": ",
+                cudaGetErrorString(e));
+    const int64_t max_occ = max_threads >= 256 ? static_cast<int64_t>(max_threads / 256) : 1;
+    return static_cast<int64_t>(num_sms) * max_occ;
+#else
+    return static_cast<int64_t>(num_sms);
+#endif
+}
+
 #if defined(USE_ROCM)
 // The device calls of pqx_bf16_ordered (pqx_bf16_fused.cuh) on one device
 struct RocmOrderOps
@@ -263,7 +284,34 @@ struct RocmOrderOps
         check(cudaStreamIsCapturing(s, &st), "cudaStreamIsCapturing");
         return st != cudaStreamCaptureStatusNone;
     }
-    void prewarm() const { exl3_gemv_multirow_prewarm(dev); }
+    void prewarm(cudaStream_t stream) const
+    {
+        exl3_gemv_multirow_prewarm(dev);
+        const int max_m = exl3_gemv_max_m();
+        const char* m1_env = std::getenv("EXL3_GEMV_MR_M1");
+        if (max_m < 2 && m1_env && std::atoi(m1_env) == 0)
+            return;   // multirow GEMV is disabled for every M by environment; slot 0 is not used
+        // exl3_gemv_multirow_prewarm returns void and swallows allocation errors: prove slot 0 exists via a minimal
+        // multirow probe (returns false immediately without falling through to coop autotune when slot 0 is null).
+        const int probe_m = max_m >= 2 ? 2 : 1;
+        const auto opts = at::TensorOptions().device(at::kCUDA, dev);
+        const at::Tensor a = at::zeros({ probe_m, 128 }, opts.dtype(at::kHalf));
+        const at::Tensor b = at::zeros({ 8, 8, 64 }, opts.dtype(at::kShort));
+        const at::Tensor c = at::zeros({ probe_m, 128 }, opts.dtype(at::kFloat));
+        const at::Tensor suh = at::ones({ 128 }, opts.dtype(at::kHalf));
+        const at::Tensor a_had = at::zeros({ probe_m, 128 }, opts.dtype(at::kHalf));
+        const at::Tensor svh = at::ones({ 128 }, opts.dtype(at::kHalf));
+        const bool ok = exl3_gemv_multirow_try_launch(
+            reinterpret_cast<const half*>(a.data_ptr()),
+            reinterpret_cast<const uint16_t*>(b.data_ptr()),
+            c.data_ptr(),
+            reinterpret_cast<const half*>(suh.data_ptr()),
+            reinterpret_cast<half*>(a_had.data_ptr()),
+            reinterpret_cast<const half*>(svh.data_ptr()),
+            probe_m, 128, 128, 4, 2, true, dev, stream, nullptr);
+        TORCH_CHECK(ok, who, ": exl3_gemv_multirow_prewarm failed to allocate the slot-0 parameter block on device ", dev);
+        check(cudaPeekAtLastError(), "exl3_gemv_multirow_try_launch");
+    }
     cudaEvent_t new_event() const   // kept for the life of the process
     {
         cudaEvent_t e = nullptr;
@@ -374,7 +422,9 @@ void pqx_multi_gemv_bf16(
         for (int d = 0; d < 3; ++d)
             shapes[i][d] = trellises[i].size(d);
     }
-    const int64_t max_n_pad = pqx_bf16_check_leaves(M, K, shapes, widths.data(), L, out_bf16.size(1), mul1, n_pad, who);
+    const int64_t max_slices = gemm_max_slices(dev.index(), who);
+    const int64_t max_n_pad = pqx_bf16_check_leaves(M, K, shapes, widths.data(), L, out_bf16.size(1), mul1, max_slices,
+                                                    n_pad, who);
     bool any_fp32 = m == PqxBf16Mode::kAuto;
     for (size_t i = 0; i < L; ++i)
     {
