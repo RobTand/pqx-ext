@@ -22,7 +22,7 @@ on:
 
 permissions: {}
 
-# A tag release is never cancelled. A second run on the same ref waits until the first run ends.
+# Keep an active run on the same ref alive; GitHub only replaces a queued run if a third run arrives on that ref.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -83,7 +83,7 @@ jobs:
         run: |
           set -euo pipefail
           arch="${ARCH_INPUT:-8.0;8.6;8.9;9.0;10.0;12.0;12.1a}"
-          re='^[0-9]+\.[0-9]+[af]?(\+PTX)?(;[0-9]+\.[0-9]+[af]?(\+PTX)?)*$'
+          re='^[0-9]+\.[0-9]+a?(\+PTX)?(;[0-9]+\.[0-9]+a?(\+PTX)?)*$'
           if [[ ! $arch =~ $re ]]; then
             echo "::error::cuda_arch_list is not a TORCH_CUDA_ARCH_LIST"
             exit 1

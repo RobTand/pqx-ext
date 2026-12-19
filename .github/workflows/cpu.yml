@@ -46,6 +46,7 @@ jobs:
       # setup.py imports no torch and runs no nvcc for sdist, so no torch is installed here.
       - name: Build the sdist
         run: |
+          set -euo pipefail
           sdist_dir="$RUNNER_TEMP/sdist"
           python -m build --sdist --no-isolation --outdir "$sdist_dir"
           shopt -s nullglob
@@ -63,11 +64,13 @@ jobs:
 
       - name: Audit the tree, the workflows and the sdist
         run: |
+          set -euo pipefail
           python -I -B tools/audit_repo.py --check-git --strict-clean --check-workflows \
             --sdist "$RUNNER_TEMP/sdist/pqx_ext-0.2.0.tar.gz"
 
       - name: Unpack the sdist
         run: |
+          set -euo pipefail
           unpack="$(mktemp -d)"
           tar -xzf "$RUNNER_TEMP/sdist/pqx_ext-0.2.0.tar.gz" -C "$unpack"
           test -f "$unpack/pqx_ext-0.2.0/setup.py"
@@ -77,7 +80,8 @@ jobs:
 
       - name: Host test of the pqx_compat.cuh reference forms
         run: |
-          g++ --version | head -n 1
+          set -euo pipefail
+          g++ --version | sed -n '1p'
           g++ -O3 -std=c++17 -Wall -Wextra -Werror -DPQX_COMPAT_HOST_TEST -I csrc \
             tools/test_pqx_compat_ref.cpp -o "$RUNNER_TEMP/test_pqx_compat_ref"
           "$RUNNER_TEMP/test_pqx_compat_ref"

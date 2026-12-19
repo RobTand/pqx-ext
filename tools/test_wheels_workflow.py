@@ -200,14 +200,15 @@ def test_arm64_guard():
         "default dispatch, private": ("workflow_dispatch", True, defaults, False),
         "include_arm64 dispatch, private": ("workflow_dispatch", True, dict(defaults, include_arm64=True), True),
         "tag push, public": ("push", False, {}, True),
+        "default dispatch, public": ("workflow_dispatch", False, defaults, True),
     }
     bad = []
     for case, (event, private, inputs, want) in cases.items():
         ctx = {"github": {"event_name": event, "event": {"repository": {"private": private}}}, "inputs": inputs}
         legs = gh_eval(matrix.get("arch"), ctx) if isinstance(matrix.get("arch"), str) else matrix.get("arch")
         hosts = [gh_eval(job.get("runs-on", ""), dict(ctx, matrix={"arch": leg})) for leg in legs or []]
-        arm = [h for h in hosts if "arm" in str(h)]
-        if bool(arm) != want or not any(h == "ubuntu-24.04" for h in hosts):
+        expected_hosts = ["ubuntu-24.04", "ubuntu-24.04-arm"] if want else ["ubuntu-24.04"]
+        if hosts != expected_hosts:
             bad.append(f"{case}: runners {hosts}")
     inp = ((on("wheels.yml").get("workflow_dispatch") or {}).get("inputs") or {}).get("include_arm64") or {}
     bad += [] if inp.get("type") == "boolean" and inp.get("default") is False else [f"include_arm64 input {inp}"]
@@ -218,13 +219,12 @@ def test_arm64_guard():
 def test_pipefail():
     """P1: a multi-command script starts with set -euo pipefail; a pipe through tee never hides a build failure."""
     bad = []
-    for j, s, run in runs("wheels.yml"):
-        if "\n" in run.strip() and not run.startswith("set -euo pipefail\n"):
-            bad.append(f"{j}/{s.get('name')}: no set -euo pipefail")
-        if "|| true" in run:
-            bad.append(f"{j}/{s.get('name')}: || true")
     for name in WF:
         for j, s, run in runs(name):
+            if "\n" in run.strip() and not run.startswith("set -euo pipefail\n"):
+                bad.append(f"{name}: {j}/{s.get('name')}: no set -euo pipefail")
+            if "|| true" in run:
+                bad.append(f"{name}: {j}/{s.get('name')}: || true")
             for script in [run] + [m.group(2) for m in HEREDOC.finditer(run)]:
                 if re.search(r"\btee\b|build_ext", script) and not PIPEFAIL.search(script):
                     bad.append(f"{name}: {j}/{s.get('name')}: tee or build_ext without pipefail")
@@ -236,8 +236,9 @@ def test_arch_regexes():
     cuda, _ = arch_check("cuda-wheels")
     rocm, _ = arch_check("rocm-wheels")
     controls = {
-        cuda: ({"8.0;8.6;8.9;9.0;10.0;12.0;12.1a", "9.0a+PTX", "12.1a", "10.0f", "8.0+PTX;12.0"},
-               {"80", "8.0;80", "", "8.0;", ";8.0", "8.0;;8.6", "8.0;rm -rf /", ";rm -rf /", "8.0 8.6", "8.0\n", "sm_80", "8.0+ptx"}),
+        cuda: ({"8.0;8.6;8.9;9.0;10.0;12.0;12.1a", "9.0a+PTX", "12.1a", "8.0+PTX;12.0"},
+               {"80", "8.0;80", "", "8.0;", ";8.0", "8.0;;8.6", "8.0;rm -rf /", ";rm -rf /", "8.0 8.6", "8.0\n",
+                "sm_80", "8.0+ptx", "10.0f", "8.0;10.0f"}),
         rocm: ({"gfx1100;gfx1151;gfx1200;gfx1201", "gfx1030", "gfx1201"},
                {"gfx90a", "gfx942", "gfx1100;gfx90a", "", "gfx1100;", "gfx1100;rm -rf /", ";rm -rf /", "gfx1300", "gfx1100\n"}),
     }
@@ -319,8 +320,8 @@ def test_gates_and_audits():
         if "nvidia/cuda" in (job.get("env") or {}).get("IMAGE", ""):
             optb = re.search(r"ptxas_gate\.py [^\n]*optionb[^\n]*--expected-kernels (\d+) --entry-token optb_", post)
             ext = re.search(r"ptxas_gate\.py [^\n]*ext_rates[^\n]*--expected-kernels (\d+)", post)
-            if not optb or not ext or int(ext.group(1)) != xr or "--gated-so" not in post:
-                bad.append(f"{j}: ptxas gates of _optionb and _ext_rates ({xr} kernels) or --gated-so missing")
+            if not optb or int(optb.group(1)) != 14 or not ext or int(ext.group(1)) != xr or "--gated-so" not in post:
+                bad.append(f"{j}: ptxas gates of _optionb (14 kernels) and _ext_rates ({xr} kernels) or --gated-so missing")
     assert not bad, bad
 
 
