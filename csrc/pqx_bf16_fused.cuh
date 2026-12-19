@@ -35,6 +35,22 @@
 enum class PqxBf16Mode { kAuto, kClamp, kOff };
 
 constexpr int64_t kPqxBf16MaxLeaves = 4;
+constexpr int64_t kPqxBf16MaxGemmDevices = 16;     // MAX_DEVICES of the per-device tables of exl3_gemm (exl3_devctx.cuh)
+constexpr int64_t kPqxBf16GemmTileRowsMax = 128;   // the largest TILESIZE_M of the exl3_gemm shapes (exl3_kernel_map.cuh)
+
+// exl3_gemm indexes its per-device tables by the device ordinal and does not check it
+static inline void pqx_bf16_check_gemm_device(int64_t dev, const char* who)
+{
+    TORCH_CHECK(dev >= 0 && dev < kPqxBf16MaxGemmDevices, who, ": exl3_gemm supports device ordinals 0 to ",
+                kPqxBf16MaxGemmDevices - 1, " (got ", dev, ")");
+}
+
+// The exl3_gemm kernels read suh and svh of every leaf: they rotate the input and the output unconditionally
+static inline void pqx_bf16_check_rotations(size_t i, bool has_suh, bool has_svh, const char* who)
+{
+    TORCH_CHECK(has_suh, who, ": suhs[", i, "] is required (exl3_gemm reads the suh of every leaf)");
+    TORCH_CHECK(has_svh, who, ": svhs[", i, "] is required (exl3_gemm reads the svh of every leaf)");
+}
 
 static inline int64_t pqx_imin(int64_t a, int64_t b) { return a < b ? a : b; }
 
@@ -92,7 +108,9 @@ static inline void pqx_bf16_check_lists(size_t L, size_t n_suhs, size_t n_svhs, 
 
 // Leaf i has trellis shape shapes[i] = (K / 16, n_pad / 16, tile_u16) and writes widths[i] <= n_pad columns; the widths
 // fill out_bf16.size(1) = out_cols. Every n_pad is a multiple of 128 at most INT_MAX, so the sum of at most
-// kPqxBf16MaxLeaves widths cannot overflow, and M * K and M * n_pad must fit the int sizes of exl3_gemm.
+// kPqxBf16MaxLeaves widths cannot overflow. The kernels of exl3_gemm compute these offsets in int: trellis words,
+// e.g. (k_tile * n_tiles + tile_n) * tile_u16, below the word count of the trellis; M * K and M * n_pad; and
+// TILESIZE_M * K and TILESIZE_M * n_pad for every row tile of the shape table.
 // Writes n_pad[i]; returns the largest n_pad.
 static inline int64_t pqx_bf16_check_leaves(int64_t M, int64_t K, const int64_t (*shapes)[3], const int64_t* widths,
                                             size_t L, int64_t out_cols, bool mul1, int64_t* n_pad, const char* who)
@@ -107,6 +125,9 @@ static inline int64_t pqx_bf16_check_leaves(int64_t M, int64_t K, const int64_t 
                     "].size(1) * 16 (n_pad) must be a positive multiple of 128 that fits int (got size(1) ", shapes[i][1], ")");
         TORCH_CHECK(pqx_bf16_tile_u16_ok(shapes[i][2], mul1), who, ": trellises[", i, "].size(2) = ", shapes[i][2],
                     " is not a tile of 1 to 8 bits, or of 1.5, 2.5 or 3.5 bits with mul1");
+        TORCH_CHECK(shapes[i][0] <= int_max / shapes[i][2] / shapes[i][1], who, ": trellises[", i, "] of shape (",
+                    shapes[i][0], ", ", shapes[i][1], ", ", shapes[i][2], ") has more than INT_MAX words, which exl3_gemm "
+                    "indexes in int");
         n_pad[i] = shapes[i][1] * 16;
         TORCH_CHECK(widths[i] > 0 && widths[i] <= n_pad[i], who, ": widths[", i, "] must be in [1, n_pad = ", n_pad[i],
                     "] (got ", widths[i], ")");
@@ -116,6 +137,9 @@ static inline int64_t pqx_bf16_check_leaves(int64_t M, int64_t K, const int64_t 
     TORCH_CHECK(sum == out_cols, who, ": out_bf16.size(1) = ", out_cols, " must be the sum of the widths (", sum, ")");
     TORCH_CHECK(M >= 0 && K > 0 && K <= int_max && M <= int_max / K && M <= int_max / max_n_pad, who,
                 ": M * K and M * n_pad must fit int (got M ", M, ", K ", K, ", n_pad ", max_n_pad, ")");
+    TORCH_CHECK(K <= int_max / kPqxBf16GemmTileRowsMax && max_n_pad <= int_max / kPqxBf16GemmTileRowsMax, who,
+                ": ", kPqxBf16GemmTileRowsMax, " * K and ", kPqxBf16GemmTileRowsMax, " * n_pad must fit int (got K ", K,
+                ", n_pad ", max_n_pad, ")");
     return max_n_pad;
 }
 
@@ -164,6 +188,62 @@ static inline void pqx_bf16_check_disjoint(const PqxBf16Span* written, size_t n_
             TORCH_CHECK(!meet(written[i], read[k]), who, ": ", written[i].name, " overlaps the input ", read[k].name);
     }
 }
+
+// ROCm: exl3_gemm takes M = 1..8 through the vendored multirow GEMV, whose rotation kernel writes one parameter block per
+// device that its GEMV kernel reads (exl3_mgemm uses the same block; rdna_moe has its own). Other M use the grid barrier
+// and the locks of the device. pqx_bf16_ordered runs the launches of one pqx_multi_gemv_bf16 call under the order of
+// its device; the caller holds the mutex of the device. The transitions:
+//   cold     needs 32-lane waves, refuses a capturing stream, and allocates the parameter block (prewarm);
+//   eager    waits for the tail of the previous eager call if that call used another stream, then records its own tail,
+//            also when a launch throws; a completed call makes the device warm;
+//   capture  (warm only) no external wait or record: graph replay bypasses this order, so the caller orders replays.
+// ops: warp_size(), capturing(stream), prewarm(), new_event(), wait(stream, event), record(event, stream).
+template <class Stream, class Event>
+struct PqxBf16DeviceOrder
+{
+    bool warm = false, has_tail = false;
+    Stream tail_stream{};
+    Event tail{};
+};
+
+template <class Stream, class Event, class Ops, class Launch>
+static inline void pqx_bf16_ordered(PqxBf16DeviceOrder<Stream, Event>& s, Stream stream, Ops& ops, int64_t dev,
+                                    const char* who, Launch&& launch)
+{
+    const bool capturing = ops.capturing(stream);
+    if (!s.warm)
+    {
+        const int warp = ops.warp_size();
+        TORCH_CHECK(warp == 32, who, ": the ROCm kernels of exl3_gemm need 32-lane waves; device ", dev, " has warpSize ",
+                    warp);
+        TORCH_CHECK(!capturing, who, ": the first call on device ", dev, " allocates the exl3_gemm parameter block; run ",
+                    "pqx_multi_gemv_bf16 once outside graph capture first");
+        ops.prewarm();
+    }
+    if (capturing)
+        return launch();
+    if (s.has_tail && s.tail_stream != stream)
+        ops.wait(stream, s.tail);
+    const auto record = [&]
+    {
+        if (!s.has_tail)
+            s.tail = ops.new_event();
+        ops.record(s.tail, stream);
+        s.tail_stream = stream;
+        s.has_tail = true;
+    };
+    try
+    {
+        launch();
+    }
+    catch (...)
+    {
+        record();
+        throw;
+    }
+    record();
+    s.warm = true;
+}
 // ---- end of bf16 fused guards
 
 #if !defined(PQX_BF16_HOST_TEST)
@@ -171,7 +251,8 @@ static inline void pqx_bf16_check_disjoint(const PqxBf16Span* written, size_t n_
 #include <vector>
 #include <ATen/Tensor.h>
 
-// x_bf16 (M, K) -> (x_fp16 (M, K) float16, scale (M, 2) float32 for mode "auto", else None)
+// x_bf16 (M, K) -> (x_fp16 (M, K) float16, scale (M, 2) float32 for mode "auto", else None). The rescale and the unscale
+// below never synchronize and allocate only the outputs that the caller does not give.
 std::tuple<at::Tensor, c10::optional<at::Tensor>> bf16_rescale_to_fp16(
     const at::Tensor& x_bf16,
     const c10::optional<at::Tensor>& suh_abs,
@@ -189,7 +270,10 @@ void fp32_unscale_to_bf16_into(
     const c10::optional<at::Tensor>& bias,
     const c10::optional<int64_t>& width);
 
-// out_bf16 = [leaf 0 | leaf 1 | ...] (+ bias): one rescale, then exl3_gemm and the unscale of each leaf
+// out_bf16 = [leaf 0 | leaf 1 | ...] (+ bias): one rescale, then exl3_gemm and the unscale of each leaf. Every leaf needs
+// its suh and svh. With every scratch buffer given, the call allocates nothing and does not synchronize on the warm path
+// only: the first exl3_gemm call of a device or a shape sets up the device context, tunes the shape with host
+// synchronization and, on ROCm, allocates the parameter block of the device (pqx_bf16_ordered).
 void pqx_multi_gemv_bf16(
     const at::Tensor& x_bf16,
     const std::vector<at::Tensor>& trellises,

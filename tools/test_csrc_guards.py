@@ -20,9 +20,11 @@ Each harness compiles a slice of the real source, so the test tracks the code it
       HIP's int-only host min, at 1 to SIZE_MAX / 16 runs; the unstaged source is the control;
   #12 the OptionBMoePlan swiglu_softcap limits, checked after the fp32 cast against FLT_MIN;
   bf16 the fused BF16 helpers (csrc/pqx_bf16_fused.cuh, compiled whole): the host guards of the three entrypoints,
-      including 64-bit overflow and overlap; the scalar math against IEEE-754 oracles of the compiler, with the x86
-      FTZ and DAZ bits off and on (a positive control proves the second arm flushes); and the USE_ROCM-free scope of
-      their bindings.
+      including 64-bit overflow and overlap, and the int offsets of the vendored exl3_gemm trellis index at the
+      largest admitted shapes; the suh and svh that every leaf needs; the exl3_gemm device bound; the per-device
+      order of the ROCm calls (cold, eager, capture, a launch that throws); the scalar math against IEEE-754 oracles
+      of the compiler, with the x86 FTZ and DAZ bits off and on (a positive control proves the second arm flushes);
+      and the USE_ROCM-free scope of their bindings.
 Usage: python -I -B tools/test_csrc_guards.py [--root REPO]. Exit 0 when every case passes."""
 import argparse
 import importlib.util
@@ -799,23 +801,52 @@ PRE_BF16 = r'''#include <array>
 #include <functional>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #if defined(__SSE__)
 #include <xmmintrin.h>
 #endif
-template <class... A> [[noreturn]] static void pqx_reject(const A&...) { throw std::runtime_error("reject"); }
+template <class... A> [[noreturn]] static void pqx_reject(const A&... a) {
+    std::ostringstream o;
+    (o << ... << a);
+    throw std::runtime_error(o.str());
+}
 #define TORCH_CHECK(cond, ...) do { if (!(cond)) pqx_reject(__VA_ARGS__); } while (0)
 #include "pqx_bf16_fused.cuh"
 static long cases = 0, fail = 0;
 static void expect(bool ok, const char* what, double v) { ++cases; if (!ok && ++fail <= 40) std::printf("FAIL: %s (%.17g)\n", what, v); }
 static int done(const char* tag) { std::printf("%s cases=%ld fail=%ld\n", tag, cases, fail); return fail == 0 ? 0 : 1; }
 static inline bool refused(const std::function<void()>& f) { try { f(); } catch (const std::runtime_error&) { return true; } return false; }
+static inline std::string reason(const std::function<void()>& f) { try { f(); } catch (const std::runtime_error& e) { return e.what(); } return ""; }
 '''
 
 HARNESS_BF16_GUARDS = PRE_BF16 + r'''
 static const char* const W = "bf16";
+struct I32 { int v; };   // signed 32-bit int that refuses to overflow, as the kernel's int arithmetic must not
+inline I32 chk(bool o, int r) { if (o) throw std::overflow_error("int32"); return I32{ r }; }
+inline I32 operator+(I32 a, I32 b) { int r = 0; const bool o = __builtin_add_overflow(a.v, b.v, &r); return chk(o, r); }
+inline I32 operator*(I32 a, I32 b) { int r = 0; const bool o = __builtin_mul_overflow(a.v, b.v, &r); return chk(o, r); }
+// The vendored int offsets of the last tile of a (k_tiles, n_tiles, tile) trellis, false on overflow: the GEMV of
+// exl3_gemv_multirow_rdna.cu, and the coop GEMM of exl3_gemm_inner.cuh and exl3_gemm_inner_rdna.cuh at each tile size
+static bool vendored_fits(int64_t k_tiles, int64_t n_tiles_, int64_t tile) {
+    try {
+        const I32 k_tile{ (int) (k_tiles - 1) }, n_tiles{ (int) n_tiles_ }, tile_n{ (int) (n_tiles_ - 1) };
+        const I32 tile_elements{ (int) tile };
+        (void) (@GEMV_INDEX@);
+        for (int tk : { 16, 32, 64, 128 })
+            for (int tn : { 128, 256, 384, 512 }) {
+                if (k_tiles % (tk / 16) || n_tiles_ % (tn / 16)) continue;
+                const I32 blocks_n_full{ (int) n_tiles_ }, TILEBLOCKS_K{ tk / 16 }, TILEBLOCKS_N{ tn / 16 }, TILE_U16{ (int) tile };
+                const I32 slice0_k{ (int) (k_tiles / (tk / 16) - 1) }, slice0_n{ (int) (n_tiles_ / (tn / 16) - 1) };
+                const I32 gl_b_stride_k = @GEMM_STRIDE_K@;
+                const I32 gl_b_stride_n = @GEMM_STRIDE_N@;
+                (void) (@GEMM_INDEX@);
+            }
+    } catch (const std::overflow_error&) { return false; }
+    return true;
+}
 static bool leaves(int64_t M, int64_t K, const std::vector<std::array<int64_t, 3>>& sh, const std::vector<int64_t>& w,
                    int64_t out_cols, bool mul1, int64_t* mx = nullptr, int64_t* np_out = nullptr) {
     int64_t shapes[4][3] = {}, np[4] = {};
@@ -927,6 +958,39 @@ int main() {
     expect(!leaves(IMAX / 128, 128, { { 8, 16, 64 } }, { 256 }, 256, true), "M * n_pad past INT_MAX refused", 0);
     expect(leaves(2, K, { { 256, 8, 16 }, { 256, 8, 32 }, { 256, 8, 40 }, { 256, 8, 128 } }, { 128, 100, 128, 1 }, 357, true),
            "four leaves of 1, 2, 2.5 and 8 bits accepted", 0);
+
+    // trellis words, which exl3_gemm indexes in int: K / 16 * n_pad / 16 * tile <= INT_MAX, against the vendored offsets
+    expect(!leaves(2, 32768, { { 2048, 16384, 128 } }, { 262144 }, 262144, true) && !vendored_fits(2048, 16384, 128),
+           "M 2, K 32768, n_pad 262144, 8 bits refused (control: the vendored GEMV offset overflows)", 0);
+    expect(leaves(2, 32768, { { 2048, 8184, 128 } }, { 130944 }, 130944, true) && vendored_fits(2048, 8184, 128),
+           "the widest n_pad at K 32768, 8 bits, 2048 * 8184 * 128 <= INT_MAX words, accepted", 0);
+    expect(!leaves(2, 32768, { { 2048, 8192, 128 } }, { 131072 }, 131072, true),
+           "one more 128-column block, 2048 * 8192 * 128 = 2^31 words, refused", 0);
+    expect(!leaves(2, 32768, { { 2048, 8, 128 }, { 2048, 16384, 128 } }, { 128, 262144 }, 262144 + 128, true),
+           "an overflowing second leaf refused", 0);
+    // the row tiles of the exl3_gemm shapes: TILESIZE_M * K and TILESIZE_M * n_pad fit int
+    const int64_t R = @TILE_ROWS_MAX@, KR = IMAX / R / 128 * 128;
+    expect(leaves(1, KR, { { KR / 16, 8, 16 } }, { 128 }, 128, true), "K at INT_MAX / TILESIZE_M accepted", (double) KR);
+    expect(!leaves(1, KR + 128, { { KR / 16 + 8, 8, 16 } }, { 128 }, 128, true), "K one block past INT_MAX / TILESIZE_M refused", 0);
+    expect(leaves(1, 128, { { 8, KR / 16, 16 } }, { KR }, KR, true), "n_pad at INT_MAX / TILESIZE_M accepted", (double) KR);
+    expect(!leaves(1, 128, { { 8, KR / 16 + 8, 16 } }, { KR + 128 }, KR + 128, true), "n_pad one block past INT_MAX / TILESIZE_M refused", 0);
+    long tsweep = 0, tdiffer = 0, tunsafe = 0, tover = 0;   // the guard equals the word and row tile rules, and is safe
+    for (int64_t t : { 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128 })
+        for (int64_t k : { 8, 64, 2048, 16384, 131072 }) {
+            const int64_t top = IMAX / (k * t) / 8 * 8;   // the widest n_tiles, a multiple of 8, of at most INT_MAX words
+            for (int64_t n : { top - 8, top, top + 8, top + 16 }) {
+                if (n <= 0 || n > IMAX / 16) continue;
+                ++tsweep;
+                const bool ok = leaves(1, 16 * k, { { k, n, t } }, { 16 * n }, 16 * n, true);
+                tdiffer += ok != (k * n * t <= IMAX && 16 * k <= IMAX / R && 16 * n <= IMAX / R);
+                tunsafe += ok && !vendored_fits(k, n, t);
+                tover += k * n * t > IMAX && !vendored_fits(k, n, t);
+            }
+        }
+    expect(tdiffer == 0, "the trellis guard equals K / 16 * n_pad / 16 * tile <= INT_MAX and the row tile bound", (double) tdiffer);
+    expect(tunsafe == 0, "no accepted trellis overflows a vendored int offset", (double) tunsafe);
+    expect(tover > 0, "control: the sweep reaches shapes whose vendored offsets overflow", (double) tover);
+    std::printf("trellis sweep %ld shapes, %ld past INT_MAX words overflow a vendored offset\n", tsweep, tover);
 
     // c_buf: float32 when a leaf has an fp32 output, and M * max_n_pad elements of the widest output dtype
     const int64_t M = 4, N = 4096;
@@ -1337,6 +1401,105 @@ int main() {
 '''
 
 
+HARNESS_BF16_ROTATIONS = PRE_BF16 + r'''
+int main() {
+    for (size_t i = 0; i < 4; ++i) {
+        const std::string s = "suhs[" + std::to_string(i) + "] is required", v = "svhs[" + std::to_string(i) + "] is required";
+        expect(!refused([&] { pqx_bf16_check_rotations(i, true, true, "bf16"); }), "suh and svh given: accepted", (double) i);
+        expect(reason([&] { pqx_bf16_check_rotations(i, false, true, "bf16"); }).find(s) != std::string::npos,
+               "a None suh refused by name", (double) i);
+        expect(reason([&] { pqx_bf16_check_rotations(i, true, false, "bf16"); }).find(v) != std::string::npos,
+               "a None svh refused by name", (double) i);
+        expect(reason([&] { pqx_bf16_check_rotations(i, false, false, "bf16"); }).find(s) != std::string::npos,
+               "a None suh and svh refused", (double) i);
+    }
+    return done("BF16_ROTATIONS");
+}
+'''
+
+HARNESS_BF16_DEVICE = PRE_BF16 + r'''
+static_assert(kPqxBf16MaxGemmDevices == @MAX_DEVICES@, "the device bound differs from MAX_DEVICES of exl3_devctx.cuh");
+static_assert(kPqxBf16GemmTileRowsMax == @TILE_ROWS_MAX@, "the row tile bound differs from the exl3_gemm shapes");
+int main() {
+    for (int64_t d : { 0, 1, 15 })
+        expect(!refused([&] { pqx_bf16_check_gemm_device(d, "bf16"); }), "device ordinal in [0, 16) accepted", (double) d);
+    for (int64_t d : { int64_t(-1), int64_t(16), int64_t(64), std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max() })
+        expect(reason([&] { pqx_bf16_check_gemm_device(d, "bf16"); }).find("(got " + std::to_string(d) + ")") != std::string::npos,
+               "device ordinal outside [0, 16) refused with its value", (double) d);
+    return done("BF16_DEVICE");
+}
+'''
+
+# The per-device order of pqx_multi_gemv_bf16 on ROCm, with fake device calls: each call gives its log of device calls
+# and launches, then " | " and the refusal or the exception, if any.
+HARNESS_BF16_ORDER = PRE_BF16 + r'''
+struct Ops {
+    int warp = 32, capturing_stream = -1, events = 0, prewarms = 0;
+    std::vector<std::string> log;
+    int warp_size() { log.push_back("warp"); return warp; }
+    bool capturing(int s) const { return s == capturing_stream; }
+    void prewarm() { ++prewarms; log.push_back("prewarm"); }
+    int new_event() { log.push_back("new"); return 100 + events++; }
+    void wait(int s, int e) { log.push_back("wait " + std::to_string(s) + " " + std::to_string(e)); }
+    void record(int e, int s) { log.push_back("record " + std::to_string(e) + " " + std::to_string(s)); }
+};
+using Order = PqxBf16DeviceOrder<int, int>;
+static std::string call(Order& o, Ops& ops, int s, bool throws = false) {
+    ops.log.clear();
+    const std::string r = reason([&] {
+        pqx_bf16_ordered(o, s, ops, 3, "bf16", [&] { ops.log.push_back("launch"); if (throws) throw std::runtime_error("launch failed"); });
+    });
+    std::string out;
+    for (const std::string& l : ops.log) out += (out.empty() ? "" : ", ") + l;
+    return r.empty() ? out : out + " | " + r;
+}
+static void is(const std::string& got, const std::string& want, const char* what) {
+    expect(got == want, what, 0);
+    if (got != want) std::printf("  got  [%s]\n  want [%s]\n", got.c_str(), want.c_str());
+}
+static bool has(const std::string& got, const char* part) { return got.find(part) != std::string::npos; }
+int main() {
+    Order o;
+    Ops ops;
+    ops.capturing_stream = 1;
+    std::string r = call(o, ops, 1);
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "first call on device 3") && has(r, "outside graph capture") && !o.warm &&
+           !o.has_tail && ops.prewarms == 0, "cold: a capturing stream refused before any launch", 0);
+    ops.capturing_stream = -1;
+    ops.warp = 64;
+    r = call(o, ops, 1);
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "32-lane waves") && has(r, "warpSize 64") && !o.warm && ops.prewarms == 0,
+           "cold: warpSize 64 refused before any launch", 0);
+    ops.warp = 32;
+    is(call(o, ops, 1), "warp, prewarm, launch, new, record 100 1", "cold eager call: prewarm, launch, then a new tail event");
+    expect(o.warm && o.has_tail && o.tail_stream == 1 && o.tail == 100, "the first completed call warms the device", 0);
+    is(call(o, ops, 1), "launch, record 100 1", "same stream: no wait, the tail recorded again");
+    is(call(o, ops, 2), "wait 2 100, launch, record 100 2", "another stream: wait for the tail first, then record");
+    expect(o.tail_stream == 2, "the tail moves to the stream of the last eager call", 0);
+    ops.capturing_stream = 3;
+    is(call(o, ops, 3), "launch", "warm capture: no external wait or record");
+    expect(o.tail_stream == 2 && o.has_tail, "a capture leaves the tail", 0);
+    ops.capturing_stream = -1;
+    is(call(o, ops, 2), "launch, record 100 2", "eager call on the tail stream after a capture: no wait");
+    is(call(o, ops, 1, true), "wait 1 100, launch, record 100 1 | launch failed", "a launch that throws still records its tail");
+    expect(o.tail_stream == 1 && o.warm, "the tail follows the failed call", 0);
+    expect(ops.events == 1 && ops.prewarms == 1, "one event and one prewarm for the device", 0);
+
+    Order c;
+    Ops cops;
+    is(call(c, cops, 1, true), "warp, prewarm, launch, new, record 100 1 | launch failed", "cold call whose launch throws");
+    expect(!c.warm && c.has_tail && c.tail_stream == 1, "a failed cold call records its tail but does not warm the device", 0);
+    cops.capturing_stream = 2;
+    r = call(c, cops, 2);
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "outside graph capture"), "capture still refused after a failed cold call", 0);
+    cops.capturing_stream = -1;
+    is(call(c, cops, 2), "warp, prewarm, wait 2 100, launch, record 100 2", "the next eager call orders after the failed one");
+    expect(c.warm, "then the device is warm", 0);
+    return done("BF16_ORDER");
+}
+'''
+
+
 # Issue #8: the lines that must exist only in a ROCm build of csrc/bindings.cpp
 ROCM_ONLY = ('#include "rocm/quant/exl3_gemv_multirow_rdna.cuh"', 'm.def("rdna_moe",', 'm.def("rdna_moe_fits",',
              'm.def("rdna_moe_prewarm",')
@@ -1442,7 +1605,7 @@ def build_run(td: Path, name: str, code: str, flags: list) -> tuple:
     src.write_text(code)
     cc = subprocess.run(["g++", "-std=c++17", *flags, str(src), "-o", str(exe)], capture_output=True, text=True)
     if cc.returncode != 0:
-        return -1, "COMPILE: " + cc.stderr[-1500:]
+        return -1, "COMPILE: " + cc.stderr[:1500]   # the first errors name the cause
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
     return run.returncode, run.stdout.strip()
 
@@ -1543,16 +1706,45 @@ def main() -> int:
         run("issue8_disjoint", lambda: h8(HARNESS_8_DISJOINT), O3)
         run("issue8_prewarm", lambda: h8(HARNESS_8_PREWARM), O3)
 
+        q = "csrc/vendor/exllamav3_ext/quant/"
+
+        def gemm_expr(pattern):   # the trellis offset of the coop GEMM: one expression in the CUDA and the RDNA inner
+            got = {grab(pattern, rd(r), r) for r in (q + "exl3_gemm_inner.cuh", q8 + "exl3_gemm_inner_rdna.cuh")}
+            if len(got) != 1:
+                raise Missing(f"the CUDA and RDNA GEMM inners differ: {sorted(got)}")
+            return got.pop()
+
+        def tile_rows():
+            rows = [int(x) for m in re.findall(r"^#define\s+EXL3_GEMM_TILESIZE_M\s+(.+)$", rd(q + "exl3_kernel_map.cuh"), re.M)
+                    for x in m.split(",")]
+            if not rows:
+                raise Missing("no EXL3_GEMM_TILESIZE_M in exl3_kernel_map.cuh")
+            return str(max(rows))
+        vendored = {
+            "@GEMV_INDEX@": lambda: grab(r"constexpr int tile_elements = Exl3Width<bits>::tile_u16;.*?"
+                                         r"\(B \+ (\(k_tile \* n_tiles \+ tile_n\) \* tile_elements)\);", mr, mrel),
+            "@GEMM_STRIDE_K@": lambda: gemm_expr(r"\bint gl_b_stride_k = (blocks_n_full \* TILEBLOCKS_K \* TILE_U16);"),
+            "@GEMM_STRIDE_N@": lambda: gemm_expr(r"\bint gl_b_stride_n = (TILEBLOCKS_N \* TILE_U16);"),
+            "@GEMM_INDEX@": lambda: gemm_expr(r"gl_b_ptr = B \+ (slice0_k \* gl_b_stride_k \+ slice0_n \* gl_b_stride_n);"),
+            "@TILE_ROWS_MAX@": tile_rows,
+            "@MAX_DEVICES@": lambda: grab(r"^#define\s+MAX_DEVICES\s+(\d+)\s*$", rd(q + "exl3_devctx.cuh"), q + "exl3_devctx.cuh")}
+
         def bf16(harness):   # the whole header as it is; a tree without it fails here, by name
             def make():
                 missing = [r for r in ("csrc/pqx_bf16_fused.cuh", "csrc/pqx_bf16_fused.cu") if not (root / r).is_file()]
                 if missing:
                     raise Missing(f"no {', '.join(missing)}")
-                return harness
+                text = harness
+                for key, value in vendored.items():
+                    text = text.replace(key, value()) if key in text else text
+                return text
             return make
         bf16_flags = O3 + ["-DPQX_BF16_HOST_TEST", "-DPQX_COMPAT_HOST_TEST", "-I", str(root / "csrc")]
         run("bf16_guards", bf16(HARNESS_BF16_GUARDS), bf16_flags)
         run("bf16_math", bf16(HARNESS_BF16_MATH), bf16_flags)
+        run("bf16_rotations", bf16(HARNESS_BF16_ROTATIONS), bf16_flags)
+        run("bf16_device", bf16(HARNESS_BF16_DEVICE), bf16_flags)
+        run("bf16_order", bf16(HARNESS_BF16_ORDER), bf16_flags)
     scope = [f"FAIL: scope control {src!r}" for src in rocm_scope_control_failures()] + [
         f"FAIL: csrc/bindings.cpp: {f}" for f in rocm_only_findings(bc)]
     results["issue8_rocm_guard"] = (1 if scope else 0, "\n".join(scope + [
@@ -1573,7 +1765,8 @@ def main() -> int:
           and results["issue1"][0] == 0 and results["issue7_plan"][0] == 0 and results["issue7_C"][0] == 0
           and all(results[k][0] == 0 for k in ("issue12", "issue9_max_rows", "issue9_scratch", "issue9_scratch_hip", "issue8_fits",
                                                "issue8_scalars", "issue8_disjoint", "issue8_prewarm", "issue8_rocm_guard",
-                                               "bf16_guards", "bf16_math", "bf16_bindings"))
+                                               "bf16_guards", "bf16_math", "bf16_bindings", "bf16_rotations",
+                                               "bf16_device", "bf16_order"))
           and control_failed_at_runtime("issue7_C_ofast_control", "ISSUE7_C")
           and control_failed_at_runtime("issue8_scalars_ofast_control", "ISSUE8_SCALARS") and not unbound)
     print("issue7 float arguments checked:", named)

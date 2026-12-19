@@ -319,10 +319,16 @@ def _():
     for guard in ('mode == "auto" || mode == "clamp" || mode == "off"', "K > 0 && K % 128 == 0", "!has_out_scale",
                   "!(y_half && has_scale)", "col_offset <= out_cols - n", "bias_len == n", "n_pad[i]", "sum == out_cols",
                   "!(mcg && mul1)", "M <= int_max / K && M <= int_max / max_n_pad", "c_bytes >= need", "exceeds its storage",
-                  "address range wraps", "overlaps the input", "// ---- bf16 fused guards", "// ---- end of bf16 fused guards"):
+                  "address range wraps", "overlaps the input", "// ---- bf16 fused guards", "// ---- end of bf16 fused guards",
+                  "shapes[i][0] <= int_max / shapes[i][2] / shapes[i][1]", "K <= int_max / kPqxBf16GemmTileRowsMax",
+                  "dev >= 0 && dev < kPqxBf16MaxGemmDevices", "TORCH_CHECK(has_suh,", "TORCH_CHECK(has_svh,",
+                  "ops.wait(stream, s.tail)", "TORCH_CHECK(!capturing,"):
         assert guard in fh, f"pqx_bf16_fused.cuh missing guard: {guard}"
     for guard in ("is_contiguous() && !t.is_neg() && !t.is_conj() && t.has_storage()", "CUDAGuard device_guard(dev)",
-                  "getCurrentCUDAStream(dev.index()).stream()", "cudaPeekAtLastError()", "pqx_bf16_check_disjoint(written"):
+                  "getCurrentCUDAStream(dev.index()).stream()", "cudaPeekAtLastError()", "pqx_bf16_check_disjoint(written",
+                  "pqx_bf16_check_gemm_device(dev.index(), who);", "kPqxBf16MaxGemmDevices == MAX_DEVICES",
+                  "pqx_bf16_check_rotations(i, suhs[i].has_value(), svhs[i].has_value(), who);",
+                  "pqx_bf16_ordered(orders[dev.index()], stream, ops, dev.index(), who, launch);"):
         assert guard in fc, f"pqx_bf16_fused.cu missing: {guard}"
     for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "__fmaf", "fmaf("):
         assert bad not in fc and bad not in fh, f"pqx_bf16_fused: {bad}"

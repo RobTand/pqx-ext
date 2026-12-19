@@ -66,8 +66,10 @@ on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
 `pqx_ext._C` has three helpers for a BF16 activation, on CUDA and on ROCm.
 Each helper checks the device, dtype, shape, contiguity, storage bounds,
 alignment and overlap of its tensors before it starts a kernel. It runs on
-the current stream of the device of its first tensor and does not
-synchronize. With `M == 0` it checks its arguments and starts no kernel.
+the current stream of the device of its first tensor. With `M == 0` it
+checks its arguments and starts no kernel. `bf16_rescale_to_fp16` and
+`fp32_unscale_to_bf16_into` never synchronize. `pqx_multi_gemv_bf16`
+does not synchronize on the warm path only (see the scratch item below).
 
 - `bf16_rescale_to_fp16(x_bf16, suh_abs=None, suh_max=None, mode="auto",
   out_fp16=None, out_scale=None)` returns `(x_fp16, scale)`. `x_bf16` is
@@ -97,16 +99,44 @@ synchronize. With `M == 0` it checks its arguments and starts no kernel.
   leaves, into adjacent column ranges of `out_bf16` (`(M, sum(widths))`).
   The trellis of leaf `i` is `(K / 16, n_pad / 16, tile)` `int16`, with
   `n_pad` a multiple of 128, `0 < widths[i] <= n_pad`, and 1 to 8 bits, or
-  1.5, 2.5 or 3.5 bits with `mul1`. `suhs[i]` is `(K,)` and `svhs[i]` is
-  `(n_pad,)` `float16`. The GEMM output of a leaf is `float32` with mode
-  `"auto"` or with `fp32_flags[i]`, else `float16`.
+  1.5, 2.5 or 3.5 bits with `mul1`. `suhs[i]` (`(K,)` `float16`) and
+  `svhs[i]` (`(n_pad,)` `float16`) are required for each leaf, because
+  the `exl3_gemm` kernels read both; `None` is refused. The GEMM output of
+  a leaf is `float32` with mode `"auto"` or with `fp32_flags[i]`, else
+  `float16`.
+- `exl3_gemm` computes its offsets with `int`, so the call refuses a leaf
+  whose trellis has more than `INT_MAX` words
+  (`K / 16 * n_pad / 16 * tile > INT_MAX`), `M * K` or `M * n_pad` above
+  `INT_MAX`, and `K` or `n_pad` above `INT_MAX / 128` (128 is the largest
+  row tile of the `exl3_gemm` shapes). It also refuses a device ordinal
+  outside `[0, 16)`, the size of the per-device tables of `exl3_gemm`.
 - Scratch of `pqx_multi_gemv_bf16`: `x_fp16_buf` `(M, K)` `float16`,
   `scale_buf` `(M, 2)` `float32` (mode `"auto"` only), `a_had_buf`
   `(M, K)` `float16`, and `c_buf` with at least `M * max(n_pad)` elements of
   `float32` when a leaf has a `float32` output, else of `float32` or
-  `float16`. The call allocates each buffer that is not given. With all of
-  them given, the helpers allocate nothing. `exl3_gemm` keeps its own
-  first-use behavior: before graph capture, run each shape once.
+  `float16`. The call allocates each buffer that is not given. When
+  `out_fp16` and `out_scale` are given, `bf16_rescale_to_fp16` allocates
+  nothing; `fp32_unscale_to_bf16_into` never allocates. With all of its
+  buffers given, `pqx_multi_gemv_bf16` allocates nothing and does not
+  synchronize on the warm path only. The first `exl3_gemm` call on a
+  device sets up the device context; the first call of a shape can tune
+  the shape with host synchronization; on ROCm, the first call on a device
+  allocates the GEMV parameter block of the device. Before graph capture,
+  run each shape once outside capture.
+- ROCm only: `exl3_gemm` runs `M = 1..8` through the multirow GEMV, which
+  keeps one parameter block per device. Each `exl3_gemm` call on the device
+  uses this block (`rdna_moe` has its own); other `M` share the grid barrier
+  and the locks of the device. `pqx_multi_gemv_bf16` calls on one device run
+  one at a time under a lock. Each eager call waits for the last eager call
+  of the device on the GPU if that call used another stream, and records
+  an event for the next call. The call does not synchronize the host. The
+  first call on a device needs 32-lane waves and is refused under graph
+  capture. Graph replay does not use this lock or event. Do not replay a
+  captured graph on a device at the same time as another replay or an
+  eager `pqx_multi_gemv_bf16` or `exl3_gemm` call on that device, also
+  with different scratch buffers. Before you replay a graph on a new
+  stream, let the work on the other streams finish. Direct `exl3_gemm`
+  calls are not ordered by this lock.
 - The written tensors must not overlap each other or an input. Trellises,
   `suhs`, `svhs` and the scratch buffers must be 16-byte aligned.
 - Each maximum and clamp keeps a NaN. Each `float32` operation gives the

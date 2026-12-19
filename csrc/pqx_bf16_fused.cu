@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Kernels and entrypoints of the fused BF16 decode helpers of pqx_ext._C (contract, guards and scalar math in
 // pqx_bf16_fused.cuh). Each kernel takes 256 threads and makes no assumption about the wave size. Each entrypoint
-// checks every tensor before it launches, runs on the current stream of the device of its first tensor, does not
-// synchronize, and allocates only the outputs and scratch that the caller does not give.
+// checks every tensor before it launches and runs on the current stream of the device of its first tensor.
+// bf16_rescale_to_fp16 and fp32_unscale_to_bf16_into never synchronize and allocate only the outputs that the caller
+// does not give. pqx_multi_gemv_bf16 does the same on the warm path only: the first exl3_gemm call of a device or of a
+// shape sets up the device context, tunes the shape with host synchronization and, on ROCm, allocates the parameter
+// block of the device. Run each shape once outside graph capture first.
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -11,7 +14,14 @@
 #include <vector>
 
 #include "pqx_bf16_fused.cuh"
+#include "quant/exl3_devctx.cuh"
 #include "quant/exl3_gemm.cuh"
+#if defined(USE_ROCM)
+#include <mutex>
+#include "rocm/quant/exl3_gemv_multirow_rdna.cuh"
+#endif
+
+static_assert(kPqxBf16MaxGemmDevices == MAX_DEVICES, "pqx_bf16_fused: the device bound differs from exl3_devctx.cuh");
 
 namespace {
 
@@ -231,6 +241,40 @@ void launch_unscale(const at::Tensor& y, const float* scale, const uint16_t* bia
     check_launch(who);
 }
 
+#if defined(USE_ROCM)
+// The device calls of pqx_bf16_ordered (pqx_bf16_fused.cuh) on one device
+struct RocmOrderOps
+{
+    int dev;
+    const char* who;
+    void check(cudaError_t e, const char* what) const
+    {
+        TORCH_CHECK(e == cudaSuccess, who, ": ", what, " failed: ", cudaGetErrorString(e));
+    }
+    int warp_size() const
+    {
+        int w = 0;
+        check(cudaDeviceGetAttribute(&w, cudaDevAttrWarpSize, dev), "cudaDeviceGetAttribute");
+        return w;
+    }
+    bool capturing(cudaStream_t s) const
+    {
+        cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+        check(cudaStreamIsCapturing(s, &st), "cudaStreamIsCapturing");
+        return st != cudaStreamCaptureStatusNone;
+    }
+    void prewarm() const { exl3_gemv_multirow_prewarm(dev); }
+    cudaEvent_t new_event() const   // kept for the life of the process
+    {
+        cudaEvent_t e = nullptr;
+        check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreateWithFlags");
+        return e;
+    }
+    void wait(cudaStream_t s, cudaEvent_t e) const { check(cudaStreamWaitEvent(s, e, 0), "cudaStreamWaitEvent"); }
+    void record(cudaEvent_t e, cudaStream_t s) const { check(cudaEventRecord(e, s), "cudaEventRecord"); }
+};
+#endif
+
 }  // namespace
 
 std::tuple<at::Tensor, c10::optional<at::Tensor>> bf16_rescale_to_fp16(
@@ -318,6 +362,7 @@ void pqx_multi_gemv_bf16(
     const size_t L = trellises.size();
     pqx_bf16_check_lists(L, suhs.size(), svhs.size(), widths.size(), fp32_flags.size(), mcg, mul1, who);
     const at::Device dev = device_of(x_bf16, who, "x_bf16");
+    pqx_bf16_check_gemm_device(dev.index(), who);
     const at::cuda::CUDAGuard device_guard(dev);
     std::vector<PqxBf16Span> read = rescale_reads(x_bf16, suh_abs, suh_max, m, scale_buf.has_value(), dev, who);
     const int64_t M = x_bf16.size(0), K = x_bf16.size(1);
@@ -330,20 +375,19 @@ void pqx_multi_gemv_bf16(
             shapes[i][d] = trellises[i].size(d);
     }
     const int64_t max_n_pad = pqx_bf16_check_leaves(M, K, shapes, widths.data(), L, out_bf16.size(1), mul1, n_pad, who);
-    bool any_suh = false, any_fp32 = m == PqxBf16Mode::kAuto;
+    bool any_fp32 = m == PqxBf16Mode::kAuto;
     for (size_t i = 0; i < L; ++i)
     {
-        if (suhs[i])
-            read.push_back(tensor_span(*suhs[i], who, kSuh[i], dev, at::kHalf, { K }, 16));
-        if (svhs[i])
-            read.push_back(tensor_span(*svhs[i], who, kSvh[i], dev, at::kHalf, { n_pad[i] }, 16));
-        any_suh = any_suh || suhs[i].has_value();
+        pqx_bf16_check_rotations(i, suhs[i].has_value(), svhs[i].has_value(), who);
+        read.push_back(tensor_span(*suhs[i], who, kSuh[i], dev, at::kHalf, { K }, 16));
+        read.push_back(tensor_span(*svhs[i], who, kSvh[i], dev, at::kHalf, { n_pad[i] }, 16));
         any_fp32 = any_fp32 || fp32_flags[i];
     }
     if (bias)
         read.push_back(tensor_span(*bias, who, "bias", dev, at::kBFloat16, { out_bf16.size(1) }, 2));
 
-    // Scratch: the caller's buffers, else one allocation each. With every buffer given, the call allocates nothing.
+    // Scratch: the caller's buffers, else one allocation each. With every buffer given, the call allocates nothing
+    // itself (exl3_gemm: see the top of this file).
     const auto opts = x_bf16.options();
     const at::Tensor x16 = x_fp16_buf ? *x_fp16_buf : at::empty({ M, K }, opts.dtype(at::kHalf));
     written.push_back(tensor_span(x16, who, "x_fp16_buf", dev, at::kHalf, { M, K }, 16));
@@ -353,12 +397,8 @@ void pqx_multi_gemv_bf16(
         scale = scale_buf ? *scale_buf : at::empty({ M, 2 }, opts.dtype(at::kFloat));
         written.push_back(tensor_span(*scale, who, "scale_buf", dev, at::kFloat, { M, 2 }, 4));
     }
-    at::Tensor a_had;
-    if (a_had_buf || any_suh)
-    {
-        a_had = a_had_buf ? *a_had_buf : at::empty({ M, K }, opts.dtype(at::kHalf));
-        written.push_back(tensor_span(a_had, who, "a_had_buf", dev, at::kHalf, { M, K }, 16));
-    }
+    const at::Tensor a_had = a_had_buf ? *a_had_buf : at::empty({ M, K }, opts.dtype(at::kHalf));
+    written.push_back(tensor_span(a_had, who, "a_had_buf", dev, at::kHalf, { M, K }, 16));
     const at::Tensor c = c_buf ? *c_buf : at::empty({ M, max_n_pad }, opts.dtype(any_fp32 ? at::kFloat : at::kHalf));
     const bool c_float = c.defined() && c.scalar_type() == at::kFloat;
     TORCH_CHECK(c.defined() && (c_float || c.scalar_type() == at::kHalf), who, ": c_buf must be float32 or float16");
@@ -369,18 +409,30 @@ void pqx_multi_gemv_bf16(
         return;
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
-    launch_rescale(m, x_bf16, suh_abs, suh_max, x16, scale, stream, who);
-    const at::Tensor c_bytes = c.reshape({ -1 }).view(at::kByte);
-    int64_t col = 0;
-    for (size_t i = 0; i < L; ++i)
+    const auto launch = [&]
     {
-        const bool leaf_fp32 = fp32_flags[i] || m == PqxBf16Mode::kAuto;
-        at::Tensor c_i = c_bytes.narrow(0, 0, M * n_pad[i] * (leaf_fp32 ? 4 : 2))
-                             .view(leaf_fp32 ? at::kFloat : at::kHalf).view({ M, n_pad[i] });
-        exl3_gemm(x16, trellises[i], c_i, suhs[i], suhs[i] ? c10::optional<at::Tensor>(a_had) : c10::nullopt, svhs[i], -1,
-                  mcg, mul1, 0);
-        const uint16_t* leaf_bias = bias ? ptr<uint16_t>(*bias) + col : nullptr;
-        launch_unscale(c_i, ptr<float>(scale), leaf_bias, out_bf16, col, widths[i], stream, who);
-        col += widths[i];
-    }
+        launch_rescale(m, x_bf16, suh_abs, suh_max, x16, scale, stream, who);
+        const at::Tensor c_bytes = c.reshape({ -1 }).view(at::kByte);
+        int64_t col = 0;
+        for (size_t i = 0; i < L; ++i)
+        {
+            const bool leaf_fp32 = fp32_flags[i] || m == PqxBf16Mode::kAuto;
+            at::Tensor c_i = c_bytes.narrow(0, 0, M * n_pad[i] * (leaf_fp32 ? 4 : 2))
+                                 .view(leaf_fp32 ? at::kFloat : at::kHalf).view({ M, n_pad[i] });
+            exl3_gemm(x16, trellises[i], c_i, suhs[i], a_had, svhs[i], -1, mcg, mul1, 0);
+            const uint16_t* leaf_bias = bias ? ptr<uint16_t>(*bias) + col : nullptr;
+            launch_unscale(c_i, ptr<float>(scale), leaf_bias, out_bf16, col, widths[i], stream, who);
+            col += widths[i];
+        }
+    };
+#if defined(USE_ROCM)
+    // One parameter block per device: the calls of a device run one at a time, in the order of pqx_bf16_ordered
+    static std::mutex mutexes[kPqxBf16MaxGemmDevices];
+    static PqxBf16DeviceOrder<cudaStream_t, cudaEvent_t> orders[kPqxBf16MaxGemmDevices];
+    const std::lock_guard<std::mutex> lock(mutexes[dev.index()]);
+    RocmOrderOps ops{ static_cast<int>(dev.index()), who };
+    pqx_bf16_ordered(orders[dev.index()], stream, ops, dev.index(), who, launch);
+#else
+    launch();
+#endif
 }
