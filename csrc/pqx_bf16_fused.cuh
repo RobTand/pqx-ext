@@ -8,7 +8,9 @@
 // Contract of one row x (K bf16 values, K a multiple of 128), in fp32 unless a step names fp64:
 //   bf16_rescale_to_fp16  "off"    x_fp16 = fp16(x)
 //                         "clamp"  x_fp16 = fp16(clamp(x, -65504, 65504))
-//                         "auto"   peak   = max(max_k |x[k]|, 1)
+//                         "auto"   (caller supplies suh_max = max(max_k suh_abs[k], 1), so 0 <= suh_abs[k] <= suh_max
+//                                   whenever suh_max >= 1 is finite)
+//                                  peak   = max(max_k |x[k]|, 1)
 //                                  norm_k = (|x[k]| / peak) * (suh_abs[k] / suh_max)
 //                                  bound  = max over 128-column blocks of (sum of the block's norms) * 2^-7 * fp32(sqrt(128))
 //                                  ratio  = max(suh_max * max(max_k norm_k, bound), 1) / 49152
@@ -599,6 +601,22 @@ PQX_BF16_FN uint16_t pqx_bf16_to_f16_off(uint16_t x) { return pqx_f32_to_f16(pqx
 PQX_BF16_FN uint16_t pqx_bf16_to_f16_clamp(uint16_t x)
 {
     return pqx_f32_to_f16(pqx_fclamp_nan(pqx_bf16_to_f32(x), -65504.0f, 65504.0f));
+}
+
+// "auto", one row. Closed-form sufficient condition for s == 1.0 (first == 1.0f, second == 1.0f) under the "auto"
+// contract (0 <= suh_abs[k] <= suh_max when suh_max >= 1 is finite):
+//   peak * ratio <= max(peak, amax * suh_max * sqrt(128) * (1 + 30 * 2^-24)) / 49152.0
+// With abs_bits_max < 0x7F80 (finite x), suh_max finite >= 1.0f, and amax * suh_max <= 4344.0f (0x4587C000u < 49152 /
+// sqrt(128) = 4344.464...), both peak <= 4344 < 49152 and peak * ratio < 0.9999 < 1.0, so s == 1.0 is bit-exact.
+PQX_BF16_FN bool pqx_bf16_auto_is_unit_scale(uint32_t abs_bits_max, float suh_max)
+{
+    const uint32_t us = pqx_bf16_fbits(suh_max);
+    if (abs_bits_max >= 0x7F80u)
+        return false;
+    if ((us & 0x80000000u) != 0u || us < 0x3F800000u || us >= 0x7F800000u)
+        return false;
+    const float amax = pqx_bf16_ffrom(abs_bits_max << 16);
+    return pqx_bf16_fbits(pqx_bf16_fmul(amax, suh_max)) <= 0x4587C000u;
 }
 
 // "auto", one row. peak from the largest |x| bits (x & 0x7FFF, NaN above Inf): max(max_k |x[k]|, 1)

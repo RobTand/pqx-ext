@@ -29,66 +29,170 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int64_t kGridMax = 65535;
 
-// x (M, K) bf16 -> out (M, K) fp16 and scale (M, 2), mode "auto". The thread block takes rows in turn. It computes each
-// row as the host test computes it (pqx_bf16_lane_sum and pqx_bf16_block_bound in the same order), with the maxima
-// reduced in a tree: the order of a NaN-keeping max can change only which NaN or which sign of zero it gives, and the
-// clamp to 1 removes the sign. Every thread reaches every __syncthreads(): the loops around them have the same trip
-// count in the whole thread block.
+__device__ __forceinline__ uint32_t bf16x2_amax(uint32_t u, uint32_t acc)
+{
+    acc = pqx_bf16_umax(acc, u & 0x7FFFu);
+    return pqx_bf16_umax(acc, (u >> 16) & 0x7FFFu);
+}
+
+__device__ __forceinline__ uint32_t bf16x2_to_f16x2_off(uint32_t u)
+{
+    return static_cast<uint32_t>(pqx_bf16_to_f16_off(static_cast<uint16_t>(u))) |
+           (static_cast<uint32_t>(pqx_bf16_to_f16_off(static_cast<uint16_t>(u >> 16))) << 16);
+}
+
+// x (M, K) bf16 -> out (M, K) fp16 and scale (M, 2), mode "auto". The thread block takes rows in turn.
+// Fast path: when pqx_bf16_auto_is_unit_scale(row_amax, suh_max) holds (normal decode rows where s == 1.0 is
+// mathematically guaranteed under 0 <= suh_abs[k] <= suh_max), skips the suh_abs pass and double sqrt/div completely
+// and converts bf16 -> fp16 directly (single 128-bit load/store per thread in registers when K <= 4096 and aligned).
+// Slow path: computes each row as the host test computes it (pqx_bf16_lane_sum and pqx_bf16_block_bound in the same
+// order), with maxima reduced in a wave-size-agnostic 2-stage SMEM tree.
 // One block per multiprocessor is enough (a block per row), so ptxas may keep every value in a register.
 __global__ void __launch_bounds__(kThreads, 1) pqx_bf16_rescale_auto_kernel(
     const uint16_t* __restrict__ x, const float* __restrict__ suh_abs, const float* __restrict__ suh_max_p,
     uint16_t* __restrict__ out, float* __restrict__ scale, int64_t M, int64_t K)
 {
-    __shared__ float smem[kThreads];
+    union Smem { float f[kThreads]; uint32_t u[kThreads]; };
+    __shared__ Smem smem;
     const int t = threadIdx.x, lane = t % kPqxBf16Lanes, group = t / kPqxBf16Lanes;
     const int64_t blocks = K >> 7;
+    const int64_t n_vec = K >> 3;                          // K is a positive multiple of 128 -> K / 8 >= 16
     const float suh_max = suh_max_p[0];
     #pragma unroll 1
     for (int64_t row = blockIdx.x; row < M; row += gridDim.x)
     {
         const uint16_t* xr = x + row * K;
+        uint16_t* orow = out + row * K;
+        const bool aligned16 = ((reinterpret_cast<uintptr_t>(xr) | reinterpret_cast<uintptr_t>(orow)) & 15u) == 0u;
+        const bool reg_cached = aligned16 && n_vec <= 2 * kThreads;   // K <= 4096: <= 2 uint4 (16 bf16) per thread
+        uint4 v0 = make_uint4(0u, 0u, 0u, 0u), v1 = make_uint4(0u, 0u, 0u, 0u);
         uint32_t amax = 0;                                 // the largest |x| as bf16 bits; a NaN is above Inf
-        for (int64_t k = t; k < K; k += kThreads)
-            amax = pqx_bf16_umax(amax, xr[k] & 0x7FFFu);
-        __syncthreads();                                   // the previous row has read smem[0]
-        smem[t] = pqx_bf16_ffrom(amax);
-        __syncthreads();
-        for (int s = kThreads / 2; s > 0; s >>= 1)
+        if (reg_cached)
         {
-            if (t < s)
-                smem[t] = pqx_bf16_ffrom(pqx_bf16_umax(pqx_bf16_fbits(smem[t]), pqx_bf16_fbits(smem[t + s])));
-            __syncthreads();
+            const uint4* xv = reinterpret_cast<const uint4*>(xr);
+            if (t < n_vec)
+            {
+                v0 = xv[t];
+                amax = bf16x2_amax(v0.x, amax); amax = bf16x2_amax(v0.y, amax);
+                amax = bf16x2_amax(v0.z, amax); amax = bf16x2_amax(v0.w, amax);
+            }
+            if (t + kThreads < n_vec)
+            {
+                v1 = xv[t + kThreads];
+                amax = bf16x2_amax(v1.x, amax); amax = bf16x2_amax(v1.y, amax);
+                amax = bf16x2_amax(v1.z, amax); amax = bf16x2_amax(v1.w, amax);
+            }
         }
-        const float peak = pqx_bf16_peak(pqx_bf16_fbits(smem[0]));
+        else if (aligned16)
+        {
+            const uint4* xv = reinterpret_cast<const uint4*>(xr);
+            #pragma unroll 1
+            for (int64_t k = t; k < n_vec; k += kThreads)
+            {
+                const uint4 v = xv[k];
+                amax = bf16x2_amax(v.x, amax); amax = bf16x2_amax(v.y, amax);
+                amax = bf16x2_amax(v.z, amax); amax = bf16x2_amax(v.w, amax);
+            }
+        }
+        else
+        {
+            #pragma unroll 1
+            for (int64_t k = t; k < K; k += kThreads)
+                amax = pqx_bf16_umax(amax, xr[k] & 0x7FFFu);
+        }
+        if (row != blockIdx.x)
+            __syncthreads();                               // the previous row has read smem
+        smem.u[t] = amax;
+        __syncthreads();
+        if (t < 16)
+        {
+            uint32_t mv = smem.u[t];
+            #pragma unroll
+            for (int s = 16; s < kThreads; s += 16)
+                mv = pqx_bf16_umax(mv, smem.u[t + s]);
+            smem.u[t] = mv;
+        }
+        __syncthreads();
+        uint32_t row_amax = smem.u[0];
+        #pragma unroll
+        for (int s = 1; s < 16; ++s)
+            row_amax = pqx_bf16_umax(row_amax, smem.u[s]);
+        if (pqx_bf16_auto_is_unit_scale(row_amax, suh_max))
+        {
+            if (t == 0)
+            {
+                scale[2 * row] = 1.0f;
+                scale[2 * row + 1] = 1.0f;
+            }
+            if (reg_cached)
+            {
+                uint4* ov = reinterpret_cast<uint4*>(orow);
+                if (t < n_vec)
+                    ov[t] = make_uint4(bf16x2_to_f16x2_off(v0.x), bf16x2_to_f16x2_off(v0.y),
+                                       bf16x2_to_f16x2_off(v0.z), bf16x2_to_f16x2_off(v0.w));
+                if (t + kThreads < n_vec)
+                    ov[t + kThreads] = make_uint4(bf16x2_to_f16x2_off(v1.x), bf16x2_to_f16x2_off(v1.y),
+                                                  bf16x2_to_f16x2_off(v1.z), bf16x2_to_f16x2_off(v1.w));
+            }
+            else if (aligned16)
+            {
+                const uint4* xv = reinterpret_cast<const uint4*>(xr);
+                uint4* ov = reinterpret_cast<uint4*>(orow);
+                #pragma unroll 1
+                for (int64_t k = t; k < n_vec; k += kThreads)
+                {
+                    const uint4 v = xv[k];
+                    ov[k] = make_uint4(bf16x2_to_f16x2_off(v.x), bf16x2_to_f16x2_off(v.y),
+                                       bf16x2_to_f16x2_off(v.z), bf16x2_to_f16x2_off(v.w));
+                }
+            }
+            else
+            {
+                #pragma unroll 1
+                for (int64_t k = t; k < K; k += kThreads)
+                    orow[k] = pqx_bf16_to_f16_off(xr[k]);
+            }
+            continue;
+        }
+        const float peak = pqx_bf16_peak(row_amax);
         float top = pqx_bf16_ffrom(0xFF800000u);           // -Inf: max(max_k norm_k, bound) of the row so far
         for (int64_t b0 = 0; b0 < blocks; b0 += kThreads / kPqxBf16Lanes)
         {
             const int64_t b = b0 + group;
-            __syncthreads();                               // smem[0] (peak) or the previous lane sums are read
-            smem[t] = b < blocks ? pqx_bf16_lane_sum(xr, suh_abs, b * 128 + lane * kPqxBf16LaneCols, peak, suh_max, top)
-                                 : 0.0f;
+            __syncthreads();                               // smem (row_amax) or the previous lane sums are read
+            smem.f[t] = b < blocks ? pqx_bf16_lane_sum(xr, suh_abs, b * 128 + lane * kPqxBf16LaneCols, peak, suh_max, top)
+                                   : 0.0f;
             __syncthreads();
             if (lane == 0 && b < blocks)
-                top = pqx_fmax_nan(top, pqx_bf16_block_bound(smem + t));
+                top = pqx_fmax_nan(top, pqx_bf16_block_bound(smem.f + t));
         }
         __syncthreads();
-        smem[t] = top;
+        smem.f[t] = top;
         __syncthreads();
-        for (int s = kThreads / 2; s > 0; s >>= 1)
+        if (t < 16)
         {
-            if (t < s)
-                smem[t] = pqx_fmax_nan(smem[t], smem[t + s]);
-            __syncthreads();
+            float mv = smem.f[t];
+            #pragma unroll
+            for (int s = 16; s < kThreads; s += 16)
+                mv = pqx_fmax_nan(mv, smem.f[t + s]);
+            smem.f[t] = mv;
         }
+        __syncthreads();
+        float row_top = smem.f[0];
+        #pragma unroll
+        for (int s = 1; s < 16; ++s)
+            row_top = pqx_fmax_nan(row_top, smem.f[s]);
         float first, second;
-        pqx_bf16_row_scale(peak, suh_max, smem[0], first, second);
+        pqx_bf16_row_scale(peak, suh_max, row_top, first, second);
         if (t == 0)
         {
             scale[2 * row] = first;
             scale[2 * row + 1] = second;
         }
+        const bool unit = pqx_bf16_fbits(first) == 0x3F800000u && pqx_bf16_fbits(second) == 0x3F800000u;
+        #pragma unroll 1
         for (int64_t k = t; k < K; k += kThreads)
-            out[row * K + k] = pqx_bf16_rescale_one(xr[k], first, second);
+            orow[k] = unit ? pqx_bf16_to_f16_off(xr[k]) : pqx_bf16_rescale_one(xr[k], first, second);
     }
 }
 

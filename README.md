@@ -79,9 +79,11 @@ does not synchronize on the warm path only (see the scratch item below).
   - `"clamp"`: `x` is clamped to `[-65504, 65504]` first. `scale` is
     `None`.
   - `"auto"`: needs `suh_abs` (`(K,)` `float32`) and `suh_max` (`()` or
-    `(1,)` `float32`). Each row gets a scale `s >= 1` (the formula is in
-    `csrc/pqx_bf16_fused.cuh`). `scale` is `(M, 2)` `float32` and holds
-    `first = sqrt(s)` and `second = s / first`, and
+    `(1,)` `float32`, equal to `max(max_k suh_abs[k], 1)` so
+    `0 <= suh_abs[k] <= suh_max` whenever `suh_max >= 1` is finite). Each
+    row gets a scale `s >= 1` (the formula and the exact `s == 1` fast
+    path are in `csrc/pqx_bf16_fused.cuh`). `scale` is `(M, 2)` `float32`
+    and holds `first = sqrt(s)` and `second = s / first`, and
     `x_fp16 = (x / first) / second`.
 
   `out_scale` is refused with `"clamp"` and `"off"`.

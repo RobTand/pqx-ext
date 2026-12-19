@@ -1152,10 +1152,16 @@ static float r_mul(float a, float b) { return a * b; }
 static float r_div(float a, float b) { return a / b; }
 static float r_add(float a, float b) { return a + b; }
 
-// One row of mode "auto" as the kernel computes it: the header functions in the kernel's order
-static void emu_auto(const uint16_t* x, const float* sa, float sm, int64_t K, uint16_t* out, float* sc) {
+// One row of mode "auto" as the kernel computes it: the header functions in the kernel's order (including the s == 1 fast path)
+static bool emu_auto(const uint16_t* x, const float* sa, float sm, int64_t K, uint16_t* out, float* sc) {
     uint32_t amax = 0;
     for (int64_t k = 0; k < K; ++k) amax = pqx_bf16_umax(amax, x[k] & 0x7FFFu);
+    if (pqx_bf16_auto_is_unit_scale(amax, sm)) {
+        sc[0] = 1.0f;
+        sc[1] = 1.0f;
+        for (int64_t k = 0; k < K; ++k) out[k] = pqx_bf16_to_f16_off(x[k]);
+        return true;
+    }
     const float peak = pqx_bf16_peak(amax);
     float top = bf(0xFF800000u);
     for (int64_t b = 0; b < K / 128; ++b) {
@@ -1164,7 +1170,9 @@ static void emu_auto(const uint16_t* x, const float* sa, float sm, int64_t K, ui
         top = pqx_fmax_nan(top, pqx_bf16_block_bound(lanes));
     }
     pqx_bf16_row_scale(peak, sm, top, sc[0], sc[1]);
-    for (int64_t k = 0; k < K; ++k) out[k] = pqx_bf16_rescale_one(x[k], sc[0], sc[1]);
+    const bool unit = pqx_bf16_fbits(sc[0]) == 0x3F800000u && pqx_bf16_fbits(sc[1]) == 0x3F800000u;
+    for (int64_t k = 0; k < K; ++k) out[k] = unit ? pqx_bf16_to_f16_off(x[k]) : pqx_bf16_rescale_one(x[k], sc[0], sc[1]);
+    return false;
 }
 // The same row from the formula, in plain host arithmetic: max over blocks of their means, times sqrt(128)
 static void ref_auto(const uint16_t* x, const float* sa, float sm, int64_t K, uint16_t* out, float* sc) {
@@ -1200,11 +1208,13 @@ static uint16_t ref_unscale(float y, bool scaled, float first, float second, boo
     uint16_t o = o_bf16(v);
     return biased ? o_bf16(bf(static_cast<uint32_t>(o) << 16) + bf(static_cast<uint32_t>(bias) << 16)) : o;
 }
-struct Rows { int64_t M, K; const std::vector<uint16_t>* x; const std::vector<float>* sa; float sm; std::vector<uint16_t>* out; std::vector<float>* sc; };
+struct Rows { int64_t M, K; const std::vector<uint16_t>* x; const std::vector<float>* sa; float sm; std::vector<uint16_t>* out; std::vector<float>* sc; long* fast; };
 static void rows_run(void* c) {
     Rows& r = *static_cast<Rows*>(c);
-    for (int64_t m = 0; m < r.M; ++m)
-        emu_auto(r.x->data() + m * r.K, r.sa->data(), r.sm, r.K, r.out->data() + m * r.K, r.sc->data() + 2 * m);
+    for (int64_t m = 0; m < r.M; ++m) {
+        const bool fast = emu_auto(r.x->data() + m * r.K, r.sa->data(), r.sm, r.K, r.out->data() + m * r.K, r.sc->data() + 2 * m);
+        if (r.fast && fast) ++(*r.fast);
+    }
 }
 struct Elem { const std::vector<std::array<float, 6>>* in; std::vector<uint16_t>* out; };   // y, scaled, first, second, biased, bias
 static void unscale_run(void* c) {
@@ -1396,8 +1406,39 @@ int main() {
     expect(ub == 0, "unscale and bias, fp32 and fp16 y, both arms", (double) ub);
     std::printf("rescale cases %zu, unscale cases %zu\n", rin.size(), uin.size());
 
+    // closed-form s == 1 fast-path predicate: boundaries, special values, and worst-case adversarial rows
+    const uint16_t b4344 = bf16_bits(4344.0f);   // 4320 in bf16 (0x4587), exact <= 4344; next bf16 is 4352 (0x4588) > 4344
+    expect(pqx_bf16_auto_is_unit_scale(0u, 1.0f) && pqx_bf16_auto_is_unit_scale(0u, FLT_MAX),
+           "fast path accepts zero row for finite suh_max >= 1", 0);
+    expect(pqx_bf16_auto_is_unit_scale(0x0001u, 1e38f), "fast path accepts subnormal amax with large finite suh_max", 0);
+    expect(pqx_bf16_auto_is_unit_scale(b4344, 1.0f) && !pqx_bf16_auto_is_unit_scale(b4344 + 1u, 1.0f),
+           "fast path boundary at 4344 (bf16 4320 accepted, 4352 refused)", (double) b4344);
+    expect(pqx_bf16_auto_is_unit_scale(bf16_bits(2896.0f), 1.5f) &&
+           !pqx_bf16_auto_is_unit_scale(bf16_bits(2896.0f), std::nextafter(1.5f, INFINITY)),
+           "fast path exact 1-ULP boundary at 2896 * 1.5 == 4344.0f", 0);
+    for (uint32_t bad_a : { 0x7F80u, 0x7F81u, 0x7FC0u, 0x7FFFu })
+        expect(!pqx_bf16_auto_is_unit_scale(bad_a, 1.0f), "fast path refuses Inf/NaN amax", (double) bad_a);
+    for (float bad_sm : { -1.0f, -0.0f, 0.0f, std::nextafter(1.0f, 0.0f), INFINITY, -INFINITY, NAN })
+        expect(!pqx_bf16_auto_is_unit_scale(0u, bad_sm), "fast path refuses suh_max < 1, negative, Inf or NaN", bad_sm);
+    for (float sm : { 1.0f, 1.5f, 4344.0f / 4320.0f, 100.0f, 1e10f }) {
+        // Worst-case row under contract 0 <= suh_abs[k] <= suh_max: every element at max admissible |x| and suh_abs[k] == sm
+        const uint16_t hi_x = bf16_bits(4344.0f / sm);
+        if ((hi_x & 0x7FFFu) >= 0x7F80u || !pqx_bf16_auto_is_unit_scale(hi_x, sm)) continue;
+        std::vector<uint16_t> ax(256, hi_x), ao1(256), ao2(256), aw(256);
+        std::vector<float> asa(256, sm), as1(2), as2(2), aws(2);
+        ref_auto(ax.data(), asa.data(), sm, 256, aw.data(), aws.data());
+        long f1 = 0, f2 = 0;
+        Rows r1{ 1, 256, &ax, &asa, sm, &ao1, &as1, &f1 }, r2{ 1, 256, &ax, &asa, sm, &ao2, &as2, &f2 };
+        rows_run(&r1);
+        under_ftz(rows_run, &r2);
+        long ad = (aws[0] != 1.0f) + (aws[1] != 1.0f) + !f_same(aws[0], as1[0]) + !f_same(aws[1], as1[1]) +
+                  !f_same(aws[0], as2[0]) + !f_same(aws[1], as2[1]) + (f1 != 1) + (f2 != 1);
+        for (int64_t k = 0; k < 256; ++k) ad += !h_same(aw[k], ao1[k]) + !h_same(aw[k], ao2[k]);
+        expect(ad == 0, "worst-case boundary row at amax * suh_max <= 4344 is bit-exact s == 1 in both arms", (double) ad);
+    }
+
     // rows of mode "auto": every value family x suh family x K x M, against the formula, in both arms
-    long rows = 0, s1 = 0, sg = 0, sn = 0, row_bad = 0;
+    long rows = 0, s1 = 0, sg = 0, sn = 0, fast_ieee = 0, fast_ftz = 0, row_bad = 0;
     for (int64_t K : { 128, 256, 384, 4096 })
         for (int64_t M : { 1, 3, 5 })
             for (int xf = 0; xf < 10; ++xf)
@@ -1408,7 +1449,7 @@ int main() {
                     std::vector<uint16_t> want(M * K), o1(M * K), o2(M * K);
                     std::vector<float> ws(2 * M), s1v(2 * M), s2v(2 * M);
                     for (int64_t m = 0; m < M; ++m) ref_auto(x.data() + m * K, sa.data(), sm, K, want.data() + m * K, ws.data() + 2 * m);
-                    Rows c1{ M, K, &x, &sa, sm, &o1, &s1v }, c2{ M, K, &x, &sa, sm, &o2, &s2v };
+                    Rows c1{ M, K, &x, &sa, sm, &o1, &s1v, &fast_ieee }, c2{ M, K, &x, &sa, sm, &o2, &s2v, &fast_ftz };
                     rows_run(&c1);
                     under_ftz(rows_run, &c2);
                     for (int64_t m = 0; m < M; ++m) {
@@ -1424,8 +1465,9 @@ int main() {
                     }
                 }
     expect(row_bad == 0, "auto rows equal the formula, both arms", (double) row_bad);
-    expect(s1 > 0 && sg > 0 && sn > 0, "rows with s == 1, s > 1 and NaN all occur", 0);
-    std::printf("auto rows %ld: s == 1 %ld, s > 1 %ld, NaN %ld\n", rows, s1, sg, sn);
+    expect(s1 > 0 && sg > 0 && sn > 0 && fast_ieee > 0 && fast_ieee == fast_ftz,
+           "rows with s == 1 (including fast path), s > 1 and NaN all occur identically in both arms", (double) fast_ieee);
+    std::printf("auto rows %ld: s == 1 %ld (fast %ld), s > 1 %ld, NaN %ld\n", rows, s1, fast_ieee, sg, sn);
     return done("BF16_MATH");
 }
 '''
