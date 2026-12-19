@@ -58,10 +58,13 @@ not ROCm it runs `bin/nvcc --version` from the `CUDA_HOME` of
 and names it.
 
 A ROCm build copies `csrc/` to `build/hip_src` and runs hipify there. It
-does not change `csrc/`. Each ROCm module depends on its staged header
-closure. When a staged file changes, `setup.py` removes its stale hipify
-output and touches every source that includes it, because Ninja has no
-dependency file for ROCm objects.
+does not change `csrc/`. In the staged copy of the vendored `ngram.cu` only,
+`setup.py` replaces `std::min(n_runs, r + group)` in `build_tasks` with a
+`size_t` comparison, because hipify changes `std::min` to the `int`-only
+host `::min` of HIP, and it stops if that text does not occur exactly once.
+Each ROCm module depends on its staged header closure. When a staged file
+changes, `setup.py` removes its stale hipify output and touches every source
+that includes it, because Ninja has no dependency file for ROCm objects.
 
 Compiled objects get `-ffile-prefix-map` for the source tree (`/pqx-src`)
 and for the Python, `torch` and toolkit prefixes (`/pqx-dep-N`). The link

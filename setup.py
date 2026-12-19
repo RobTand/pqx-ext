@@ -6,7 +6,9 @@ CUDA: TORCH_CUDA_ARCH_LIST overrides the default list 8.0;8.6;8.9;9.0, plus 10.0
 from nvcc 12.9 (nvcc 12.8 cannot build sm_121a). OPTB_L2_EVICT_FIRST=1 selects cp.async with L2::evict_first in
 the Option B stage. ROCm: PYTORCH_ROCM_ARCH (default gfx1201;gfx1151; wave32 RDNA gfx10-gfx12 only), hipcc; the
 sources are staged in build/hip_src so hipify never writes into csrc/. Each ROCm module depends on its staged header
-closure, and a staged change touches every source that includes it, because Ninja has no ROCm depfile.
+closure, and a staged change touches every source that includes it, because Ninja has no ROCm depfile. Staging
+rewrites the size_t std::min of build_tasks in the vendored ngram.cu (hipify makes it HIP's int-only ::min) as a
+comparison, and refuses a source that does not hold it exactly once.
 PQX_FORCE_PORTABLE_BITOPS=1 (ROCm) selects the exact integer forms of csrc/pqx_compat.cuh in place of the AMD builtins.
 Host and device objects get -ffile-prefix-map for the source tree (/pqx-src) and the Python, torch and toolkit
 prefixes (/pqx-dep-N); the link drops run-time search paths into those prefixes (e.g. from the LDSHARED of a
@@ -20,7 +22,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -98,16 +99,37 @@ def hip_name(rel: Path) -> Path:
     return Path(parent) / (stem2 + ext)
 
 
-def stage_hip_sources(dst: Path, src: Path | None = None) -> set:
-    """Mirror src (default csrc/) into dst: write a file only when its bytes differ (unchanged files keep their
-    mtimes; written files get a current mtime so a revert is still newer than prior objects), and delete every other
-    file except the hipify output of an unchanged file. Returns the relative paths that were written or deleted."""
+def hip_stage_patches() -> dict:
+    """{path under csrc/: (old, new)}: rewrites of staged sources whose host std::min hipify would narrow to int."""
+    ngram = [s for s in M["sources"]["rocm"] if Path(s).name == "ngram.cu"]
+    if len(ngram) != 1:
+        raise SystemExit(f"pqx_ext: sources.rocm of manifest.json lists {len(ngram)} ngram.cu files, not one")
+    return {Path(ngram[0]).relative_to("csrc"): (b"size_t r1 = std::min(n_runs, r + group);",
+                                                  b"size_t r1 = n_runs < r + group ? n_runs : r + group;")}
+
+
+def stage_hip_sources(dst: Path, src: Path | None = None, *, require_patches: bool | None = None) -> set:
+    """Mirror src (default csrc/) into dst with the hip_stage_patches() rewrites: write a file only when its bytes
+    differ (unchanged files keep their mtimes; written files get a current mtime so a revert is still newer than prior
+    objects), and delete every other file except the hipify output of an unchanged file. Each old text must occur
+    once, and with require_patches (default: src is None) every target must exist. Returns the paths written or
+    deleted."""
+    require_patches = src is None if require_patches is None else require_patches
     src = src or ROOT / "csrc"
-    want = {p.relative_to(src) for p in src.rglob("*") if p.is_file()}
-    changed = {r for r in want if not (dst / r).is_file() or (dst / r).read_bytes() != (src / r).read_bytes()}
+    want, patches = {p.relative_to(src) for p in src.rglob("*") if p.is_file()}, hip_stage_patches()
+    missing = sorted(str(r) for r in set(patches) - want)
+    if require_patches and missing:
+        raise SystemExit(f"pqx_ext: ROCm staging patch target(s) missing from {src}: {', '.join(missing)}")
+    expected = {r: (src / r).read_bytes() for r in want}
+    for r in set(patches) & want:
+        (old, new), n = patches[r], expected[r].count(patches[r][0])
+        if n != 1:
+            raise SystemExit(f"pqx_ext: ROCm staging patch of {r}: {old.decode()!r} occurs {n} times, not once")
+        expected[r] = expected[r].replace(old, new)
+    changed = {r for r in want if not (dst / r).is_file() or (dst / r).read_bytes() != expected[r]}
     for r in changed:
         (dst / r).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src / r, dst / r)
+        (dst / r).write_bytes(expected[r])
     keep = want | {hip_name(r) for r in want - changed}
     gone = {p.relative_to(dst) for p in dst.rglob("*") if p.is_file()} - keep if dst.is_dir() else set()
     for r in gone:
