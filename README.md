@@ -205,6 +205,44 @@ start no kernel; the leaf layout, `ksplit`, `M <= 8` and (for the rescale)
   capture, a split call without `splitk_buf` is refused: give a buffer of
   this size, so the call allocates nothing.
 
+### Fused BF16 MoE activation and reduce
+
+Three helpers run the steps around the routed-expert GEMVs of a BF16 MoE
+layer. They run on CUDA and ROCm (ROCm: 32-lane waves only), check every
+tensor before a launch (device, dtype, shape, unit column stride, row stride,
+storage bounds, alignment, no lazy negation, and no overlap of a written
+tensor with any other operand), never synchronize and use no atomic
+operation. Each output is optional: an omitted output is allocated, but under
+graph capture an omitted output is refused by name, so a captured call
+allocates nothing. With zero rows they check the tensors and start no kernel.
+The kernels are in `csrc/pqx_moe_bf16_swiglu.cu`.
+
+- `pqx_moe_bf16_prep(x, topk_ids, topk_weights, g2l, local_E, Hi=0,
+  out_x16=None, out_sel=None, out_rw=None)` returns `(x16, sel, rw)`.
+  `x16 = float16(clamp(x, -65504, 65504))` (`(M, Hi)`, zero in columns
+  `[H, Hi)`; `Hi=0` takes `out_x16`, else `H` rounded up to 128).
+  `sel = g2l[id]` when `0 <= id < len(g2l)` and `0 <= g2l[id] < local_E`,
+  else `-1` (`int64`). `rw = float16(topk_weights)`.
+- `pqx_moe_swiglu_clamp(gate, up=None, layout="separate", limit=0.0,
+  slot_w=None, sel=None, down_suh=None, I_pad=0, out_dtype="", out=None)`
+  returns `out` (`(rows, I_pad)`, `float16` or `bfloat16`, zero in columns
+  `[I, I_pad)`). `layout` is `"separate"` (`gate` and `up` are `(rows, I)`),
+  `"concat"` (`gate` is `(rows, 2 I)` as `[gate | up]`) or `"interleave"`
+  (`gate` is `(rows, 2 I)` as `g0 u0 g1 u1 ...`). With `limit > 0`:
+  `g' = min(g, limit)` and `u' = clamp(u, -limit, limit)` before
+  `silu(g') * u'`, a NaN kept; `limit = 0` does not clamp. `slot_w` (`(rows,)`)
+  multiplies each row before the store. With `sel` (`(rows,)` local expert)
+  and `down_suh` (`(local_E, I_pad)` `float16`), each row is
+  `had128(v * down_suh[sel])` (the input of the down GEMV); a row whose
+  `sel` is out of range is zero.
+- `pqx_moe_weighted_reduce_bf16(expert_out, sel, rw=None, slot_map=None,
+  pre_weighted=False, scale=None, shared=None, H=0, out=None)` returns `out`
+  (`(M, H)` `bfloat16`): for each row, the `float32` sum in slot order
+  `0 .. topk - 1` of `rw[k] * expert_out[slot_map[k]]` over the slots with
+  `sel >= 0` (and `rw != 0` unless `pre_weighted`), then the `scale`
+  unscale of the fused BF16 helpers, then `+ shared`, with one rounding to
+  `bfloat16`. An active slot whose `expert_out` row is out of range gives NaN.
+
 ## Install from source
 
 Use Python >= 3.10, `setuptools>=77`, `wheel`, `ninja` and an installed
@@ -266,7 +304,9 @@ The fused BF16 decode helpers and stacked BF16 kernels were also added after
 that test. Host tests cover their guards and math, an `nvcc` compile with the
 `ptxas` and SASS gate covers their CUDA kernels, and a `hipcc` compile screen
 covers their ROCm kernels (`gfx1201`, `gfx1151`, zero scratch). No GPU run
-covers the stacked kernels yet.
+covers the stacked kernels yet. The same holds for the fused BF16 MoE
+activation and reduce: host tests, the `nvcc` gate and the `hipcc` screen
+only; no GPU run covers them yet.
 
 Other CUDA and ROCm targets, and the wheels from
 `.github/workflows/wheels.yml`, are built on demand. Validate them on the
@@ -279,7 +319,8 @@ wheels only when a dispatch sets `include_arm64`.
 the manifest, the sources, the license files, the sdist and the wheels.
 `tools/ptxas_gate.py` refuses a CUDA module with register spills, stack
 frames or local memory instructions. `tools/test_csrc_guards.py` compiles
-slices of `csrc/`, all of `csrc/pqx_bf16_fused.cuh` and `csrc/pqx_gemv_bf16_epilogue.cuh` with `g++` and tests
+slices of `csrc/`, all of `csrc/pqx_bf16_fused.cuh`, `csrc/pqx_gemv_bf16_epilogue.cuh` and
+`csrc/pqx_moe_bf16_swiglu.cuh` (with `tools/test_moe_bf16_swiglu.cpp`) with `g++` and tests
 the guards and the host forms of the math. `tools/test_pqx_compat_ref.cpp` tests
 the exact reference forms of `csrc/pqx_compat.cuh` on the host. `tools/test_packaging.py`
 tests the command parsing, the ROCm staging and the host-path flags of

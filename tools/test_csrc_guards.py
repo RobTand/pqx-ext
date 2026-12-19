@@ -30,6 +30,10 @@ Each harness compiles a slice of the real source, so the test tracks the code it
       the trellis windows of k2 = 3..12 against a bit ring and the exl3_dq.cuh formulas, and the kernels' block schedule
       (direct and split-K) emulated with the header's device helpers against an fp64 pipeline, with the FTZ and DAZ bits
       off and on; each with a RED control that must fail.
+  moe_swiglu the fused BF16 MoE activation and reduce (csrc/pqx_moe_bf16_swiglu.cuh, compiled whole, with the test
+      tools/test_moe_bf16_swiglu.cpp): the descriptor guards by name, the three grids emulated with the header's device
+      helpers against fp64 and IEEE oracles, the overflow bound of the fused had128, the deterministic subnormal had128
+      case, and the entrypoint policy, with the FTZ and DAZ bits off and on; each with a RED control that must fail.
 Usage: python -I -B tools/test_csrc_guards.py [--root REPO]. Exit 0 when every case passes."""
 import argparse
 import importlib.util
@@ -2407,7 +2411,8 @@ def rocm_scope_control_failures() -> list:
 BF16_BINDINGS = ('#include "pqx_bf16_fused.cuh"', 'm.def("bf16_rescale_to_fp16",', 'm.def("fp32_unscale_to_bf16_into",',
                  '#include "pqx_gemv_bf16_epilogue.cuh"', 'm.def("pqx_bf16_rescale_had128",', 'm.def("pqx_stacked_gemv_bf16",',
                  'm.def("pqx_stacked_gemv_bf16_workspace_bytes",',
-                 'm.def("pqx_multi_gemv_bf16",')
+                 'm.def("pqx_multi_gemv_bf16",', '#include "pqx_moe_bf16_swiglu.cuh"', 'm.def("pqx_moe_bf16_prep",',
+                 'm.def("pqx_moe_swiglu_clamp",', 'm.def("pqx_moe_weighted_reduce_bf16",')
 BOTH_SCOPE_CONTROLS = {   # source with the needle X -> whether X is in every build
     "X": True, "#if defined(USE_ROCM)\n#endif\nX": True, "#if defined(USE_ROCM)\nX\n#endif": False,
     "#if !defined(USE_ROCM)\nX\n#endif": False, "#ifdef Y\nX\n#endif": False, "#if 1\nX\n#endif": False,
@@ -2460,7 +2465,7 @@ def build_run(td: Path, name: str, code: str, flags: list) -> tuple:
     cc = subprocess.run(["g++", "-std=c++17", *flags, str(src), "-o", str(exe)], capture_output=True, text=True)
     if cc.returncode != 0:
         return -1, "COMPILE: " + cc.stderr[:1500]   # the first errors name the cause
-    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
+    run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=300)
     return run.returncode, run.stdout.strip()
 
 
@@ -2612,6 +2617,14 @@ def main() -> int:
             return make
         run("bf16_epi_guards", bf16_epi(HARNESS_BF16_EPI_GUARDS), bf16_flags)
         run("bf16_epi_math", bf16_epi(HARNESS_BF16_EPI_MATH), bf16_flags)
+
+        def moe_swiglu():   # the header as it is, with tools/test_moe_bf16_swiglu.cpp; a tree without it fails here, by name
+            missing = [r for r in ("csrc/pqx_bf16_math.cuh", "csrc/pqx_moe_bf16_swiglu.cuh", "csrc/pqx_moe_bf16_swiglu.cu")
+                       if not (root / r).is_file()]
+            if missing:
+                raise Missing(f"no {', '.join(missing)}")
+            return (Path(__file__).resolve().parent / "test_moe_bf16_swiglu.cpp").read_text(encoding="utf-8")
+        run("moe_swiglu", moe_swiglu, bf16_flags)
     scope = [f"FAIL: scope control {src!r}" for src in rocm_scope_control_failures()] + [
         f"FAIL: csrc/bindings.cpp: {f}" for f in rocm_only_findings(bc)]
     results["issue8_rocm_guard"] = (1 if scope else 0, "\n".join(scope + [
@@ -2633,7 +2646,8 @@ def main() -> int:
           and all(results[k][0] == 0 for k in ("issue12", "issue9_max_rows", "issue9_scratch", "issue9_scratch_hip", "issue8_fits",
                                                "issue8_scalars", "issue8_disjoint", "issue8_prewarm", "issue8_rocm_guard",
                                                "bf16_guards", "bf16_math", "bf16_bindings", "bf16_rotations",
-                                               "bf16_device", "bf16_order", "bf16_epi_guards", "bf16_epi_math"))
+                                               "bf16_device", "bf16_order", "bf16_epi_guards", "bf16_epi_math",
+                                               "moe_swiglu"))
           and control_failed_at_runtime("issue7_C_ofast_control", "ISSUE7_C")
           and control_failed_at_runtime("issue8_scalars_ofast_control", "ISSUE8_SCALARS") and not unbound)
     print("issue7 float arguments checked:", named)

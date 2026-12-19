@@ -2,7 +2,8 @@
 // The m.def lines of the vendored entrypoints are taken from exllamav3 v1.7.4 exllamav3_ext/bindings.cpp (MIT,
 // Copyright (c) 2025 Turboderp). This file is the root of the source closure that scripts/compute_closure.py
 // computes: each header below, and only these, brings kernel sources into the build (pqx_bf16_fused.cuh brings
-// pqx_bf16_fused.cu, the fused BF16 decode helpers; pqx_gemv_bf16_epilogue.cuh brings their stacked kernels). Option B
+// pqx_bf16_fused.cu, the fused BF16 decode helpers; pqx_gemv_bf16_epilogue.cuh brings their stacked kernels;
+// pqx_moe_bf16_swiglu.cuh brings the fused BF16 MoE activation and reduce). Option B
 // (OptionBMoePlan) and the extended rates (ExtRatesPlan) are the separate modules pqx_ext._optionb and pqx_ext._ext_rates.
 #include <torch/extension.h>
 #include <pybind11/pybind11.h>
@@ -24,6 +25,7 @@
 #include "quant/exl3_moe_coop.cuh"
 #include "pqx_bf16_fused.cuh"
 #include "pqx_gemv_bf16_epilogue.cuh"
+#include "pqx_moe_bf16_swiglu.cuh"
 #if defined(USE_ROCM)
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -456,6 +458,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pqx_stacked_gemv_bf16_workspace_bytes", &pqx_stacked_gemv_bf16_workspace_bytes,
           "pqx_stacked_gemv_bf16_workspace_bytes", py::arg("M"), py::arg("K"), py::arg("n_pads"), py::arg("k2s"),
           py::arg("device") = 0, py::arg("ksplit") = 0, py::arg("num_sms") = 0);
+
+    // Fused BF16 MoE activation and reduce (csrc/pqx_moe_bf16_swiglu.cu), on CUDA and ROCm
+    m.def("pqx_moe_bf16_prep", &pqx_moe_bf16_prep, "pqx_moe_bf16_prep", py::arg("x"), py::arg("topk_ids"),
+          py::arg("topk_weights"), py::arg("g2l"), py::arg("local_E"), py::arg("Hi") = 0, py::arg("out_x16") = c10::nullopt,
+          py::arg("out_sel") = c10::nullopt, py::arg("out_rw") = c10::nullopt);
+    m.def("pqx_moe_swiglu_clamp", &pqx_moe_swiglu_clamp, "pqx_moe_swiglu_clamp", py::arg("gate"), py::arg("up") = c10::nullopt,
+          py::arg("layout") = "separate", py::arg("limit") = 0.0, py::arg("slot_w") = c10::nullopt, py::arg("sel") = c10::nullopt,
+          py::arg("down_suh") = c10::nullopt, py::arg("I_pad") = 0, py::arg("out_dtype") = "", py::arg("out") = c10::nullopt);
+    m.def("pqx_moe_weighted_reduce_bf16", &pqx_moe_weighted_reduce_bf16, "pqx_moe_weighted_reduce_bf16",
+          py::arg("expert_out"), py::arg("sel"), py::arg("rw") = c10::nullopt, py::arg("slot_map") = c10::nullopt,
+          py::arg("pre_weighted") = false, py::arg("scale") = c10::nullopt, py::arg("shared") = c10::nullopt, py::arg("H") = 0,
+          py::arg("out") = c10::nullopt);
 
     // mul1_ring embeddings and the ngram embedding sidecar
     m.def("ngram_hash_cpu", &ngram_hash_cpu, "ngram_hash_cpu");

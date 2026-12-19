@@ -1,7 +1,7 @@
 {
  "compat_header": "csrc/pqx_compat.cuh",
  "files": {
-  "csrc/bindings.cpp": "69364972ee74dc297d0ec4b20fc07aea885795fd1499db32006fb9b808351e6d",
+  "csrc/bindings.cpp": "da7ab3d8c4c1df6060da7c13e019571b32eb968dfd4cdc3903832363e37cf1a8",
   "csrc/ext_rates/ext_rates_bind.cpp": "7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646",
   "csrc/ext_rates/ext_rates_dev.cuh": "4265c08cde6ede7aeec6a1df887cd02acd154da200fc3202aa9061c09e54ebb8",
   "csrc/ext_rates/ext_rates_host.cu": "d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729",
@@ -23,6 +23,8 @@
   "csrc/pqx_compat.cuh": "ef48ae11d93642430b59810ae2b845e6ef434614c11f29a0ec7b76c53ca7de49",
   "csrc/pqx_gemv_bf16_epilogue.cu": "0dd899a0dd79759d9de21853226675cd4a33c0f34964713a069e58fa840ca09e",
   "csrc/pqx_gemv_bf16_epilogue.cuh": "bd56dfc1eae63b1867a743c0f7cc691117d3242327616e82bd9cb734048d3c22",
+  "csrc/pqx_moe_bf16_swiglu.cu": "7a6052b4b58397ba174a679ae8bbcb3b7e95c8e67d83d4646fa53a803acf9c29",
+  "csrc/pqx_moe_bf16_swiglu.cuh": "f9bc9bec93a228114fe9154899a7fe619563d72b3c66b916d70b21a397dcbabf",
   "csrc/vendor/LICENSE": "27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff",
   "csrc/vendor/exllamav3_ext/arch.cuh": "02de42ead5036b863b088ff5eef1e2bc3ff00ef2a78c47b7e3c032641bb62b58",
   "csrc/vendor/exllamav3_ext/compat.cuh": "dd6038fa6eb8b28df56b184e358e5633421af76eeb40bad4abc522ce6ba54f57",
@@ -236,15 +238,16 @@
  "rocm_force_include": "csrc/vendor/exllamav3_ext/rocm/compat.h",
  "rocm_include_dir": "csrc/vendor/exllamav3_ext/rocm/include",
  "source_digests": {
-  "cuda": "80fa519c98c35d4a6ecf8f19964b5d3b020218f1a3c2ca54415862c1f4b89a58",
-  "rocm": "dfead8778763df437a9d00dbffcfd292f804deb23f485e2c7e22c9e531b79261",
-  "rocm-portable": "ccd45c142a1ae0e590fd401960b31b88a282e4eba21a2b752f0f50cdd3506925"
+  "cuda": "2e19ad73140fa9e29ab12b2ba2a6f71952918a7c955eff04896f25d8ec124a1b",
+  "rocm": "01ab7905e47550a2160ebae853ae76bbd0a2221a7e1659dbb5b0737b9f066e19",
+  "rocm-portable": "c3551cc22ce0d98b7517727aec66b8d811c5dd2171ad481bf5d935cf91ca5c11"
  },
  "sources": {
   "cuda": [
    "csrc/bindings.cpp",
    "csrc/pqx_bf16_fused.cu",
    "csrc/pqx_gemv_bf16_epilogue.cu",
+   "csrc/pqx_moe_bf16_swiglu.cu",
    "csrc/vendor/exllamav3_ext/cuda_drv.cpp",
    "csrc/vendor/exllamav3_ext/graph.cu",
    "csrc/vendor/exllamav3_ext/hgemm.cu",
@@ -386,6 +389,7 @@
    "csrc/bindings.cpp",
    "csrc/pqx_bf16_fused.cu",
    "csrc/pqx_gemv_bf16_epilogue.cu",
+   "csrc/pqx_moe_bf16_swiglu.cu",
    "csrc/vendor/exllamav3_ext/cuda_drv.cpp",
    "csrc/vendor/exllamav3_ext/graph.cu",
    "csrc/vendor/exllamav3_ext/hgemm.cu",
@@ -492,16 +496,16 @@
   ]
  },
  "stats": {
-  "cuda_headers": 73,
+  "cuda_headers": 74,
   "cuda_loc": 32182,
-  "cuda_tus": 126,
+  "cuda_tus": 127,
   "ext_rates_tus": 2,
   "instance_tus_selected": 106,
   "instance_tus_upstream": 115,
   "missing_includes": 0,
   "optionb_tus": 6,
-  "rocm_headers": 73,
-  "rocm_tus": 105,
+  "rocm_headers": 74,
+  "rocm_tus": 106,
   "so_bytes_estimate_by_instance_tus": 129405087,
   "so_bytes_upstream": 140392312,
   "upstream_cuda_tus": 209,

@@ -34,13 +34,18 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
                        constant and window extractor adapted from exllamav3 v1.7.4 exl3_gemv_fp32.cu and
                        ext_rates_dev.cuh): pqx_bf16_rescale_had128 and pqx_stacked_gemv_bf16 (direct and split-K),
                        bound from csrc/pqx_bf16_fused.cu, their torch-free guards and the split-K chooser.
+  csrc/pqx_moe_bf16_swiglu.cuh, csrc/pqx_moe_bf16_swiglu.cu
+                       the fused BF16 MoE activation and reduce of pqx_ext._C on CUDA and ROCm (MIT, new code on the
+                       scalar math of pqx_bf16_math.cuh; the had128 lane order follows exllamav3 v1.7.4
+                       exl3_gemv_fp32.cu): pqx_moe_bf16_prep, pqx_moe_swiglu_clamp and pqx_moe_weighted_reduce_bf16,
+                       their torch-free guards and host emulation.
   ROCm staging         csrc/vendor/ stays byte-identical to exllamav3 v1.7.4 on disk and in the sdist. A ROCm build
                        of setup.py rewrites one line of the staged copy of csrc/vendor/exllamav3_ext/ngram.cu in
                        build/hip_src/: std::min(n_runs, r + group) in build_tasks becomes a size_t comparison, so
                        hipify cannot narrow it to int. The build stops if that text does not occur exactly once.
 
 sha256  path
-69364972ee74dc297d0ec4b20fc07aea885795fd1499db32006fb9b808351e6d  csrc/bindings.cpp
+da7ab3d8c4c1df6060da7c13e019571b32eb968dfd4cdc3903832363e37cf1a8  csrc/bindings.cpp
 7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646  csrc/ext_rates/ext_rates_bind.cpp
 4265c08cde6ede7aeec6a1df887cd02acd154da200fc3202aa9061c09e54ebb8  csrc/ext_rates/ext_rates_dev.cuh
 d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729  csrc/ext_rates/ext_rates_host.cu
@@ -62,6 +67,8 @@ e0ba6c14301960ff7f85c903a3f3ea61db24ecc344283727798854260722045e  csrc/pqx_bf16_
 ef48ae11d93642430b59810ae2b845e6ef434614c11f29a0ec7b76c53ca7de49  csrc/pqx_compat.cuh
 0dd899a0dd79759d9de21853226675cd4a33c0f34964713a069e58fa840ca09e  csrc/pqx_gemv_bf16_epilogue.cu
 bd56dfc1eae63b1867a743c0f7cc691117d3242327616e82bd9cb734048d3c22  csrc/pqx_gemv_bf16_epilogue.cuh
+7a6052b4b58397ba174a679ae8bbcb3b7e95c8e67d83d4646fa53a803acf9c29  csrc/pqx_moe_bf16_swiglu.cu
+f9bc9bec93a228114fe9154899a7fe619563d72b3c66b916d70b21a397dcbabf  csrc/pqx_moe_bf16_swiglu.cuh
 27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff  csrc/vendor/LICENSE
 02de42ead5036b863b088ff5eef1e2bc3ff00ef2a78c47b7e3c032641bb62b58  csrc/vendor/exllamav3_ext/arch.cuh
 dd6038fa6eb8b28df56b184e358e5633421af76eeb40bad4abc522ce6ba54f57  csrc/vendor/exllamav3_ext/compat.cuh
