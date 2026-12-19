@@ -240,7 +240,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> pqx_moe_bf16_prep(
     moe_operand(g2l, who, "g2l", dev, 1, true, { at::kLong });
     const int64_t M = x.size(0), topk = topk_ids.size(1);
     p.H = moe_cols(x.size(1), who, "H (x.size(1))");
-    const int64_t hi = Hi > 0 ? Hi : out_x16 ? out_x16->size(-1) : pqx_moe_pad128(p.H);
+    TORCH_CHECK(Hi >= 0, who, ": Hi must be 0 (auto) or positive, got ", Hi);
+    if (Hi == 0 && out_x16)
+        TORCH_CHECK(out_x16->defined() && out_x16->dim() == 2, who, ": out_x16 must be a 2-D tensor");
+    const int64_t hi = Hi > 0 ? Hi : out_x16 ? out_x16->size(1) : pqx_moe_pad128(p.H);
     p.Hi = moe_cols(hi, who, "Hi");
     TORCH_CHECK(topk >= 1 && topk <= kPqxMoeMaxTopk, who, ": topk_ids must be (M, topk) with topk in [1, 32], got ", topk_ids.sizes());
     p.topk = static_cast<int32_t>(topk);
@@ -315,9 +318,14 @@ at::Tensor pqx_moe_swiglu_clamp(
     p.rows = rows;
     p.I = moe_cols(lay == kPqxMoeSeparate ? width : width / 2, who, "I");
     p.in_dtype = moe_dtype(gate.scalar_type());
+    TORCH_CHECK(I_pad >= 0, who, ": I_pad must be 0 (auto) or positive, got ", I_pad);
+    if (out)
+        TORCH_CHECK(out->defined() && out->dim() == 2, who, ": out must be a 2-D tensor");
+    if (down_suh)
+        TORCH_CHECK(down_suh->defined() && down_suh->dim() == 2, who, ": down_suh must be a 2-D tensor");
     const at::ScalarType od = !out_dtype.empty() ? (out_dtype == "bfloat16" ? at::kBFloat16 : at::kHalf)
                             : out ? out->scalar_type() : at::kHalf;
-    const int64_t ip = I_pad > 0 ? I_pad : out ? out->size(-1) : down_suh ? down_suh->size(-1) : pqx_moe_pad128(p.I);
+    const int64_t ip = I_pad > 0 ? I_pad : out ? out->size(1) : down_suh ? down_suh->size(1) : pqx_moe_pad128(p.I);
     p.I_pad = moe_cols(ip, who, "I_pad");
     const int64_t u_stride = up ? moe_operand(*up, who, "up", dev, 2, false, { gate.scalar_type() }) : g_stride;
     if (up)
@@ -338,6 +346,8 @@ at::Tensor pqx_moe_swiglu_clamp(
         moe_operand(*sel, who, "sel", dev, 1, true, { at::kLong });
         moe_shape_is(*sel, { rows }, who, "sel");
         moe_operand(*down_suh, who, "down_suh", dev, 2, true, { at::kHalf });
+        TORCH_CHECK(down_suh->size(0) >= 1 && down_suh->size(0) <= kPqxMoeMaxRows, who,
+                    ": down_suh must have local_E in [1, 2^24 - 1], got ", down_suh->sizes());
         TORCH_CHECK(down_suh->size(1) == ip, who, ": down_suh must be (local_E, I_pad) with I_pad ", ip, ", got ", down_suh->sizes());
         p.sel = static_cast<const int64_t*>(sel->data_ptr());
         p.down_suh = static_cast<const uint16_t*>(down_suh->data_ptr());
@@ -380,11 +390,15 @@ at::Tensor pqx_moe_weighted_reduce_bf16(
     moe_operand(sel, who, "sel", dev, 2, true, { at::kLong });
     const int64_t M = sel.size(0), topk = sel.size(1);
     TORCH_CHECK(topk >= 1 && topk <= kPqxMoeMaxTopk, who, ": sel must be (M, topk) with topk in [1, 32], got ", sel.sizes());
-    p.H = moe_cols(H > 0 ? H : out ? out->size(-1) : expert_out.size(1), who, "H");
+    TORCH_CHECK(H >= 0, who, ": H must be 0 (auto) or positive, got ", H);
+    if (H == 0 && out)
+        TORCH_CHECK(out->defined() && out->dim() == 2, who, ": out must be a 2-D tensor");
+    p.H = moe_cols(H > 0 ? H : out ? out->size(1) : expert_out.size(1), who, "H");
     TORCH_CHECK(expert_out.size(1) >= p.H, who, ": expert_out must have at least H = ", p.H, " columns, got ", expert_out.sizes());
     p.eo = expert_out.data_ptr();
     p.eo_dtype = moe_dtype(expert_out.scalar_type());
     p.eo_rows = expert_out.size(0);
+    p.eo_cols = expert_out.size(1);
     p.sel = static_cast<const int64_t*>(sel.data_ptr());
     p.pre_weighted = pre_weighted ? 1 : 0;
     p.bsz = M;

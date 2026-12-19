@@ -322,6 +322,8 @@ static bool had_elem_ok(float gf, double ref, double err, int32_t outd)
         return std::isinf(gf) && std::signbit(gf) == std::signbit(ref);
     if (std::isinf(gf))
         return (std::fabs(ref) + err >= ovf) && (std::signbit(gf) == std::signbit(ref));
+    if (std::fabs(ref) - err >= ovf)
+        return false;
     const double tol = err + half_ulp(std::fabs(ref) + err, outd);
     return std::fabs(static_cast<double>(gf) - ref) <= tol;
 }
@@ -345,7 +347,8 @@ static double had_derived_err(double sum_abs, double sum_suh)
 static void test_swiglu_grid(std::mt19937_64& rng)
 {
     long checks = 0, bad = 0, cases = 0, had_bitdiff = 0;
-    long r_had_nan = 0, r_had_nan_n = 0, r_had_inf = 0, r_had_inf_n = 0, r_subnorm_old = 0, r_subnorm_old_n = 0;
+    long r_had_nan = 0, r_had_nan_n = 0, r_had_inf = 0, r_had_inf_n = 0, r_had_ovf_fin = 0, r_had_ovf_fin_n = 0;
+    long r_subnorm_old = 0, r_subnorm_old_n = 0;
     const int32_t Is[] = { 1, 5, 128, 200, 384 };
     const int64_t rowss[] = { 0, 1, 3, 8, 33 };
     const float limits[] = { 0.0f, 7.0f, 10.0f };
@@ -560,14 +563,28 @@ static void test_swiglu_grid(std::mt19937_64& rng)
                     static_cast<double>(lim), ref0, static_cast<double>(gf0), std::fabs(static_cast<double>(gf0) - ref0),
                     err, old_err);
     }
-    // Explicit FP16/BF16 overflow-boundary control: ref=65506.37, err=0.04 (< 65520) must round to 65504 and reject +Inf.
+    // Explicit FP16 & BF16 overflow-boundary controls:
+    //   - below ovf (65506.37 +/- 0.04 < 65520 for f16; 3.390e38 +/- 1e35 < 3.39615e38 for bf16): accept max finite, reject Inf
+    //   - exact RNE overflow tie with err=0 (65520.0 for f16; 0x1.ffp+127 for bf16): accept Inf, REJECT finite max
     ++checks; bad += !had_elem_ok(65504.0f, 65506.37, 0.04, kPqxMoeF16);
     ++checks; bad += !had_elem_ok(from_bits(0x7C00u, kPqxMoeF16), 65520.0, 0.0, kPqxMoeF16);
-    ++r_had_inf_n;
+    ++checks; bad += !had_elem_ok(from_bits(0xFC00u, kPqxMoeF16), -65520.0, 0.0, kPqxMoeF16);
+    const double bf16_max = 3.3895313892515355e38;
+    const double bf16_ovf = bf16_max + half_ulp(bf16_max, kPqxMoeBF16);
+    ++checks; bad += !had_elem_ok(static_cast<float>(bf16_max), 3.390e38, 1.0e35, kPqxMoeBF16);
+    ++checks; bad += !had_elem_ok(from_bits(0x7F80u, kPqxMoeBF16), bf16_ovf, 0.0, kPqxMoeBF16);
+    ++checks; bad += !had_elem_ok(from_bits(0xFF80u, kPqxMoeBF16), -bf16_ovf, 0.0, kPqxMoeBF16);
     {
-        const bool irej = !had_elem_ok(from_bits(0x7C00u, kPqxMoeF16), 65506.37, 0.04, kPqxMoeF16);
-        r_had_inf += irej;
-        bad += !irej;
+        const bool rej_f16_inf = !had_elem_ok(from_bits(0x7C00u, kPqxMoeF16), 65506.37, 0.04, kPqxMoeF16);
+        const bool rej_bf16_inf = !had_elem_ok(from_bits(0x7F80u, kPqxMoeBF16), 3.390e38, 1.0e35, kPqxMoeBF16);
+        r_had_inf_n += 2; r_had_inf += rej_f16_inf + rej_bf16_inf; bad += (!rej_f16_inf) + (!rej_bf16_inf);
+        const bool rej_f16_fin = !had_elem_ok(65504.0f, 65520.0, 0.0, kPqxMoeF16);
+        const bool rej_f16_nfin = !had_elem_ok(-65504.0f, -65520.0, 0.0, kPqxMoeF16);
+        const bool rej_bf16_fin = !had_elem_ok(static_cast<float>(bf16_max), bf16_ovf, 0.0, kPqxMoeBF16);
+        const bool rej_bf16_nfin = !had_elem_ok(static_cast<float>(-bf16_max), -bf16_ovf, 0.0, kPqxMoeBF16);
+        r_had_ovf_fin_n += 4;
+        r_had_ovf_fin += rej_f16_fin + rej_f16_nfin + rej_bf16_fin + rej_bf16_nfin;
+        bad += (!rej_f16_fin) + (!rej_f16_nfin) + (!rej_bf16_fin) + (!rej_bf16_nfin);
     }
     if (g_ftz && had_bitdiff == 0) { std::printf("BAD ftz arm exercised zero had128 bit diffs\n"); ++bad; }
     std::printf("swiglu grid cases=%d (rows 0..33, I 1..384, separate/concat/interleave, f32/f16/bf16 in, f16/bf16 out, "
@@ -575,6 +592,7 @@ static void test_swiglu_grid(std::mt19937_64& rng)
                 static_cast<int>(cases), had_bitdiff);
     red("B had128 unexpected NaN rejected", r_had_nan, r_had_nan_n);
     red("B had128 unexpected Inf rejected", r_had_inf, r_had_inf_n);
+    red("B had128 finite rejected at exact RNE overflow tie", r_had_ovf_fin, r_had_ovf_fin_n);
     if (g_ftz) red("B had128 subnorm*128 exceeds old fixed 2^-118 floor", r_subnorm_old, r_subnorm_old_n);
     section("3_kernel_B_grid", checks, bad);
 }
@@ -593,7 +611,7 @@ static PqxMoeReduceParams reduce_params(ReduceCase& c, std::vector<uint16_t>& ou
 {
     PqxMoeReduceParams p{};
     p.eo = c.eo_dtype == kPqxMoeF32 ? static_cast<const void*>(c.eo32.data()) : static_cast<const void*>(c.eo16.data());
-    p.eo_dtype = c.eo_dtype; p.eo_stride = c.eo_stride; p.eo_rows = c.eo_rows;
+    p.eo_dtype = c.eo_dtype; p.eo_stride = c.eo_stride; p.eo_rows = c.eo_rows; p.eo_cols = c.H;
     p.slot_map = c.map_mode ? c.map.data() : nullptr;
     p.sel = sel;
     p.rw = c.pre && c.bsz % 2 ? nullptr : c.rw_dtype == kPqxMoeF32 ? static_cast<const void*>(c.rw32.data()) : static_cast<const void*>(c.rw16.data());
@@ -799,15 +817,15 @@ static void test_guards()
     using PA = PqxMoePrepParams;
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA&) {}, nullptr);
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.bsz = 0; p.x = nullptr; p.ids = nullptr; p.w = nullptr; p.x16 = nullptr; p.sel = nullptr; p.rw = nullptr; }, nullptr);
-    expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.bsz = -1; }, "bsz must be in [0, 2^24]");
-    expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.bsz = (1 << 24) + 1; }, "bsz must be in [0, 2^24]");
+    expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.bsz = -1; }, "bsz must be in [0, 2^24 - 1]");
+    expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.bsz = 1 << 24; }, "bsz must be in [0, 2^24 - 1]");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.H = 0; }, "H must be in [1, 2^20]");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.H = (1 << 20) + 1; }, "H must be in [1, 2^20]");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.Hi = 4000; }, "Hi must be a multiple of 128 in [H, 2^20]");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.Hi = 3968; }, "Hi must be a multiple of 128 in [H, 2^20]");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.topk = 0; }, "topk must be in [1, 32]");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.topk = 33; }, "topk must be in [1, 32]");
-    expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.global_E = 0; }, "global_E must be in [1, 2^24]");
+    expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.global_E = 0; }, "global_E must be in [1, 2^24 - 1]");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.local_E = 257; }, "local_E must be in [1, global_E]");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.x_dtype = kPqxMoeF32; }, "x_dtype must be bf16 or f16");
     expect(checks, bad, a, pqx_moe_bf16_prep_check, [](PA& p) { p.ids_dtype = kPqxMoeF32; }, "ids_dtype must be i32 or i64");
@@ -863,7 +881,8 @@ static void test_guards()
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.limit = ff(0x7FC00000u); }, "limit must be finite and >= 0");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.limit = ff(0x7F800000u); }, "limit must be finite and >= 0");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.limit = ff(0xFF800000u); }, "limit must be finite and >= 0");
-    expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.rows = -2; }, "rows must be in [0, 2^24]");
+    expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.rows = -2; }, "rows must be in [0, 2^24 - 1]");
+    expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.rows = 1 << 24; }, "rows must be in [0, 2^24 - 1]");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.I = 0; }, "I must be in [1, 2^20]");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.I_pad = 1500; }, "I_pad must be a multiple of 128 in [I, 2^20]");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.I_pad = 1408; }, "I_pad must be a multiple of 128 in [I, 2^20]");
@@ -882,7 +901,7 @@ static void test_guards()
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.sel = static_cast<const int64_t*>(fake(0x40000000)); }, "sel is given without down_suh");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.down_suh = static_cast<const uint16_t*>(fake(0x50000000)); p.local_E = 64; }, "sel is null");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.rows = 0; p.gate = p.up = nullptr; p.out = nullptr; p.down_suh = static_cast<const uint16_t*>(fake(0x50000000)); p.local_E = 64; }, nullptr);
-    expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.sel = static_cast<const int64_t*>(fake(0x40000000)); p.down_suh = static_cast<const uint16_t*>(fake(0x50000000)); }, "local_E must be in [1, 2^24] with down_suh");
+    expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.sel = static_cast<const int64_t*>(fake(0x40000000)); p.down_suh = static_cast<const uint16_t*>(fake(0x50000000)); }, "local_E must be in [1, 2^24 - 1] with down_suh");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.sel = static_cast<const int64_t*>(fake(0x40000000)); p.down_suh = static_cast<const uint16_t*>(fake(0x50000004)); p.local_E = 64; }, "down_suh must be 8 B aligned");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.out = const_cast<void*>(fake(0x20000004)); }, "out must be 8 B aligned");
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.gate = fake(0x10000001); }, "gate must be aligned to its dtype");
@@ -890,20 +909,31 @@ static void test_guards()
     expect(checks, bad, b, pqx_moe_swiglu_clamp_check, [](PB& p) { p.slot_w = fake(0x20000000 + 512); p.w_dtype = kPqxMoeF32; }, "out overlaps another operand");
 
     PqxMoeReduceParams c{};
-    c.eo = fake(0x10000000); c.eo_dtype = kPqxMoeF32; c.eo_stride = 4096; c.eo_rows = 256;
+    c.eo = fake(0x10000000); c.eo_dtype = kPqxMoeF32; c.eo_stride = 4096; c.eo_rows = 256; c.eo_cols = 4000;
     c.sel = static_cast<const int64_t*>(fake(0x20000000)); c.rw = fake(0x21000000); c.rw_dtype = kPqxMoeF16;
     c.out = const_cast<uint16_t*>(static_cast<const uint16_t*>(fake(0x30000000))); c.out_stride = 4000;
     c.bsz = 32; c.H = 4000; c.topk = 8;
     using PC = PqxMoeReduceParams;
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC&) {}, nullptr);
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.bsz = 0; p.eo = nullptr; p.sel = nullptr; p.rw = nullptr; p.out = nullptr; }, nullptr);
-    expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.bsz = (1 << 24) + 1; }, "bsz must be in [0, 2^24]");
+    expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.bsz = 1 << 24; }, "bsz must be in [0, 2^24 - 1]");
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.H = -4; }, "H must be in [1, 2^20]");
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.topk = 33; }, "topk must be in [1, 32]");
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.eo_dtype = kPqxMoeBF16; }, "eo_dtype must be f32 or f16");
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.eo_rows = 255; }, "eo_rows must be at least bsz * topk without slot_map");
-    expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.eo_rows = -1; }, "eo_rows must be in [0, 2^29]");
+    expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.eo_rows = -1; }, "eo_rows must be in [0, (2^24 - 1) * 32]");
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.eo_stride = 3999; }, "eo_stride must be in [H, 2^31]");
+    expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.eo_cols = 3999; }, "eo_cols must be in [H, eo_stride]");
+    expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.eo_cols = 4097; }, "eo_cols must be in [H, eo_stride]");
+    // Trailing-column overlap rejection: FP16 eo (1, 2) with H=1, out aliases eo[:, 1:]
+    {
+        PC pt{};
+        pt.eo = fake(0x50000000); pt.eo_dtype = kPqxMoeF16; pt.eo_stride = 2; pt.eo_rows = 1; pt.eo_cols = 2;
+        pt.sel = static_cast<const int64_t*>(fake(0x51000000)); pt.pre_weighted = 1;
+        pt.out = const_cast<uint16_t*>(static_cast<const uint16_t*>(fake(0x50000002))); pt.out_stride = 1;
+        pt.bsz = 1; pt.H = 1; pt.topk = 1;
+        expect(checks, bad, pt, pqx_moe_weighted_reduce_bf16_check, [](PC&) {}, "out overlaps another operand");
+    }
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.pre_weighted = 2; }, "pre_weighted must be 0 or 1");
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.rw = nullptr; }, "rw is required unless pre_weighted");
     expect(checks, bad, c, pqx_moe_weighted_reduce_bf16_check, [](PC& p) { p.rw = nullptr; p.pre_weighted = 1; }, nullptr);

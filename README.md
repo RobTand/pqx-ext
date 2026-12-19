@@ -225,8 +225,9 @@ The kernels are in `csrc/pqx_moe_bf16_swiglu.cu`.
   else `-1` (`int64`). `rw = float16(topk_weights)`.
 - `pqx_moe_swiglu_clamp(gate, up=None, layout="separate", limit=0.0,
   slot_w=None, sel=None, down_suh=None, I_pad=0, out_dtype="", out=None)`
-  returns `out` (`(rows, I_pad)`, `float16` or `bfloat16`, zero in columns
-  `[I, I_pad)`). `layout` is `"separate"` (`gate` and `up` are `(rows, I)`),
+  returns `out` (`(rows, I_pad)`, `float16` or `bfloat16`). Columns
+  `[I, I_pad)` are zero-padded before the store (and before the optional
+  fused Hadamard rotation). `layout` is `"separate"` (`gate` and `up` are `(rows, I)`),
   `"concat"` (`gate` is `(rows, 2 I)` as `[gate | up]`) or `"interleave"`
   (`gate` is `(rows, 2 I)` as `g0 u0 g1 u1 ...`). With `limit > 0`:
   `g' = min(g, limit)` and `u' = clamp(u, -limit, limit)` before

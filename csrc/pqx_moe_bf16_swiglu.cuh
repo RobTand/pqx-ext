@@ -37,7 +37,7 @@
 constexpr int kPqxMoeThreads = 256;               // 8 warps of 32 lanes
 constexpr int kPqxMoeMaxTopk = 32;
 constexpr int32_t kPqxMoeMaxCols = 1 << 20;       // H, Hi, I, I_pad
-constexpr int64_t kPqxMoeMaxRows = 1 << 24;       // bsz, rows of B, rows of expert_out
+constexpr int64_t kPqxMoeMaxRows = (1 << 24) - 1; // bsz, rows of B, rows of expert_out (grid.x * 256 <= UINT32_MAX)
 constexpr int64_t kPqxMoeMaxStride = INT64_C(1) << 31;
 
 enum PqxMoeDtype : int32_t { kPqxMoeF32 = 0, kPqxMoeF16 = 1, kPqxMoeBF16 = 2, kPqxMoeI32 = 3, kPqxMoeI64 = 4 };
@@ -70,7 +70,7 @@ struct PqxMoeSwigluParams
 
 struct PqxMoeReduceParams
 {
-    const void* eo; int32_t eo_dtype; int64_t eo_stride; int64_t eo_rows;  // (eo_rows, >= H) f32 | f16
+    const void* eo; int32_t eo_dtype; int64_t eo_stride; int64_t eo_rows; int64_t eo_cols;  // (eo_rows, eo_cols >= H) f32 | f16
     const int64_t* slot_map;                                // nullable (bsz * topk,) expert_out row of each slot
     const int64_t* sel;                                     // (bsz, topk) local expert or -1, contiguous
     const void* rw; int32_t rw_dtype; int32_t pre_weighted; // (bsz, topk) f16 | f32, contiguous; nullable if pre
@@ -128,11 +128,11 @@ static inline int64_t pqx_moe_esize(int32_t dtype)
 
 static inline const char* pqx_moe_bf16_prep_check(const PqxMoePrepParams& p)
 {
-    if (p.bsz < 0 || p.bsz > kPqxMoeMaxRows) return "bsz must be in [0, 2^24]";
+    if (p.bsz < 0 || p.bsz > kPqxMoeMaxRows) return "bsz must be in [0, 2^24 - 1]";
     if (p.H <= 0 || p.H > kPqxMoeMaxCols) return "H must be in [1, 2^20]";
     if (p.Hi < p.H || p.Hi % 128 != 0 || p.Hi > kPqxMoeMaxCols) return "Hi must be a multiple of 128 in [H, 2^20]";
     if (p.topk < 1 || p.topk > kPqxMoeMaxTopk) return "topk must be in [1, 32]";
-    if (p.global_E <= 0 || p.global_E > kPqxMoeMaxRows) return "global_E must be in [1, 2^24]";
+    if (p.global_E <= 0 || p.global_E > kPqxMoeMaxRows) return "global_E must be in [1, 2^24 - 1]";
     if (p.local_E <= 0 || p.local_E > p.global_E) return "local_E must be in [1, global_E]";
     if (p.x_dtype != kPqxMoeBF16 && p.x_dtype != kPqxMoeF16) return "x_dtype must be bf16 or f16";
     if (p.ids_dtype != kPqxMoeI32 && p.ids_dtype != kPqxMoeI64) return "ids_dtype must be i32 or i64";
@@ -195,7 +195,7 @@ static inline const char* pqx_moe_swiglu_set_input(PqxMoeSwigluParams& p, int32_
 
 static inline const char* pqx_moe_swiglu_clamp_check(const PqxMoeSwigluParams& p)
 {
-    if (p.rows < 0 || p.rows > kPqxMoeMaxRows) return "rows must be in [0, 2^24]";
+    if (p.rows < 0 || p.rows > kPqxMoeMaxRows) return "rows must be in [0, 2^24 - 1]";
     if (p.I <= 0 || p.I > kPqxMoeMaxCols) return "I must be in [1, 2^20]";
     if (p.I_pad < p.I || p.I_pad % 128 != 0 || p.I_pad > kPqxMoeMaxCols) return "I_pad must be a multiple of 128 in [I, 2^20]";
     if (p.in_dtype != kPqxMoeF32 && p.in_dtype != kPqxMoeF16 && p.in_dtype != kPqxMoeBF16) return "in_dtype must be f32, f16 or bf16";
@@ -217,7 +217,7 @@ static inline const char* pqx_moe_swiglu_clamp_check(const PqxMoeSwigluParams& p
         return "out_stride must be a multiple of 4 in [I_pad, 2^31]";
     const bool had = p.down_suh != nullptr;
     if (!had && p.sel != nullptr) return "sel is given without down_suh";
-    if (had && (p.local_E <= 0 || p.local_E > kPqxMoeMaxRows)) return "local_E must be in [1, 2^24] with down_suh";
+    if (had && (p.local_E <= 0 || p.local_E > kPqxMoeMaxRows)) return "local_E must be in [1, 2^24 - 1] with down_suh";
     const int64_t ie = pqx_moe_esize(p.in_dtype), we = pqx_moe_esize(p.w_dtype);
     const int64_t span = static_cast<int64_t>(p.I - 1) * p.es + 1;
     PqxMoeSpan w[1], r[5];
@@ -240,13 +240,14 @@ static inline const char* pqx_moe_swiglu_clamp_check(const PqxMoeSwigluParams& p
 
 static inline const char* pqx_moe_weighted_reduce_bf16_check(const PqxMoeReduceParams& p)
 {
-    if (p.bsz < 0 || p.bsz > kPqxMoeMaxRows) return "bsz must be in [0, 2^24]";
+    if (p.bsz < 0 || p.bsz > kPqxMoeMaxRows) return "bsz must be in [0, 2^24 - 1]";
     if (p.H <= 0 || p.H > kPqxMoeMaxCols) return "H must be in [1, 2^20]";
     if (p.topk < 1 || p.topk > kPqxMoeMaxTopk) return "topk must be in [1, 32]";
     if (p.eo_dtype != kPqxMoeF32 && p.eo_dtype != kPqxMoeF16) return "eo_dtype must be f32 or f16";
-    if (p.eo_rows < 0 || p.eo_rows > kPqxMoeMaxRows * kPqxMoeMaxTopk) return "eo_rows must be in [0, 2^29]";
+    if (p.eo_rows < 0 || p.eo_rows > kPqxMoeMaxRows * kPqxMoeMaxTopk) return "eo_rows must be in [0, (2^24 - 1) * 32]";
     if (p.slot_map == nullptr && p.eo_rows < p.bsz * p.topk) return "eo_rows must be at least bsz * topk without slot_map";
     if (p.eo_stride < p.H || p.eo_stride > kPqxMoeMaxStride) return "eo_stride must be in [H, 2^31]";
+    if (p.eo_cols < p.H || p.eo_cols > p.eo_stride) return "eo_cols must be in [H, eo_stride]";
     if (p.pre_weighted != 0 && p.pre_weighted != 1) return "pre_weighted must be 0 or 1";
     if (!p.pre_weighted && p.rw == nullptr && p.bsz > 0) return "rw is required unless pre_weighted";
     if (p.rw != nullptr && p.rw_dtype != kPqxMoeF16 && p.rw_dtype != kPqxMoeF32) return "rw_dtype must be f16 or f32";
@@ -258,7 +259,7 @@ static inline const char* pqx_moe_weighted_reduce_bf16_check(const PqxMoeReduceP
     PqxMoeSpan w[1], r[6];
     const char* e = nullptr;
     if ((e = pqx_moe_span(w[0], p.out, p.bsz, p.out_stride, p.H, 2, 2, "out is null", "out must be 2 B aligned", "out overlaps another operand")) ||
-        (e = pqx_moe_span(r[0], p.eo, p.bsz ? p.eo_rows : 0, p.eo_stride, p.H, ee, ee, "eo is null", "eo must be aligned to its dtype", "eo")) ||
+        (e = pqx_moe_span(r[0], p.eo, p.bsz ? p.eo_rows : 0, p.eo_stride, p.eo_cols, ee, ee, "eo is null", "eo must be aligned to its dtype", "eo")) ||
         (e = pqx_moe_span(r[1], p.slot_map, p.slot_map ? slots : 0, 1, 1, 8, 8, "slot_map is null", "slot_map must be 8 B aligned", "slot_map")) ||
         (e = pqx_moe_span(r[2], p.sel, slots, 1, 1, 8, 8, "sel is null", "sel must be 8 B aligned", "sel")) ||
         (e = pqx_moe_span(r[3], p.rw, p.rw ? slots : 0, 1, 1, re, re, "rw is null", "rw must be aligned to its dtype", "rw")) ||
