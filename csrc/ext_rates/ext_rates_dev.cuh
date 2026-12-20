@@ -4,17 +4,17 @@
 // Device code of the extended mul1 half rates K = KA + 0.5, KA in 4..6 (and 1..3 for reconstruct).
 //
 // Adapted from exllamav3 v1.7.4 (MIT, Copyright (c) 2025 Turboderp):
-//   quant/exl3_dq.cuh            dq8_half and the 3-word K = 5..7 extractors -> xr_lane_meta, xr_extract8
+//   quant/exl3_dq.cuh            dq8_half and the 3-word extractors          -> csrc/trellis_ring.cuh
 //   quant/codebook.cuh           mul1 multiplier and affine constants        -> xr_centered, K_INV, K_BIAS
 //   quant/exl3_moe_coop_kernel.cuh, quant/hadamard_inner.cuh  had128         -> xr_had128
 //   quant/exl3_moe_coop_dp4a.cu  4 tiles per warp, double-buffered staging   -> xr_gemv_kernel
 //   quant/reconstruct.cu         one tile per warp                           -> xr_recon_kernel
 // Why upstream cannot be called for KA >= 4: a tile has 36, 44 or 52 words, more than the 5-bit
 // word-index fields of DqLaneMeta<KA, true> hold, and four windows span 18 + 3 * KA = 33 or 36 bits
-// at KA = 5 or 6, more than one funnel shift returns. xr_extract8 takes three words and two funnel
-// shifts for all eight windows (20 + 7 * KA <= 62 bits) with 6-bit index fields.
+// at KA = 5 or 6, more than one funnel shift returns. pqx_ring_extract8 (csrc/trellis_ring.cuh) takes three
+// words and two funnel shifts for all eight windows (20 + 7 * KA <= 62 bits) with 6-bit index fields.
 
-#include "pqx_compat.cuh"
+#include "trellis_ring.cuh"
 
 namespace ext_rates {
 
@@ -51,47 +51,6 @@ struct XrParams
 };
 
 template <int KA> constexpr int XR_TWORDS = 4 * (2 * KA + 1);    // uint32 words of one tile
-
-// Lane constant: idx0 | idx1 << 6 | idx2 << 12 | shift << 18 (ext_rates.lane_meta is the model)
-template <int KA>
-__device__ __forceinline__ uint32_t xr_lane_meta(int lane_id)
-{
-    constexpr int bits2 = 2 * KA + 1;
-    constexpr int words = 4 * bits2;
-    static_assert(KA >= 1 && KA <= 6 && 7 * KA + 4 + 16 <= 64 && words <= 64, "eight windows in 64 bits");
-    const int e7 = (4 * lane_id + 132) * bits2;     // end bit of window 7, plus one tile for the wrap
-    const uint32_t idx2 = (uint32_t) (((e7 - 1) >> 5) - words);
-    const uint32_t idx1 = idx2 ? idx2 - 1u : (uint32_t) (words - 1);
-    const uint32_t idx0 = idx1 ? idx1 - 1u : (uint32_t) (words - 1);
-    return idx0 | (idx1 << 6) | (idx2 << 12) | ((uint32_t) ((-e7) & 31) << 18);
-}
-
-// Window J of 8: its end is O bits before the end of window 7 (odd positions carry KA + 1 bits)
-template <int KA, int J>
-__device__ __forceinline__ uint32_t xr_win(uint32_t lo, uint32_t mid)
-{
-    constexpr int O = (7 - J) * KA + (8 - J) / 2;
-    if constexpr (O + 16 <= 32) return (lo >> O) & 0xffffu;
-    else if constexpr (O >= 32) return (mid >> (O - 32)) & 0xffffu;
-    else return xr_fsr(lo, mid, O) & 0xffffu;
-}
-
-template <int KA>
-__device__ __forceinline__ void xr_extract8(const uint32_t* tile, uint32_t p0,
-    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3,
-    uint32_t& w4, uint32_t& w5, uint32_t& w6, uint32_t& w7)
-{
-    const uint32_t u0 = tile[p0 & 63u];
-    const uint32_t u1 = tile[(p0 >> 6) & 63u];
-    const uint32_t u2 = tile[(p0 >> 12) & 63u];
-    const uint32_t sh = p0 >> 18;
-    const uint32_t lo = xr_fsr(u2, u1, sh);         // the 32 ring bits that end at window 7
-    const uint32_t mid = xr_fsr(u1, u0, sh);        // the 32 bits before them
-    w0 = xr_win<KA, 0>(lo, mid); w1 = xr_win<KA, 1>(lo, mid);
-    w2 = xr_win<KA, 2>(lo, mid); w3 = xr_win<KA, 3>(lo, mid);
-    w4 = xr_win<KA, 4>(lo, mid); w5 = xr_win<KA, 5>(lo, mid);
-    w6 = xr_win<KA, 6>(lo, mid); w7 = xr_win<KA, 7>(lo, mid);
-}
 
 // Byte sum s in 0..1020 of the mul1 product; the weight is K_INV * (s - 510) + K_RESID
 __device__ __forceinline__ uint32_t xr_bsum(uint32_t w, uint32_t add) { return xr_bytesum_add(w * MUL1_M, add); }
@@ -237,10 +196,10 @@ template <int KA, int ROWS>
 __device__ __forceinline__ void xr_gemv_run(const uint32_t* tile, uint32_t meta, const float* ak, size_t a_stride,
                                             int r, float (&acc)[2 * ROWS])
 {
-    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    xr_extract8<KA>(tile, meta, w0, w1, w2, w3, w4, w5, w6, w7);
-    const float f0 = xr_centered(w0), f1 = xr_centered(w1), f2 = xr_centered(w2), f3 = xr_centered(w3);
-    const float f4 = xr_centered(w4), f5 = xr_centered(w5), f6 = xr_centered(w6), f7 = xr_centered(w7);
+    uint32_t w[8];
+    pqx_ring_extract8<2 * KA + 1>(tile, meta, w);
+    const float f0 = xr_centered(w[0]), f1 = xr_centered(w[1]), f2 = xr_centered(w[2]), f3 = xr_centered(w[3]);
+    const float f4 = xr_centered(w[4]), f5 = xr_centered(w[5]), f6 = xr_centered(w[6]), f7 = xr_centered(w[7]);
     #pragma unroll
     for (int q = 0; q < ROWS; ++q)
     {
@@ -280,8 +239,8 @@ void xr_gemv_kernel(XrParams p)
     const uint32_t* bp = p.trellis + (size_t) ks0 * slice_stride + (size_t) (group * 4) * TWORDS + lane * 4;
     uint32_t* stage = s_stage[warp];
     const int lid0 = (lane & 7) << 2;
-    const uint32_t m0 = xr_lane_meta<KA>(lid0 | 0), m1 = xr_lane_meta<KA>(lid0 | 1);
-    const uint32_t m2 = xr_lane_meta<KA>(lid0 | 2), m3 = xr_lane_meta<KA>(lid0 | 3);
+    const uint32_t m0 = pqx_ring_lane_meta(2 * KA + 1, lid0 | 0), m1 = pqx_ring_lane_meta(2 * KA + 1, lid0 | 1);
+    const uint32_t m2 = pqx_ring_lane_meta(2 * KA + 1, lid0 | 2), m3 = pqx_ring_lane_meta(2 * KA + 1, lid0 | 3);
     const int tile_off = (lane >> 3) * TWORDS;
     const float* a = p.xh + (size_t) row0 * p.in_pad;
 
@@ -386,7 +345,7 @@ void xr_mma_kernel(XrParams p)
     const size_t slice_stride = (size_t) p.tiles_n * TWORDS;
     const uint32_t* bp = p.trellis + (size_t) ks0 * slice_stride + (size_t) tn * TWORDS + lane * 4;
     uint32_t* stage = s_stage[warp];
-    const uint32_t meta = xr_lane_meta<KA>(lane);
+    const uint32_t meta = pqx_ring_lane_meta(2 * KA + 1, lane);
     const int g = lane >> 2;                        // output row g and g + 8, weight column g
     const int tid = lane & 3;                       // k rows 2 tid .. 2 tid + 1 (+ 8)
     const uint32_t* a_lo = (const uint32_t*) (p.xh16 + (size_t) g * p.in_pad) + tid;
@@ -414,12 +373,12 @@ void xr_mma_kernel(XrParams p)
                 xr_cp_wait<0>();
             }
             __syncwarp();
-            uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-            xr_extract8<KA>(stage + cur * TWORDS, meta, w0, w1, w2, w3, w4, w5, w6, w7);
+            uint32_t w[8];
+            pqx_ring_extract8<2 * KA + 1>(stage + cur * TWORDS, meta, w);
             const int ko = ks << 3;                 // fp16 pairs per k slice
             const uint32_t a0 = a_lo[ko], a1 = a_hi[ko], a2 = a_lo[ko + 4], a3 = a_hi[ko + 4];
-            xr_mma16816(a0, a1, a2, a3, xr_raw_h2(w0, w1), xr_raw_h2(w2, w3), c0, c1, c2, c3);
-            xr_mma16816(a0, a1, a2, a3, xr_raw_h2(w4, w5), xr_raw_h2(w6, w7), c4, c5, c6, c7);
+            xr_mma16816(a0, a1, a2, a3, xr_raw_h2(w[0], w[1]), xr_raw_h2(w[2], w[3]), c0, c1, c2, c3);
+            xr_mma16816(a0, a1, a2, a3, xr_raw_h2(w[4], w[5]), xr_raw_h2(w[6], w[7]), c4, c5, c6, c7);
             __syncwarp();
             cur = nxt;
         }
@@ -532,15 +491,15 @@ void xr_recon_kernel(XrParams p)
         ((uint4*) s_packed[warp])[lane] = ((const uint4*) (p.trellis + tile * TWORDS))[lane];
     __syncthreads();
 
-    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
-    xr_extract8<KA>(s_packed[warp], xr_lane_meta<KA>(lane), w0, w1, w2, w3, w4, w5, w6, w7);
+    uint32_t w[8];
+    pqx_ring_extract8<2 * KA + 1>(s_packed[warp], pqx_ring_lane_meta(2 * KA + 1, lane), w);
     const int kr = (lane & 3) * 2;
     const int nc = lane >> 2;
     uint16_t* t = s_tile[warp];
-    xr_put(p, s_lut, t, kr + 0, nc, w0);     xr_put(p, s_lut, t, kr + 1, nc, w1);
-    xr_put(p, s_lut, t, kr + 8, nc, w2);     xr_put(p, s_lut, t, kr + 9, nc, w3);
-    xr_put(p, s_lut, t, kr + 0, nc + 8, w4); xr_put(p, s_lut, t, kr + 1, nc + 8, w5);
-    xr_put(p, s_lut, t, kr + 8, nc + 8, w6); xr_put(p, s_lut, t, kr + 9, nc + 8, w7);
+    xr_put(p, s_lut, t, kr + 0, nc, w[0]);     xr_put(p, s_lut, t, kr + 1, nc, w[1]);
+    xr_put(p, s_lut, t, kr + 8, nc, w[2]);     xr_put(p, s_lut, t, kr + 9, nc, w[3]);
+    xr_put(p, s_lut, t, kr + 0, nc + 8, w[4]); xr_put(p, s_lut, t, kr + 1, nc + 8, w[5]);
+    xr_put(p, s_lut, t, kr + 8, nc + 8, w[6]); xr_put(p, s_lut, t, kr + 9, nc + 8, w[7]);
     __syncwarp();
 
     // A stored tile row is 16 elements: one 16 B vector (1 B elements) or two (2 B elements)

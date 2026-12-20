@@ -340,9 +340,10 @@ def _():
     eh, ec = read("csrc/pqx_gemv_bf16_epilogue.cuh"), read("csrc/pqx_gemv_bf16_epilogue.cu")
     for guard in ("// ---- bf16 epilogue guards", "// ---- end of bf16 epilogue guards", "kPqxEpiMagicU = 0x4B000000u",
                   "kPqxEpiMagicF = 8389118.0f", '#include "pqx_bf16_math.cuh"', "pqx_epi_choose_ksplit(", "pqx_epi_workspace_bytes(",
-                  "ksplit must be in [1, 16] and at most K / 16", "a written buffer overlaps an input", "return pqx_fshr(lo, hi, n);",
-                  "return pqx_bytesum_add(a, c);"):
+                  "ksplit must be in [1, 16] and at most K / 16", "a written buffer overlaps an input", '#include "trellis_ring.cuh"'):
         assert guard in eh, f"pqx_gemv_bf16_epilogue.cuh missing: {guard}"
+    rh = read("csrc/trellis_ring.cuh")
+    assert "return pqx_fshr(lo, hi, n);" in rh and "return pqx_bytesum_add(a, c);" in rh, "trellis_ring.cuh: compat forms"
     assert ec.count("pqx_epi_finish<ROWS>(d, L, g - L.group_begin, row0, s_y);") == 2, "one epilogue for the direct and reduce kernels"
     assert ec.count("cudaPeekAtLastError()") == 3 and "row0 + q < d.M" in ec, "launch checks and the split-K row mask"
     for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "atomicAdd", "cudaGetLastError"):

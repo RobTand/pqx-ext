@@ -17,8 +17,8 @@
 //   out[col_offset + n] = pqx_bf16_unscale_one(v[n], scale given, first, second, bias given, bias[n]),  n < width
 // The "auto" scale of a row is (1, 1) without the suh_abs pass when pqx_bf16_auto_is_unit_scale holds.
 // The mul1 constants, the lane constant and the 3-word window extractor are adapted from exllamav3 v1.7.4 (MIT,
-// Copyright (c) 2025 Turboderp) through csrc/ext_rates/ext_rates_dev.cuh (xr_lane_meta, xr_win, xr_extract8),
-// generalized from the half rates to every k2 = 3..12. The weight decode uses the MAGIC_U / MAGIC_F form of
+// Copyright (c) 2025 Turboderp) through csrc/trellis_ring.cuh (pqx_ring_lane_meta, pqx_ring_extract8), which is
+// generalized to every k2 = 3..16. The weight decode uses the MAGIC_U / MAGIC_F form of
 // exllamav3_ext/quant/exl3_gemv_fp32.cu (no integer-to-float conversion).
 // Three parts: the host guards (torch-free, always), the entrypoint declarations (torch), and the device helpers
 // (device code, and host code with -DPQX_BF16_HOST_TEST -DPQX_COMPAT_HOST_TEST in tools/test_csrc_guards.py).
@@ -301,6 +301,7 @@ int64_t pqx_stacked_gemv_bf16_workspace_bytes(
 // ---- bf16 epilogue device helpers: device code, and host code in the test
 #if defined(__CUDACC__) || defined(__HIP__) || defined(__HIPCC__) || defined(PQX_BF16_HOST_TEST)
 #include "pqx_bf16_math.cuh"
+#include "trellis_ring.cuh"
 
 #if defined(PQX_BF16_HOST_TEST)
     #define PQX_EPI_FMA(a, b, c) __builtin_fmaf(a, b, c)
@@ -312,24 +313,6 @@ int64_t pqx_stacked_gemv_bf16_workspace_bytes(
     #define PQX_EPI_NO_UNROLL _Pragma("unroll 1")
 #endif
 
-PQX_BF16_FN uint32_t pqx_epi_fshr(uint32_t lo, uint32_t hi, uint32_t n)
-{
-#if defined(PQX_BF16_HOST_TEST)
-    return pqx_fshr_ref(lo, hi, n);
-#else
-    return pqx_fshr(lo, hi, n);
-#endif
-}
-
-PQX_BF16_FN uint32_t pqx_epi_bytesum_add(uint32_t a, uint32_t c)
-{
-#if defined(PQX_BF16_HOST_TEST)
-    return pqx_bytesum_add_ref(a, c);
-#else
-    return pqx_bytesum_add(a, c);
-#endif
-}
-
 // x16 of one column by the mode; unit: the "auto" scale is (1, 1), where (x / 1) / 1 == x exactly
 PQX_BF16_FN uint16_t pqx_epi_to_f16(uint16_t x, int mode, bool unit, float first, float second)
 {
@@ -340,53 +323,12 @@ PQX_BF16_FN uint16_t pqx_epi_to_f16(uint16_t x, int mode, bool unit, float first
     return pqx_bf16_rescale_one(x, first, second);
 }
 
-// mul1 trellis tile: 16 x 16 weights in 4 * k2 uint32 words (tile_u16 = 8 * k2). The weight at position t has the 16-bit
-// window that ends at ring bit ((t + 1) * k2) >> 1 of a 128 * k2-bit ring, read most significant bit first. Lane L of a
-// tile holds positions 8L .. 8L + 7, which map to (k, n) = (2r, c), (2r + 1, c), (2r + 8, c), (2r + 9, c), then the same
-// k rows at column c + 8, with c = L >> 2 and r = L & 3 (the m16n8k16 B-fragment order of exl3_gemv_fp32.cu).
-
-// idx0 | idx1 << 6 | idx2 << 12 | shift << 18: the three words around the end of window 7 of lane L
-PQX_BF16_FN uint32_t pqx_epi_lane_meta(int k2, int lane)
-{
-    const int words = 4 * k2;
-    const int e7 = (4 * lane + 4 + 128) * k2;                   // end bit of window 7, plus one ring for the wrap
-    const uint32_t idx2 = static_cast<uint32_t>(((e7 - 1) >> 5) - words);
-    const uint32_t idx1 = idx2 ? idx2 - 1u : static_cast<uint32_t>(words - 1);
-    const uint32_t idx0 = idx1 ? idx1 - 1u : static_cast<uint32_t>(words - 1);
-    return idx0 | (idx1 << 6) | (idx2 << 12) | (static_cast<uint32_t>((-e7) & 31) << 18);
-}
-
-// Window J ends O = 4 k2 - ((J + 1) k2 >> 1) bits before window 7; O + 16 <= 58 for every k2 <= 12, and the 48 words of a
-// k2 = 12 tile fit the 6-bit word fields of the lane constant
-template <int K2, int J>
-PQX_BF16_FN uint32_t pqx_epi_win(uint32_t lo, uint32_t mid)
-{
-    constexpr int O = 4 * K2 - (((J + 1) * K2) >> 1);
-    static_assert(O >= 0 && O + 16 <= 64, "window inside the 64 bits that end at window 7");
-    if constexpr (O + 16 <= 32) return (lo >> O) & 0xFFFFu;
-    else if constexpr (O >= 32) return (mid >> (O - 32)) & 0xFFFFu;
-    else return pqx_epi_fshr(lo, mid, O) & 0xFFFFu;
-}
-
-template <int K2>
-PQX_BF16_FN void pqx_epi_extract8(const uint32_t* tile, uint32_t meta, uint32_t (&w)[8])
-{
-    const uint32_t u0 = tile[meta & 63u], u1 = tile[(meta >> 6) & 63u], u2 = tile[(meta >> 12) & 63u];
-    const uint32_t sh = meta >> 18;
-    const uint32_t lo = pqx_epi_fshr(u2, u1, sh);              // the 32 ring bits that end at window 7
-    const uint32_t mid = pqx_epi_fshr(u1, u0, sh);             // the 32 bits before them
-    w[0] = pqx_epi_win<K2, 0>(lo, mid); w[1] = pqx_epi_win<K2, 1>(lo, mid);
-    w[2] = pqx_epi_win<K2, 2>(lo, mid); w[3] = pqx_epi_win<K2, 3>(lo, mid);
-    w[4] = pqx_epi_win<K2, 4>(lo, mid); w[5] = pqx_epi_win<K2, 5>(lo, mid);
-    w[6] = pqx_epi_win<K2, 6>(lo, mid); w[7] = pqx_epi_win<K2, 7>(lo, mid);
-}
-
 // s - 510 for the byte sum s (0 .. 1020) of w * MUL1_M, exact and with no integer-to-float conversion: the bits
 // MAGIC_U + s are the fp32 2^23 + s, and (2^23 + s) + -(2^23 + 510) is exact. One correctly rounded add, never
 // contracted (an fp32 normal: no denormal mode changes it).
 PQX_BF16_FN float pqx_epi_centered(uint32_t w)
 {
-    return pqx_bf16_fadd_hw(pqx_bf16_ffrom(pqx_epi_bytesum_add(w * kPqxMul1M, kPqxEpiMagicU)), -kPqxEpiMagicF);
+    return pqx_bf16_fadd_hw(pqx_bf16_ffrom(pqx_ring_bytesum_add(w * kPqxMul1M, kPqxEpiMagicU)), -kPqxEpiMagicF);
 }
 
 // One k tile of one lane: e0 (column c) and e1 (column c + 8) of ROWS rows. a[q] points at row q, k = 16 kt + 2r.
@@ -394,7 +336,7 @@ template <int K2, int ROWS>
 PQX_BF16_FN void pqx_epi_tile_step(const uint32_t* tile, uint32_t meta, const float* const (&a)[ROWS], float (&acc)[2 * ROWS])
 {
     uint32_t w[8];
-    pqx_epi_extract8<K2>(tile, meta, w);
+    pqx_ring_extract8<K2>(tile, meta, w);
     float f[8];
     PQX_EPI_UNROLL
     for (int j = 0; j < 8; ++j)
