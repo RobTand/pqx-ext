@@ -165,8 +165,8 @@ def _():
     assert M["version"] == VERSION and M["compat_header"] == "csrc/pqx_compat.cuh"
     assert M["files"] == CSRC, "manifest files map differs from csrc/"
     counts = {k: len(v) for k, v in M["sources"].items()}
-    assert counts == {"cuda": 127, "rocm": 106, "optionb": 6, "ext_rates": 2}, counts
-    both = [s for s in ("csrc/pqx_bf16_fused.cu", "csrc/pqx_gemv_bf16_epilogue.cu")
+    assert counts == {"cuda": 128, "rocm": 107, "optionb": 6, "ext_rates": 2}, counts
+    both = [s for s in ("csrc/pqx_bf16_fused.cu", "csrc/pqx_gemv_bf16_epilogue.cu", "csrc/pqx_moe_bf16_swiglu.cu")
             if s not in M["sources"]["cuda"] or s not in M["sources"]["rocm"]]
     assert not both, f"not in the CUDA and the ROCm _C sources: {both}"
     missing = [s for s in sum(M["sources"].values(), []) if s not in CSRC]
@@ -353,6 +353,19 @@ def _():
         assert guard in fc, f"pqx_bf16_fused.cu missing (stacked entrypoints): {guard}"
     assert fc.count("cudaStreamIsCapturing(stream, &st)") >= 2, (
         "pqx_bf16_fused.cu: both pqx_bf16_rescale_had128 and pqx_stacked_gemv_bf16 must refuse implicit allocation under graph capture")
+    mh, mc = read("csrc/pqx_moe_bf16_swiglu.cuh"), read("csrc/pqx_moe_bf16_swiglu.cu")
+    for guard in ("// ---- moe swiglu guards", "// ---- end of moe swiglu guards", '#include "pqx_bf16_math.cuh"',
+                  "limit must be finite and >= 0", "up pointer does not match packed layout", "out overlaps another operand",
+                  "pqx_moe_capture_check(", "eo_rows must be at least bsz * topk without slot_map"):
+        assert guard in mh, f"pqx_moe_bf16_swiglu.cuh missing: {guard}"
+    for guard in ("cudaStreamIsCapturing(stream, &st)", "pqx_moe_capture_check(false, st != cudaStreamCaptureStatusNone, refusal)",
+                  "cudaDevAttrWarpSize", "CUDAGuard device_guard(dev)", "getCurrentCUDAStream(dev.index()).stream()",
+                  "!t.is_neg() && !t.is_conj() && t.has_storage() && t.storage_offset() >= 0", "exceeds its storage"):
+        assert guard in mc, f"pqx_moe_bf16_swiglu.cu missing: {guard}"
+    assert mc.count("cudaPeekAtLastError()") == 1 and mc.count("return pqx_moe_launched();") == 3, "one launch check per launch"
+    assert mc.count("moe_check_waves(dev, who);") == 3, "pqx_moe_bf16_swiglu.cu: warpSize check before each launch"
+    for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "atomicAdd", "atomicCAS", "cudaGetLastError", "fmaf("):
+        assert bad not in mh and bad not in mc, f"pqx_moe_bf16_swiglu: {bad}"
     assert "pqx_rdna_moe_run_prewarm" in bc and "cudaStreamSynchronize" in bc, "rdna_moe: checked prewarm publication"
     hc = read("csrc/optionb/optionb_moe_host.cu")
     assert "#include <cmath>" in hc and hc.index("std::isfinite(act_limit2)") < hc.index("act_limit_ = (float) act_limit;"), (
