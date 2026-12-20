@@ -5,48 +5,64 @@ on:
   workflow_dispatch:
     inputs:
       cuda_arch_list:
-        description: TORCH_CUDA_ARCH_LIST of the CUDA wheels
+        description: TORCH_CUDA_ARCH_LIST of the CUDA wheels (default is the setup.py list of nvcc 13.0)
         required: false
-        default: "8.0;8.6;8.9;9.0;10.0a;12.0a;12.1a"
+        default: "8.0;8.6;8.9;9.0;10.0;12.0;12.1a"
       rocm_arch_list:
         description: PYTORCH_ROCM_ARCH of the ROCm wheels (wave32 RDNA only)
         required: false
         default: "gfx1100;gfx1151;gfx1200;gfx1201"
+      include_arm64:
+        description: Also build the aarch64 CUDA wheels on a private repository (a public repository always builds them)
+        type: boolean
+        required: false
+        default: false
   push:
     tags: ["v*"]
 
 permissions: {}
 
+# Keep an active run on the same ref alive; GitHub only replaces a queued run if a third run arrives on that ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# Each job frees host disk, audits the tree on the host, then builds in `docker run` (a job-level container is pulled
+# before the first step, so no step could free disk for it). The runners have no GPU: the jobs gate and audit the
+# wheels but do not import them.
 jobs:
-  # Standard GitHub-hosted runners (ubuntu-24.04 and ubuntu-24.04-arm) with the public CUDA 13.0.3 devel
-  # container. CUDA 13.0 builds 10.0a, 12.0a and 12.1a (12.1a needs nvcc >= 12.9). The runners have no GPU,
-  # so this job gates ptxas and SASS and audits the wheel, but does not import it.
   cuda-wheels:
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - { name: x86_64, runs_on: ubuntu-24.04 }
-          - { name: aarch64, runs_on: ubuntu-24.04-arm }
+        # The aarch64 leg is opt-in (include_arm64) on a private repository and always on in a public one.
+        arch: ${{ fromJSON((inputs.include_arm64 == true || !github.event.repository.private) && '["x86_64","aarch64"]' || '["x86_64"]') }}
         python-version: ["3.10", "3.11", "3.12"]
-    runs-on: ${{ matrix.arch.runs_on }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 180
     permissions:
       contents: read
-    container:
-      image: nvidia/cuda:13.0.3-devel-ubuntu24.04
     defaults:
       run:
         shell: bash
     env:
       ARCH_INPUT: ${{ inputs.cuda_arch_list }}
+      PY_VERSION: ${{ matrix.python-version }}
+      IMAGE: nvidia/cuda:13.0.3-devel-ubuntu24.04
+      TORCH_INDEX: https://download.pytorch.org/whl/cu130
+      # 2.9 is the first torch on the cu130 index and 2.14 the newest minor there; a new minor needs a review.
+      TORCH_SPEC: torch>=2.9,<2.15
       PYTHONDONTWRITEBYTECODE: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
     steps:
-      - name: Install system packages
+      - name: Free host disk
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ninja-build curl ca-certificates
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift /usr/local/share/boost /usr/local/share/powershell /usr/lib/jvm
+          docker system prune --all --force
+          df -h /
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,10 +72,18 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Audit the tree and the workflows
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir pyyaml
+          python -I -B tools/audit_repo.py --check-git --strict-clean --check-workflows
+          python -I -B tools/test_wheels_workflow.py
+
       - name: Validate the arch list
         run: |
-          arch="${ARCH_INPUT:-8.0;8.6;8.9;9.0;10.0a;12.0a;12.1a}"
-          re='^[0-9]+(\.[0-9]+)?[af]?(\+PTX)?(;[0-9]+(\.[0-9]+)?[af]?(\+PTX)?)*$'
+          set -euo pipefail
+          arch="${ARCH_INPUT:-8.0;8.6;8.9;9.0;10.0;12.0;12.1a}"
+          re='^[0-9]+\.[0-9]+a?(\+PTX)?(;[0-9]+\.[0-9]+a?(\+PTX)?)*$'
           if [[ ! $arch =~ $re ]]; then
             echo "::error::cuda_arch_list is not a TORCH_CUDA_ARCH_LIST"
             exit 1
@@ -67,49 +91,65 @@ jobs:
           echo "ARCH_LIST=$arch" >> "$GITHUB_ENV"
           echo "DIST_DIR=$RUNNER_TEMP/dist" >> "$GITHUB_ENV"
 
-      - name: Install PyTorch and build tools
+      # One module per setup.py run, so each ptxas log holds the records of one module only. The objects of a module
+      # are deleted after its build.
+      - name: Build, gate and audit the wheel in the CUDA image
         run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cu130 torch
-          python -m pip install "setuptools>=77" wheel ninja
-
-      # One module per setup.py run, so each ptxas log holds the records of one module only.
-      - name: Build the modules
-        run: |
-          export TORCH_CUDA_ARCH_LIST="$ARCH_LIST" MAX_JOBS="$(nproc)"
-          nvcc --version
+          set -euo pipefail
           mkdir -p "$DIST_DIR"
+          docker run -i --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP:/out" -v "$pythonLocation:$pythonLocation:ro" -w /src \
+            -e PY_HOME="$pythonLocation" -e PY_VERSION -e ARCH_LIST -e TORCH_INDEX -e TORCH_SPEC \
+            -e PYTHONDONTWRITEBYTECODE -e PIP_DISABLE_PIP_VERSION_CHECK "$IMAGE" bash -s <<'EOF'
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ ca-certificates
+          (cd / && rm -rf var/lib/apt/lists/*)
+          export LD_LIBRARY_PATH="$PY_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$PY_HOME/bin/python" -m venv /venv
+          export PATH="/venv/bin:$PATH"
+          test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
+          python -m pip install --no-cache-dir "setuptools>=77" wheel ninja
+          python -c 'import torch; print("torch", torch.__version__)'
+          nvcc --version
+          export TORCH_CUDA_ARCH_LIST="$ARCH_LIST" MAX_JOBS="$(nproc)"
           for m in C optionb ext_rates; do
-            PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "$RUNNER_TEMP/${m}_build.log"
-            grep -E "ptxas|bytes stack frame|Compiling entry function|Function properties|Used [0-9]+ registers" \
-              "$RUNNER_TEMP/${m}_build.log" > "$RUNNER_TEMP/${m}_ptxas.log" || true
+            PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
+            rm -rf build/temp*
           done
-
-      - name: Gate ptxas and SASS of _optionb and _ext_rates
-        run: |
-          python -I -B tools/ptxas_gate.py --ptxas-log "$RUNNER_TEMP/optionb_ptxas.log" --so build/lib*/pqx_ext/_optionb*.so \
-            --expected-kernels 14 --entry-token optb_ --expected-arch "$ARCH_LIST" --out "$DIST_DIR/optionb_gate.json"
-          python -I -B tools/ptxas_gate.py --ptxas-log "$RUNNER_TEMP/ext_rates_ptxas.log" --so build/lib*/pqx_ext/_ext_rates*.so \
-            --expected-kernels 17 --expected-arch "$ARCH_LIST" --out "$DIST_DIR/ext_rates_gate.json"
-          sha256sum build/lib*/pqx_ext/_optionb*.so build/lib*/pqx_ext/_ext_rates*.so > "$RUNNER_TEMP/gated_so.sha256"
-
-      - name: Build and audit the wheel
-        run: |
+          for m in optionb ext_rates; do
+            grep -E "ptxas|bytes stack frame|Compiling entry function|Function properties|Used [0-9]+ registers" \
+              "/out/${m}_build.log" > "/out/${m}_ptxas.log"
+          done
+          shopt -s nullglob
+          one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
+          optb=$(one build/lib*/pqx_ext/_optionb*.so)
+          xr=$(one build/lib*/pqx_ext/_ext_rates*.so)
+          python -I -B tools/ptxas_gate.py --ptxas-log /out/optionb_ptxas.log --so "$optb" \
+            --expected-kernels 14 --entry-token optb_ --expected-arch "$ARCH_LIST" --out /out/dist/optionb_gate.json
+          python -I -B tools/ptxas_gate.py --ptxas-log /out/ext_rates_ptxas.log --so "$xr" \
+            --expected-kernels 17 --expected-arch "$ARCH_LIST" --out /out/dist/ext_rates_gate.json
+          sha256sum "$optb" "$xr" > /out/gated_so.sha256
           python setup.py build_py
-          python setup.py bdist_wheel --skip-build -d "$DIST_DIR"
-          python -I -B tools/audit_repo.py --wheel "$DIST_DIR"/pqx_ext-*.whl --gated-so "$RUNNER_TEMP/gated_so.sha256"
-          cp "$RUNNER_TEMP/gated_so.sha256" "$DIST_DIR/"
-          (cd "$DIST_DIR" && sha256sum -- * > SHA256SUMS)
-          echo "path=$DIST_DIR" >> "$GITHUB_OUTPUT"
-        id: dist
+          python setup.py bdist_wheel --skip-build -d /out/dist
+          wheel=$(one /out/dist/pqx_ext-*.whl)
+          python -I -B tools/audit_repo.py --wheel "$wheel" --gated-so /out/gated_so.sha256
+          cp /out/gated_so.sha256 /out/dist/
+          cd /out/dist && export LC_ALL=C && sha256sum -- * > SHA256SUMS
+          EOF
+          shopt -s nullglob
+          wheels=("$DIST_DIR"/pqx_ext-*.whl)
+          (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
+          for f in optionb_gate.json ext_rates_gate.json gated_so.sha256; do test -s "$DIST_DIR/$f"; done
+          (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: pqx-ext-cuda-${{ matrix.arch.name }}-cp${{ matrix.python-version }}-cu130
-          path: ${{ steps.dist.outputs.path }}
+          name: pqx-ext-cuda-${{ matrix.arch }}-cp${{ matrix.python-version }}-cu130
+          path: ${{ runner.temp }}/dist
           if-no-files-found: error
           retention-days: 14
 
-  # The ROCm runner has no GPU, so this job builds and audits the wheel but does not import it.
   rocm-wheels:
     strategy:
       fail-fast: false
@@ -119,21 +159,30 @@ jobs:
     timeout-minutes: 180
     permissions:
       contents: read
-    container:
-      image: rocm/dev-ubuntu-24.04:7.1.1-complete
     defaults:
       run:
         shell: bash
     env:
       ARCH_INPUT: ${{ inputs.rocm_arch_list }}
+      PY_VERSION: ${{ matrix.python-version }}
+      # The minimal image, not -complete: the build installs only the -dev packages of the headers that torch's HIP
+      # context includes (hipblas, hipblaslt, hipsparse, hipsolver).
+      IMAGE: rocm/dev-ubuntu-24.04:7.1.1
       ROCM_HOME: /opt/rocm
+      TORCH_INDEX: https://download.pytorch.org/whl/rocm7.1
+      # 2.10 is the first torch on the rocm7.1 index and 2.13 the newest minor there; a new minor needs a review.
+      TORCH_SPEC: torch>=2.10,<2.14
       PYTHONDONTWRITEBYTECODE: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
     steps:
-      - name: Install system packages
+      - name: Free host disk
         run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ninja-build curl ca-certificates
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift /usr/local/share/boost /usr/local/share/powershell /usr/lib/jvm
+          docker system prune --all --force
+          df -h /
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,8 +192,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Audit the tree and the workflows
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir pyyaml
+          python -I -B tools/audit_repo.py --check-git --strict-clean --check-workflows
+          python -I -B tools/test_wheels_workflow.py
+
       - name: Validate the arch list
         run: |
+          set -euo pipefail
           arch="${ARCH_INPUT:-gfx1100;gfx1151;gfx1200;gfx1201}"
           re='^gfx1[0-2][0-9]{2}(;gfx1[0-2][0-9]{2})*$'
           if [[ ! $arch =~ $re ]]; then
@@ -154,24 +211,41 @@ jobs:
           echo "PYTORCH_ROCM_ARCH=$arch" >> "$GITHUB_ENV"
           echo "DIST_DIR=$RUNNER_TEMP/dist" >> "$GITHUB_ENV"
 
-      - name: Install PyTorch and build tools
+      - name: Build and audit the wheel in the ROCm image
         run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/rocm7.1 torch
-          python -m pip install "setuptools>=77" wheel ninja
-
-      - name: Build and audit the wheel
-        id: dist
-        run: |
-          export MAX_JOBS="$(nproc)"
+          set -euo pipefail
           mkdir -p "$DIST_DIR"
-          python setup.py bdist_wheel -d "$DIST_DIR"
-          python -I -B tools/audit_repo.py --wheel "$DIST_DIR"/pqx_ext-*.whl
-          (cd "$DIST_DIR" && sha256sum -- * > SHA256SUMS)
-          echo "path=$DIST_DIR" >> "$GITHUB_OUTPUT"
+          docker run -i --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP:/out" -v "$pythonLocation:$pythonLocation:ro" -w /src \
+            -e PY_HOME="$pythonLocation" -e PY_VERSION -e PYTORCH_ROCM_ARCH -e ROCM_HOME -e TORCH_INDEX -e TORCH_SPEC \
+            -e PYTHONDONTWRITEBYTECODE -e PIP_DISABLE_PIP_VERSION_CHECK "$IMAGE" bash -s <<'EOF'
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ ca-certificates \
+            hipblas-dev hipblaslt-dev hipsparse-dev hipsolver-dev
+          (cd / && rm -rf var/lib/apt/lists/*)
+          export LD_LIBRARY_PATH="$PY_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$PY_HOME/bin/python" -m venv /venv
+          export PATH="/venv/bin:$PATH"
+          test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
+          python -m pip install --no-cache-dir "setuptools>=77" wheel ninja
+          python -c 'import torch; print("torch", torch.__version__)'
+          export MAX_JOBS="$(nproc)"
+          python setup.py bdist_wheel -d /out/dist
+          shopt -s nullglob
+          one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
+          wheel=$(one /out/dist/pqx_ext-*.whl)
+          python -I -B tools/audit_repo.py --wheel "$wheel"
+          cd /out/dist && export LC_ALL=C && sha256sum -- * > SHA256SUMS
+          EOF
+          shopt -s nullglob
+          wheels=("$DIST_DIR"/pqx_ext-*.whl)
+          (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
+          (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: pqx-ext-rocm-x86_64-cp${{ matrix.python-version }}-rocm71
-          path: ${{ steps.dist.outputs.path }}
+          path: ${{ runner.temp }}/dist
           if-no-files-found: error
           retention-days: 14

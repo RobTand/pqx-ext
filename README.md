@@ -270,7 +270,8 @@ covers the stacked kernels yet.
 
 Other CUDA and ROCm targets, and the wheels from
 `.github/workflows/wheels.yml`, are built on demand. Validate them on the
-target hardware before use.
+target hardware before use. A private repository builds the `aarch64` CUDA
+wheels only when a dispatch sets `include_arm64`.
 
 ## Repository checks
 
@@ -282,7 +283,8 @@ slices of `csrc/`, all of `csrc/pqx_bf16_fused.cuh` and `csrc/pqx_gemv_bf16_epil
 the guards and the host forms of the math. `tools/test_pqx_compat_ref.cpp` tests
 the exact reference forms of `csrc/pqx_compat.cuh` on the host. `tools/test_packaging.py`
 tests the command parsing, the ROCm staging and the host-path flags of
-`setup.py` without `torch` or a GPU.
+`setup.py` without `torch` or a GPU. `tools/test_wheels_workflow.py` tests
+the rules of the two workflows.
 
 ## License
 
