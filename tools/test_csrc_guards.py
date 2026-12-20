@@ -18,7 +18,13 @@ Each harness compiles a slice of the real source, so the test tracks the code it
       prewarm publication (with an allocation-failure control), and the USE_ROCM scope of the three bindings;
   #11 the build_tasks run grouping of the vendored ngram.cu as setup.py stages it for ROCm, after hipify, against
       HIP's int-only host min, at 1 to SIZE_MAX / 16 runs; the unstaged source is the control;
-  #12 the OptionBMoePlan swiglu_softcap limits, checked after the fp32 cast against FLT_MIN.
+  #12 the OptionBMoePlan swiglu_softcap limits, checked after the fp32 cast against FLT_MIN;
+  bf16 the fused BF16 helpers (csrc/pqx_bf16_fused.cuh, compiled whole): the host guards of the three entrypoints,
+      including 64-bit overflow and overlap, and the int offsets of the vendored exl3_gemm trellis index at the
+      largest admitted shapes; the suh and svh that every leaf needs; the exl3_gemm device bound; the per-device
+      order of the ROCm calls (cold, eager, capture, a launch that throws); the scalar math against IEEE-754 oracles
+      of the compiler, with the x86 FTZ and DAZ bits off and on (a positive control proves the second arm flushes);
+      and the USE_ROCM-free scope of their bindings.
 Usage: python -I -B tools/test_csrc_guards.py [--root REPO]. Exit 0 when every case passes."""
 import argparse
 import importlib.util
@@ -785,6 +791,823 @@ int main() {
 }
 '''
 
+# The fused BF16 helpers: csrc/pqx_bf16_fused.cuh as it is, guards and math, in an IEEE arm and an FTZ/DAZ arm.
+PRE_BF16 = r'''#include <array>
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
+template <class... A> [[noreturn]] static void pqx_reject(const A&... a) {
+    std::ostringstream o;
+    (o << ... << a);
+    throw std::runtime_error(o.str());
+}
+#define TORCH_CHECK(cond, ...) do { if (!(cond)) pqx_reject(__VA_ARGS__); } while (0)
+#include "pqx_bf16_fused.cuh"
+static long cases = 0, fail = 0;
+static void expect(bool ok, const char* what, double v) { ++cases; if (!ok && ++fail <= 40) std::printf("FAIL: %s (%.17g)\n", what, v); }
+static int done(const char* tag) { std::printf("%s cases=%ld fail=%ld\n", tag, cases, fail); return fail == 0 ? 0 : 1; }
+static inline bool refused(const std::function<void()>& f) { try { f(); } catch (const std::runtime_error&) { return true; } return false; }
+static inline std::string reason(const std::function<void()>& f) { try { f(); } catch (const std::runtime_error& e) { return e.what(); } return ""; }
+'''
+
+HARNESS_BF16_GUARDS = PRE_BF16 + r'''
+static const char* const W = "bf16";
+struct I32 { int v; };   // signed 32-bit int that refuses to overflow, as the kernel's int arithmetic must not
+inline I32 chk(bool o, int r) { if (o) throw std::overflow_error("int32"); return I32{ r }; }
+inline I32 operator+(I32 a, I32 b) { int r = 0; const bool o = __builtin_add_overflow(a.v, b.v, &r); return chk(o, r); }
+inline I32 operator+(I32 a, int b) { return a + I32{ b }; }
+inline I32 operator*(I32 a, I32 b) { int r = 0; const bool o = __builtin_mul_overflow(a.v, b.v, &r); return chk(o, r); }
+// The vendored int offsets of the last tile of a (k_tiles, n_tiles, tile) trellis with num_slices slices, false on
+// overflow: the GEMV of exl3_gemv_multirow_rdna.cu, and the coop GEMM of exl3_gemm_inner.cuh and
+// exl3_gemm_inner_rdna.cuh (trellis stride/index, slice_end and slot reduction total * (b + 1)) at each tile size.
+static bool vendored_fits(int64_t k_tiles, int64_t n_tiles_, int64_t tile, int64_t num_slices = 1) {
+    try {
+        const I32 k_tile{ (int) (k_tiles - 1) }, n_tiles{ (int) n_tiles_ }, tile_n{ (int) (n_tiles_ - 1) };
+        const I32 tile_elements{ (int) tile };
+        (void) (@GEMV_INDEX@);
+        for (int tk : { 16, 32, 64, 128 })
+            for (int tn : { 128, 256, 384, 512 }) {
+                if (k_tiles % (tk / 16) || n_tiles_ % (tn / 16)) continue;
+                const I32 blocks_n_full{ (int) n_tiles_ }, TILEBLOCKS_K{ tk / 16 }, TILEBLOCKS_N{ tn / 16 }, TILE_U16{ (int) tile };
+                const I32 tiles_k{ (int) (k_tiles / (tk / 16)) }, tiles_n{ (int) (n_tiles_ / (tn / 16)) };
+                const I32 slice0_k{ tiles_k.v - 1 }, slice0_n{ tiles_n.v - 1 };
+                const I32 gl_b_stride_k = @GEMM_STRIDE_K@;
+                const I32 gl_b_stride_n = @GEMM_STRIDE_N@;
+                (void) (@GEMM_INDEX@);
+                const struct { I32 x; } blockIdx{ I32{ (int) (num_slices - 1) } };
+                (void) (@GEMM_SLICE_END@);
+                const I32 total = tiles_k * tiles_n;
+                const I32 b{ (int) (num_slices - 1) };
+                (void) (@GEMM_REDUCE_END@);
+            }
+    } catch (const std::overflow_error&) { return false; }
+    return true;
+}
+static bool leaves(int64_t M, int64_t K, const std::vector<std::array<int64_t, 3>>& sh, const std::vector<int64_t>& w,
+                   int64_t out_cols, bool mul1, int64_t* mx = nullptr, int64_t* np_out = nullptr,
+                   int64_t max_slices = 1) {
+    int64_t shapes[4][3] = {}, np[4] = {};
+    for (size_t i = 0; i < sh.size() && i < 4; ++i)
+        for (int d = 0; d < 3; ++d) shapes[i][d] = sh[i][d];
+    try {
+        const int64_t m = pqx_bf16_check_leaves(M, K, shapes, w.data(), sh.size(), out_cols, mul1, max_slices, np, W);
+        if (mx) *mx = m;
+        if (np_out) for (int i = 0; i < 4; ++i) np_out[i] = np[i];
+    } catch (const std::runtime_error&) { return false; }
+    return true;
+}
+int main() {
+    const int64_t I64 = std::numeric_limits<int64_t>::max(), IMAX = std::numeric_limits<int>::max();
+    for (const char* m : { "auto", "clamp", "off" }) expect(!refused([&] { pqx_bf16_mode(m, W); }), "mode accepted", 0);
+    expect(pqx_bf16_mode("auto", W) == PqxBf16Mode::kAuto && pqx_bf16_mode("clamp", W) == PqxBf16Mode::kClamp &&
+           pqx_bf16_mode("off", W) == PqxBf16Mode::kOff, "mode parsed", 0);
+    for (const std::string& m : { std::string(""), std::string("AUTO"), std::string("auto "), std::string("Off"),
+                                  std::string("none"), std::string("clamp\0x", 7) })
+        expect(refused([&] { pqx_bf16_mode(m, W); }), "unknown mode refused", (double) m.size());
+
+    // bf16_rescale_to_fp16: K a positive multiple of 128, M >= 0, suh_abs and suh_max for auto, a scale only for auto
+    for (PqxBf16Mode md : { PqxBf16Mode::kAuto, PqxBf16Mode::kClamp, PqxBf16Mode::kOff }) {
+        const bool a = md == PqxBf16Mode::kAuto;
+        for (int64_t K : { 128, 256, 384, 4096, 32768 })
+            expect(!refused([&] { pqx_bf16_check_rescale(3, K, md, true, true, a, W); }), "K a multiple of 128 accepted", (double) K);
+        for (int64_t K : { int64_t(0), int64_t(-128), int64_t(1), int64_t(64), int64_t(127), int64_t(129), int64_t(4095),
+                           int64_t(4097), I64, -I64 - 1 })
+            expect(refused([&] { pqx_bf16_check_rescale(3, K, md, true, true, a, W); }), "K == 0 or K % 128 != 0 refused", (double) K);
+        expect(!refused([&] { pqx_bf16_check_rescale(0, 128, md, true, true, a, W); }), "M == 0 accepted", 0);
+        expect(refused([&] { pqx_bf16_check_rescale(-1, 128, md, true, true, a, W); }), "M < 0 refused", -1);
+    }
+    expect(refused([&] { pqx_bf16_check_rescale(1, 128, PqxBf16Mode::kAuto, false, true, false, W); }), "auto without suh_abs refused", 0);
+    expect(refused([&] { pqx_bf16_check_rescale(1, 128, PqxBf16Mode::kAuto, true, false, false, W); }), "auto without suh_max refused", 0);
+    for (PqxBf16Mode md : { PqxBf16Mode::kClamp, PqxBf16Mode::kOff }) {
+        expect(refused([&] { pqx_bf16_check_rescale(1, 128, md, true, true, true, W); }), "out_scale with clamp or off refused", 0);
+        expect(!refused([&] { pqx_bf16_check_rescale(1, 128, md, false, false, false, W); }), "clamp or off needs no suh", 0);
+    }
+
+    // fp32_unscale_to_bf16_into: rows, scale only for fp32 y, width, col_offset (overflow-safe) and bias length
+    struct U { int64_t yr, yc; bool yh, sc; int64_t orow, oc, off; bool hw; int64_t w; bool hb; int64_t bl, n; const char* what; };
+    const U good[] = {
+        { 3, 256, false, true, 3, 512, 0, false, 0, false, 0, 256, "full width at offset 0" },
+        { 3, 256, false, true, 3, 512, 256, false, 0, true, 256, 256, "full width at the last offset, with bias" },
+        { 5, 512, false, true, 5, 6000, 5800, true, 200, true, 200, 200, "width < n_pad and col_offset + width == out_cols" },
+        { 1, 128, true, false, 1, 128, 0, true, 1, false, 0, 1, "fp16 y without scale, width 1" },
+        { 0, 128, false, true, 0, 128, 0, false, 0, false, 0, 128, "M == 0" } };
+    for (const U& c : good) {
+        int64_t n = -1;
+        const bool r = refused([&] { n = pqx_bf16_check_unscale(c.yr, c.yc, c.yh, c.sc, c.orow, c.oc, c.off, c.hw, c.w, c.hb, c.bl, W); });
+        expect(!r && n == c.n, c.what, (double) n);
+    }
+    const U bad[] = {
+        { 3, 256, false, true, 2, 512, 0, false, 0, false, 0, 0, "row counts differ" },
+        { 3, 256, true, true, 3, 512, 0, false, 0, false, 0, 0, "fp16 y with a scale" },
+        { 3, 256, false, true, 3, 512, -1, false, 0, false, 0, 0, "col_offset < 0" },
+        { 3, 256, false, true, 3, 512, 0, true, 0, false, 0, 0, "width 0" },
+        { 3, 256, false, true, 3, 512, 0, true, -1, false, 0, 0, "width < 0" },
+        { 3, 256, false, true, 3, 512, 0, true, 257, false, 0, 0, "width > y_cols" },
+        { 3, 256, false, true, 3, 512, 257, false, 0, false, 0, 0, "col_offset + width one past out_cols" },
+        { 3, 256, false, true, 3, 200, 0, false, 0, false, 0, 0, "out narrower than the width" },
+        { 3, 256, false, true, 3, 512, I64, false, 0, false, 0, 0, "col_offset INT64_MAX" },
+        { 3, 256, false, true, 3, 512, I64 - 100, true, 200, false, 0, 0, "col_offset + width past INT64_MAX" },
+        { 3, 256, false, true, 3, I64, I64 - 100, true, 200, false, 0, 0, "col_offset + width past INT64_MAX, out INT64_MAX wide" },
+        { 3, 256, false, true, 3, 512, 0, true, I64, false, 0, 0, "width INT64_MAX" },
+        { 3, 256, false, true, 3, 512, 0, true, 200, true, 199, 0, "bias shorter than the width" },
+        { 3, 256, false, true, 3, 512, 0, true, 200, true, 256, 0, "bias of y_cols entries, not width" },
+        { 3, 256, false, true, 3, 512, 0, false, 0, true, -1, 0, "bias not 1-D" } };
+    for (const U& c : bad)
+        expect(refused([&] { pqx_bf16_check_unscale(c.yr, c.yc, c.yh, c.sc, c.orow, c.oc, c.off, c.hw, c.w, c.hb, c.bl, W); }), c.what, 0);
+
+    // pqx_multi_gemv_bf16: 1 to 4 leaves, one entry per leaf in every list, mcg and mul1 exclusive
+    for (size_t L = 1; L <= 4; ++L)
+        expect(!refused([&] { pqx_bf16_check_lists(L, L, L, L, L, false, true, W); }), "1 to 4 leaves accepted", (double) L);
+    for (size_t L : { size_t(0), size_t(5), size_t(64) })
+        expect(refused([&] { pqx_bf16_check_lists(L, L, L, L, L, false, true, W); }), "0 or more than 4 leaves refused", (double) L);
+    for (int i = 0; i < 4; ++i) {
+        size_t s[4] = { 2, 2, 2, 2 };
+        s[i] = i % 2 ? 1 : 3;
+        expect(refused([&] { pqx_bf16_check_lists(2, s[0], s[1], s[2], s[3], false, true, W); }), "a list length differs from the trellis count", i);
+    }
+    expect(refused([&] { pqx_bf16_check_lists(2, 2, 2, 2, 2, true, true, W); }), "mcg and mul1 refused", 0);
+    expect(!refused([&] { pqx_bf16_check_lists(2, 2, 2, 2, 2, true, false, W); }) &&
+           !refused([&] { pqx_bf16_check_lists(2, 2, 2, 2, 2, false, false, W); }), "mcg alone or neither accepted", 0);
+    for (int64_t t = -16; t <= 160; ++t)
+        for (bool mul1 : { false, true }) {
+            const double r = t / 16.0;   // bits per weight of a 16x16 tile of t uint16 words
+            const bool want = (r == std::floor(r) && r >= 1 && r <= 8) || (mul1 && (r == 1.5 || r == 2.5 || r == 3.5));
+            expect(pqx_bf16_tile_u16_ok(t, mul1) == want, "trellis tile: 1 to 8 bits, or 1.5, 2.5, 3.5 bits with mul1", (double) t);
+        }
+
+    // leaves: trellis (K / 16, n_pad / 16, tile), n_pad a multiple of 128, 0 < width <= n_pad, widths fill out_bf16
+    const int64_t K = 4096;
+    const std::vector<std::array<int64_t, 3>> sh = { { 256, 256, 64 }, { 256, 64, 64 }, { 256, 64, 24 } };
+    int64_t mx = 0, np[4] = {};
+    expect(leaves(8, K, sh, { 4096, 1000, 1024 }, 6120, true, &mx, np) && mx == 4096 && np[0] == 4096 && np[1] == 1024 &&
+           np[2] == 1024, "three leaves accepted, n_pad and the largest n_pad returned", (double) mx);
+    expect(!leaves(8, K, sh, { 4096, 1000, 1024 }, 6120, false), "a 1.5-bit leaf without mul1 refused", 0);
+    for (int64_t oc : { 6119, 6121, 0 })
+        expect(!leaves(8, K, sh, { 4096, 1000, 1024 }, oc, true), "out_bf16.size(1) != the sum of the widths refused", (double) oc);
+    for (int64_t w1 : { int64_t(1025), int64_t(0), int64_t(-1), I64 })
+        expect(!leaves(8, K, sh, { 4096, w1, 1024 }, w1 == I64 ? I64 : 4096 + w1 + 1024, true), "width outside [1, n_pad] refused", (double) w1);
+    expect(!leaves(8, K, { { 255, 256, 64 } }, { 4096 }, 4096, true), "trellis.size(0) != K / 16 refused", 0);
+    for (int64_t c : { int64_t(4), int64_t(12), int64_t(0), int64_t(-8), int64_t(IMAX / 16 + 1) })
+        expect(!leaves(1, K, { { 256, c, 64 } }, { 64 }, 64, true), "n_pad not a positive multiple of 128 that fits int refused", (double) c);
+    expect(!leaves(1, K, { { 256, 64, 72 } }, { 1024 }, 1024, true), "a 4.5-bit tile refused", 0);
+    expect(leaves(IMAX / 4096, K, { { 256, 256, 64 } }, { 4096 }, 4096, true), "M * K and M * n_pad at INT_MAX accepted", 0);
+    expect(!leaves(IMAX / 4096 + 1, K, { { 256, 256, 64 } }, { 4096 }, 4096, true), "M * K past INT_MAX refused", 0);
+    expect(!leaves(IMAX / 128, 128, { { 8, 16, 64 } }, { 256 }, 256, true), "M * n_pad past INT_MAX refused", 0);
+    expect(leaves(2, K, { { 256, 8, 16 }, { 256, 8, 32 }, { 256, 8, 40 }, { 256, 8, 128 } }, { 128, 100, 128, 1 }, 357, true),
+           "four leaves of 1, 2, 2.5 and 8 bits accepted", 0);
+
+    // trellis words, which exl3_gemm indexes in int: K / 16 * n_pad / 16 * tile <= INT_MAX, against the vendored offsets
+    expect(!leaves(2, 32768, { { 2048, 16384, 128 } }, { 262144 }, 262144, true) && !vendored_fits(2048, 16384, 128),
+           "M 2, K 32768, n_pad 262144, 8 bits refused (control: the vendored GEMV offset overflows)", 0);
+    expect(leaves(2, 32768, { { 2048, 8184, 128 } }, { 130944 }, 130944, true) && vendored_fits(2048, 8184, 128),
+           "the widest n_pad at K 32768, 8 bits, 2048 * 8184 * 128 <= INT_MAX words, accepted", 0);
+    expect(!leaves(2, 32768, { { 2048, 8192, 128 } }, { 131072 }, 131072, true),
+           "one more 128-column block, 2048 * 8192 * 128 = 2^31 words, refused", 0);
+    expect(!leaves(2, 32768, { { 2048, 8, 128 }, { 2048, 16384, 128 } }, { 128, 262144 }, 262144 + 128, true),
+           "an overflowing second leaf refused", 0);
+    // the row tiles of the exl3_gemm shapes: TILESIZE_M * K and TILESIZE_M * n_pad fit int
+    const int64_t R = @TILE_ROWS_MAX@, KR = IMAX / R / 128 * 128;
+    expect(leaves(1, KR, { { KR / 16, 8, 16 } }, { 128 }, 128, true), "K at INT_MAX / TILESIZE_M accepted", (double) KR);
+    expect(!leaves(1, KR + 128, { { KR / 16 + 8, 8, 16 } }, { 128 }, 128, true), "K one block past INT_MAX / TILESIZE_M refused", 0);
+    expect(leaves(1, 128, { { 8, KR / 16, 16 } }, { KR }, KR, true), "n_pad at INT_MAX / TILESIZE_M accepted", (double) KR);
+    expect(!leaves(1, 128, { { 8, KR / 16 + 8, 16 } }, { KR + 128 }, KR + 128, true), "n_pad one block past INT_MAX / TILESIZE_M refused", 0);
+    // slice-end / slot-reduction bound: (K / 16) * (n_pad / 128) * max_slices <= INT_MAX
+    expect(!leaves(2, 131072, { { 8192, 16376, 16 } }, { 262016 }, 262016, false, nullptr, nullptr, 132) &&
+           !vendored_fits(8192, 16376, 16, 132),
+           "M 2, K 131072, n_pad 262016, 1-bit refused at 132 slices (control: total * (b + 1) overflows)", 0);
+    expect(leaves(2, 131072, { { 8192, 16376, 16 } }, { 262016 }, 262016, false, nullptr, nullptr, 1) &&
+           vendored_fits(8192, 16376, 16, 1),
+           "M 2, K 131072, n_pad 262016, 1-bit accepted at 1 slice", 0);
+    const int64_t n132 = IMAX / 132 / 8192;
+    expect(leaves(2, 131072, { { 8192, n132 * 8, 16 } }, { n132 * 128 }, n132 * 128, false, nullptr, nullptr, 132) &&
+           vendored_fits(8192, n132 * 8, 16, 132),
+           "widest n_pad at K 131072, 1-bit, 132 slices accepted", (double) (n132 * 128));
+    expect(!leaves(2, 131072, { { 8192, (n132 + 1) * 8, 16 } }, { (n132 + 1) * 128 }, (n132 + 1) * 128, false, nullptr, nullptr, 132) &&
+           !vendored_fits(8192, (n132 + 1) * 8, 16, 132),
+           "one more 128-column block past INT_MAX / 132 slices refused", 0);
+    for (int64_t bad_s : { int64_t(0), int64_t(-1), IMAX + 1 })
+        expect(!leaves(1, 128, { { 8, 8, 64 } }, { 128 }, 128, true, nullptr, nullptr, bad_s),
+               "max_slices outside [1, INT_MAX] refused", (double) bad_s);
+    long tsweep = 0, tdiffer = 0, tunsafe = 0, tover = 0;   // the guard equals the word, slice and row tile rules, and is safe
+    for (int64_t s : { 1, 64, 132, 256 })
+        for (int64_t t : { 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128 })
+            for (int64_t k : { 8, 64, 2048, 8192, 16384, 131072 }) {
+                const int64_t top_w = IMAX / (k * t) / 8 * 8;
+                const int64_t top_s = IMAX / (k * s) * 8;
+                const int64_t top = top_w < top_s ? top_w : top_s;
+                for (int64_t n : { top - 8, top, top + 8, top + 16 }) {
+                    if (n <= 0 || n > IMAX / 16) continue;
+                    ++tsweep;
+                    const bool ok = leaves(1, 16 * k, { { k, n, t } }, { 16 * n }, 16 * n, true, nullptr, nullptr, s);
+                    const bool want = k * n * t <= IMAX && k * (n / 8) * s <= IMAX && 16 * k <= IMAX / R && 16 * n <= IMAX / R;
+                    tdiffer += ok != want;
+                    tunsafe += ok && !vendored_fits(k, n, t, s);
+                    tover += !want && !vendored_fits(k, n, t, s);
+                }
+            }
+    expect(tdiffer == 0, "the trellis guard equals the word, slice and row tile bounds", (double) tdiffer);
+    expect(tunsafe == 0, "no accepted trellis overflows a vendored int offset", (double) tunsafe);
+    expect(tover > 0, "control: the sweep reaches shapes whose vendored offsets overflow", (double) tover);
+    std::printf("trellis sweep %ld shapes, %ld past bounds overflow a vendored offset\n", tsweep, tover);
+
+    // c_buf: float32 when a leaf has an fp32 output, and M * max_n_pad elements of the widest output dtype
+    const int64_t M = 4, N = 4096;
+    expect(refused([&] { pqx_bf16_check_c_buf(false, M * N * 4, true, M, N, W); }), "float16 c_buf with an fp32 leaf refused", 0);
+    expect(!refused([&] { pqx_bf16_check_c_buf(true, M * N * 4, true, M, N, W); }), "exact fp32 capacity accepted", 0);
+    expect(refused([&] { pqx_bf16_check_c_buf(true, M * N * 4 - 1, true, M, N, W); }), "fp32 capacity one byte short refused", 0);
+    expect(!refused([&] { pqx_bf16_check_c_buf(false, M * N * 2, false, M, N, W); }), "fp16 capacity for fp16 leaves accepted", 0);
+    expect(refused([&] { pqx_bf16_check_c_buf(false, M * N * 2 - 2, false, M, N, W); }), "fp16 capacity one element short refused", 0);
+    expect(!refused([&] { pqx_bf16_check_c_buf(true, M * N * 2, false, M, N, W); }), "a float32 c_buf for fp16 leaves accepted", 0);
+
+    // byte spans: storage bounds, size overflow, alignment, null data and address wrap at 64-bit addresses
+    const uintptr_t A = 0x7f0000001000ull, UMAX = std::numeric_limits<uintptr_t>::max();
+    const uint64_t CMAX = std::numeric_limits<uint64_t>::max();
+    PqxBf16Span sp{};
+    expect(!refused([&] { sp = pqx_bf16_bytes(A, 10, 4, 0, 40, 16, W, "t"); }) && sp.lo == A && sp.hi == A + 40, "tensor in its storage", 0);
+    expect(!refused([&] { pqx_bf16_bytes(A, 10, 4, 1, 44, 4, W, "t"); }), "offset tensor at the end of its storage accepted", 0);
+    expect(refused([&] { pqx_bf16_bytes(A, 10, 4, 1, 43, 4, W, "t"); }), "offset tensor one byte past its storage refused", 0);
+    expect(refused([&] { pqx_bf16_bytes(A, 10, 4, 0, 39, 16, W, "t"); }), "tensor past its storage refused", 0);
+    expect(refused([&] { pqx_bf16_bytes(A, -1, 4, 0, 40, 16, W, "t"); }) && refused([&] { pqx_bf16_bytes(A, 1, 0, 0, 40, 16, W, "t"); }) &&
+           refused([&] { pqx_bf16_bytes(A, 1, 4, -1, 40, 16, W, "t"); }), "negative size, element size or offset refused", 0);
+    expect(refused([&] { pqx_bf16_bytes(A, I64, 4, 0, CMAX, 16, W, "t"); }) && refused([&] { pqx_bf16_bytes(A, 1, 4, I64, CMAX, 16, W, "t"); }),
+           "byte size or offset past 2^64 refused", 0);
+    expect(refused([&] { pqx_bf16_bytes(A + 4, 10, 4, 0, 40, 16, W, "t"); }) && !refused([&] { pqx_bf16_bytes(A + 4, 10, 4, 0, 40, 4, W, "t"); }),
+           "alignment: 16 refused at +4, 4 accepted", 0);
+    expect(refused([&] { pqx_bf16_bytes(0, 10, 4, 0, 40, 16, W, "t"); }) && !refused([&] { pqx_bf16_bytes(0, 0, 4, 0, 0, 16, W, "t"); }),
+           "null data refused, accepted when empty", 0);
+    expect(refused([&] { pqx_bf16_bytes(UMAX - 15, 32, 1, 0, 64, 16, W, "t"); }), "address range that wraps refused", 0);
+
+    // disjoint: every written tensor against every other written one and every input, above 2^32
+    const uintptr_t WB = 0x7f0000000000ull, RB = 0x7f0200000000ull, L = 0x1000, G4 = uintptr_t(1) << 32;
+    const char* wn[] = { "out_bf16", "x_fp16_buf", "scale_buf", "a_had_buf", "c_buf" };
+    const char* rn[] = { "x_bf16", "suh_abs", "suh_max", "bias", "trellises[0]", "trellises[1]", "suhs[0]", "svhs[0]", "svhs[1]" };
+    std::vector<PqxBf16Span> w, r;   // a gap of L after each tensor
+    for (uintptr_t i = 0; i < 5; ++i) w.push_back({ WB + 2 * i * L, WB + (2 * i + 1) * L, wn[i] });
+    for (uintptr_t j = 0; j < 9; ++j) r.push_back({ RB + 2 * j * L, RB + (2 * j + 1) * L, rn[j] });
+    const auto acc = [] (const std::vector<PqxBf16Span>& a, const std::vector<PqxBf16Span>& b) {
+        return !refused([&] { pqx_bf16_check_disjoint(a.data(), a.size(), b.data(), b.size(), W); });
+    };
+    expect(acc(w, r), "disjoint tensors accepted", 0);
+    int pairs = 0, cross = 0;
+    for (size_t i = 0; i < 5; ++i)
+        for (size_t j = 0; j < 5; ++j) {
+            if (i == j) continue;
+            auto v = w;
+            for (const PqxBf16Span& o : { w[i], PqxBf16Span{ w[i].hi - 1, w[i].hi - 1 + L, wn[j] },
+                                          PqxBf16Span{ w[i].lo + 1 - L, w[i].lo + 1, wn[j] }, PqxBf16Span{ w[i].lo + 8, w[i].lo + 16, wn[j] } }) {
+                v[j] = { o.lo, o.hi, wn[j] };
+                ++pairs;
+                expect(!acc(v, r), "two written tensors that overlap refused", (double) (i * 10 + j));
+            }
+            for (const PqxBf16Span& o : { PqxBf16Span{ w[i].hi, w[i].hi + L, wn[j] }, PqxBf16Span{ w[i].lo - L, w[i].lo, wn[j] },
+                                          PqxBf16Span{ w[i].lo + 8, w[i].lo + 8, wn[j] } }) {
+                v[j] = o;
+                expect(acc(v, r), "two written tensors that only touch, or an empty one, accepted", (double) (i * 10 + j));
+            }
+        }
+    for (size_t i = 0; i < 5; ++i)
+        for (size_t j = 0; j < 9; ++j) {
+            auto v = r;
+            for (const PqxBf16Span& o : { w[i], PqxBf16Span{ w[i].hi - 1, w[i].hi + 7, rn[j] }, PqxBf16Span{ w[i].lo - 7, w[i].lo + 1, rn[j] },
+                                          PqxBf16Span{ w[i].lo + L / 2, w[i].lo + L / 2 + 8, rn[j] } }) {
+                v[j] = { o.lo, o.hi, rn[j] };
+                ++cross;
+                expect(!acc(w, v), "a written tensor that overlaps an input refused", (double) (i * 100 + j));
+            }
+            for (const PqxBf16Span& o : { PqxBf16Span{ w[i].lo - 8, w[i].lo, rn[j] }, PqxBf16Span{ w[i].hi, w[i].hi + 8, rn[j] } }) {
+                v[j] = o;
+                expect(acc(w, v), "an input that only touches a written tensor accepted", (double) (i * 100 + j));
+            }
+        }
+    auto v = r;
+    v[1] = v[0];
+    v[8] = v[4];
+    expect(acc(w, v), "inputs that alias each other accepted", 0);
+    auto x = w;
+    x[4] = { w[0].lo + G4, w[0].hi + G4, "c_buf" };   // the low 32 bits of out_bf16, 4 GiB higher
+    v = r;
+    v[0] = { w[1].lo + G4, w[1].hi + G4, "x_bf16" };
+    expect(acc(x, v), "tensors 4 GiB apart with the same low 32 bits accepted", 0);
+    std::printf("written pairs %d, written-input overlaps %d\n", pairs, cross);
+    return done("BF16_GUARDS");
+}
+'''
+
+HARNESS_BF16_MATH = PRE_BF16 + r'''
+static uint32_t fb(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static float bf(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+static bool f_same(float a, float b) { return (std::isnan(a) && std::isnan(b)) || fb(a) == fb(b); }
+static bool h_nan(uint16_t h) { return (h & 0x7FFFu) > 0x7C00u; }
+static bool h_same(uint16_t a, uint16_t b) { return (h_nan(a) && h_nan(b)) || a == b; }
+// The oracles: the compiler's IEEE-754 conversions (round to nearest even, subnormals kept). A NaN gives sign | 0x7E00
+// in fp16 and 0x7FC0 in bf16, as c10::Half and c10::BFloat16 do.
+static uint16_t o_f16(float f) {
+    if (std::isnan(f)) return static_cast<uint16_t>(((fb(f) >> 16) & 0x8000u) | 0x7E00u);
+    const _Float16 h = static_cast<_Float16>(f);
+    uint16_t u; std::memcpy(&u, &h, 2); return u;
+}
+static uint16_t o_bf16(float f) {
+    if (std::isnan(f)) return 0x7FC0u;
+    const __bf16 h = static_cast<__bf16>(f);
+    uint16_t u; std::memcpy(&u, &h, 2); return u;
+}
+static float o_from_f16(uint16_t h) { _Float16 x; std::memcpy(&x, &h, 2); return static_cast<float>(x); }
+static float nmax(float a, float b) { return std::isnan(a) ? a : std::isnan(b) ? b : (a < b ? b : a); }
+static float clamp_min(float v, float lo) { return std::isnan(v) || !(v < lo) ? v : lo; }
+
+// Run fn(ctx) with the x86 FTZ and DAZ bits set: subnormal inputs and results of fp32 and fp64 operations become 0,
+// as under --use_fast_math (CUDA) and -fgpu-flush-denormals-to-zero (ROCm, fp32 only)
+#if defined(__SSE__)
+static const bool kFtz = true;
+__attribute__((noinline)) static void under_ftz(void (*fn)(void*), void* ctx) {
+    const unsigned old = _mm_getcsr();
+    _mm_setcsr(old | 0x8040u);
+    void (*volatile f)(void*) = fn;
+    f(ctx);
+    _mm_setcsr(old);
+}
+#else
+static const bool kFtz = false;
+static void under_ftz(void (*fn)(void*), void* ctx) { fn(ctx); }
+#endif
+
+struct Bin { const std::vector<float>* a; const std::vector<float>* b; float (*fn)(float, float); std::vector<float>* out; };
+static void bin_run(void* c) {
+    Bin& x = *static_cast<Bin*>(c);
+    for (size_t i = 0; i < x.a->size(); ++i) (*x.out)[i] = x.fn((*x.a)[i], (*x.b)[i]);
+}
+static float r_mul(float a, float b) { return a * b; }
+static float r_div(float a, float b) { return a / b; }
+static float r_add(float a, float b) { return a + b; }
+
+// One row of mode "auto" as the kernel computes it: the header functions in the kernel's order (including the s == 1 fast path)
+static bool emu_auto(const uint16_t* x, const float* sa, float sm, int64_t K, uint16_t* out, float* sc) {
+    uint32_t amax = 0;
+    for (int64_t k = 0; k < K; ++k) amax = pqx_bf16_umax(amax, x[k] & 0x7FFFu);
+    if (pqx_bf16_auto_is_unit_scale(amax, sm)) {
+        sc[0] = 1.0f;
+        sc[1] = 1.0f;
+        for (int64_t k = 0; k < K; ++k) out[k] = pqx_bf16_to_f16_off(x[k]);
+        return true;
+    }
+    const float peak = pqx_bf16_peak(amax);
+    float top = bf(0xFF800000u);
+    for (int64_t b = 0; b < K / 128; ++b) {
+        float lanes[kPqxBf16Lanes];
+        for (int l = 0; l < kPqxBf16Lanes; ++l) lanes[l] = pqx_bf16_lane_sum(x, sa, b * 128 + l * kPqxBf16LaneCols, peak, sm, top);
+        top = pqx_fmax_nan(top, pqx_bf16_block_bound(lanes));
+    }
+    pqx_bf16_row_scale(peak, sm, top, sc[0], sc[1]);
+    const bool unit = pqx_bf16_fbits(sc[0]) == 0x3F800000u && pqx_bf16_fbits(sc[1]) == 0x3F800000u;
+    for (int64_t k = 0; k < K; ++k) out[k] = unit ? pqx_bf16_to_f16_off(x[k]) : pqx_bf16_rescale_one(x[k], sc[0], sc[1]);
+    return false;
+}
+// The same row from the formula, in plain host arithmetic: max over blocks of their means, times sqrt(128)
+static void ref_auto(const uint16_t* x, const float* sa, float sm, int64_t K, uint16_t* out, float* sc) {
+    std::vector<float> xf(K), norm(K);
+    float peak = 0.0f, norm_max = -INFINITY, mean_max = -INFINITY;
+    for (int64_t k = 0; k < K; ++k) { xf[k] = bf(static_cast<uint32_t>(x[k]) << 16); peak = nmax(peak, std::fabs(xf[k])); }
+    peak = clamp_min(peak, 1.0f);
+    for (int64_t k = 0; k < K; ++k) { norm[k] = (std::fabs(xf[k]) / peak) * (sa[k] / sm); norm_max = nmax(norm_max, norm[k]); }
+    for (int64_t b = 0; b < K / 128; ++b) {
+        float block = 0.0f;
+        for (int l = 0; l < 16; ++l) {
+            float lane = norm[b * 128 + l * 8];
+            for (int i = 1; i < 8; ++i) lane = lane + norm[b * 128 + l * 8 + i];
+            block = l ? block + lane : lane;
+        }
+        mean_max = nmax(mean_max, block / 128.0f);
+    }
+    const float bound = mean_max * static_cast<float>(std::sqrt(128.0));
+    const float ratio = clamp_min(sm * nmax(norm_max, bound), 1.0f) / 49152.0f;
+    double s = static_cast<double>(peak) * static_cast<double>(ratio);
+    s = std::isnan(s) || !(s < 1.0) ? s : 1.0;
+    sc[0] = static_cast<float>(std::sqrt(s));
+    sc[1] = static_cast<float>(s / static_cast<double>(sc[0]));
+    for (int64_t k = 0; k < K; ++k) out[k] = o_f16((xf[k] / sc[0]) / sc[1]);
+}
+static uint16_t ref_unscale(float y, bool scaled, float first, float second, bool biased, uint16_t bias) {
+    float v = y;
+    if (scaled) {
+        const float lim = bf(0x7F7F0000u);
+        v = (y * first) * second;
+        v = std::isnan(v) ? v : v < -lim ? -lim : v > lim ? lim : v;
+    }
+    uint16_t o = o_bf16(v);
+    return biased ? o_bf16(bf(static_cast<uint32_t>(o) << 16) + bf(static_cast<uint32_t>(bias) << 16)) : o;
+}
+struct Rows { int64_t M, K; const std::vector<uint16_t>* x; const std::vector<float>* sa; float sm; std::vector<uint16_t>* out; std::vector<float>* sc; long* fast; };
+static void rows_run(void* c) {
+    Rows& r = *static_cast<Rows*>(c);
+    for (int64_t m = 0; m < r.M; ++m) {
+        const bool fast = emu_auto(r.x->data() + m * r.K, r.sa->data(), r.sm, r.K, r.out->data() + m * r.K, r.sc->data() + 2 * m);
+        if (r.fast && fast) ++(*r.fast);
+    }
+}
+struct Elem { const std::vector<std::array<float, 6>>* in; std::vector<uint16_t>* out; };   // y, scaled, first, second, biased, bias
+static void unscale_run(void* c) {
+    Elem& e = *static_cast<Elem*>(c);
+    for (size_t i = 0; i < e.in->size(); ++i) {
+        const auto& q = (*e.in)[i];
+        (*e.out)[i] = pqx_bf16_unscale_one(q[0], q[1] != 0, q[2], q[3], q[4] != 0, static_cast<uint16_t>(q[5]));
+    }
+}
+struct Resc { const std::vector<std::array<float, 3>>* in; std::vector<uint16_t>* out; };   // x bits, first, second
+static void rescale_run(void* c) {
+    Resc& e = *static_cast<Resc*>(c);
+    for (size_t i = 0; i < e.in->size(); ++i) {
+        const auto& q = (*e.in)[i];
+        (*e.out)[i] = pqx_bf16_rescale_one(static_cast<uint16_t>(q[0]), q[1], q[2]);
+    }
+}
+static uint16_t bf16_bits(float f) { return static_cast<uint16_t>(fb(f) >> 16); }
+static std::vector<uint16_t> make_x(int fam, int64_t n, std::mt19937_64& g) {
+    std::vector<uint16_t> x(n);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    for (int64_t k = 0; k < n; ++k) {
+        const uint64_t r = g();
+        const uint16_t sign = static_cast<uint16_t>((r >> 40 & 1u) << 15);
+        switch (fam) {
+        case 0: x[k] = bf16_bits(u(g) * 8.0f); break;                                   // |x| < 8: s == 1
+        case 1: x[k] = bf16_bits(u(g) * 3.0e5f); break;                                 // up to 3e5, past 65504: s > 1
+        case 2: x[k] = static_cast<uint16_t>(sign | (0x7F00u + (r & 0x7Fu))); break;    // up to the bf16 maximum
+        case 3: x[k] = static_cast<uint16_t>(sign | (r & 0x01FFu)); break;              // bf16 subnormals and tiny normals
+        case 4: x[k] = sign; break;                                                     // +0 and -0
+        case 5: x[k] = static_cast<uint16_t>(r); if ((x[k] & 0x7FFFu) > 0x7F80u) x[k] &= 0x807Fu; break;   // any but NaN
+        case 6: x[k] = bf16_bits(60000.0f); break;                                      // one value: the block bound wins
+        default: x[k] = bf16_bits(u(g) * 100.0f);
+        }
+    }
+    if (fam == 7) x[n / 2] = 0x7FC1u;   // a NaN
+    if (fam == 8) x[n - 1] = 0x7F80u;   // +Inf
+    if (fam == 9) x[0] = 0xFF80u;       // -Inf
+    return x;
+}
+static std::vector<float> make_suh(int fam, int64_t K, std::mt19937_64& g, float& sm) {
+    std::vector<float> s(K);
+    std::uniform_real_distribution<float> u(0.5f, 2.0f);
+    float mx = 0.0f;
+    for (float& v : s) {
+        v = fam == 0 ? u(g) : fam == 1 ? 0.0f : fam == 2 ? u(g) * 1e30f : fam == 3 ? bf(static_cast<uint32_t>(g() & 0x7FFFFFu))
+          : fam == 4 ? 1.0f : u(g) * 1e-3f;
+        mx = v > mx ? v : mx;
+    }
+    sm = fam == 5 ? 0.0f : mx < 1.0f ? 1.0f : mx;   // the serving value suh_abs.amax().clamp(min=1); fam 5: suh_max 0
+    return s;
+}
+int main() {
+    std::mt19937_64 g(20261219);
+    // conversions against the IEEE oracles: fp32 -> fp16 and bf16 over every upper 20 bits with the rounding-edge low bits,
+    // and 2^24 random patterns; fp16 -> fp32 and bf16 -> fp16 (off, clamp) over every input
+    long bad16 = 0, badb = 0, conv = 0;
+    const auto one = [&] (uint32_t u) {
+        const float f = bf(u);
+        ++conv;
+        bad16 += pqx_f32_to_f16(f) != o_f16(f);
+        badb += pqx_f32_to_bf16(f) != o_bf16(f);
+    };
+    for (uint32_t hi = 0; hi < (1u << 20); ++hi)
+        for (uint32_t lo : { 0x000u, 0x001u, 0x7FFu, 0x800u, 0x801u, 0xFFEu, 0xFFFu }) one((hi << 12) | lo);
+    for (int i = 0; i < (1 << 24); ++i) one(static_cast<uint32_t>(g()));
+    expect(bad16 == 0, "fp32 -> fp16 equals the IEEE conversion", (double) bad16);
+    expect(badb == 0, "fp32 -> bf16 equals the IEEE conversion", (double) badb);
+    long bad = 0;
+    for (uint32_t h = 0; h < 65536; ++h) bad += !f_same(pqx_f16_to_f32(static_cast<uint16_t>(h)), o_from_f16(static_cast<uint16_t>(h)));
+    expect(bad == 0, "fp16 -> fp32 exact", (double) bad);
+    bad = 0;
+    for (uint32_t x = 0; x < 65536; ++x) {
+        const float f = bf(x << 16), c = std::isnan(f) ? f : f < -65504.0f ? -65504.0f : f > 65504.0f ? 65504.0f : f;
+        bad += pqx_bf16_to_f16_off(static_cast<uint16_t>(x)) != o_f16(f);
+        bad += pqx_bf16_to_f16_clamp(static_cast<uint16_t>(x)) != o_f16(c);
+    }
+    expect(bad == 0, "bf16 -> fp16, off and clamp, every bf16", (double) bad);
+    std::printf("conversions: %ld fp32 patterns, 65536 fp16, 65536 bf16\n", conv);
+
+    // positive control: the FTZ arm flushes
+    float pr = -1.0f;
+    struct P { float* out; } pc{ &pr };
+    under_ftz([] (void* c) { volatile float a = FLT_MIN, b = 0.5f; *static_cast<P*>(c)->out = a * b; }, &pc);
+    expect(!kFtz || pr == 0.0f, "control: FLT_MIN * 0.5 is 0 in the FTZ arm", pr);
+
+    // fp32 *, / and + as IEEE gives them, in the IEEE arm and in the FTZ arm
+    const uint32_t sp[] = { 0x00000000u, 0x80000000u, 0x00000001u, 0x80000001u, 0x00000003u, 0x007FFFFFu, 0x00400000u, 0x00800000u,
+                            0x80800000u, 0x00C00000u, 0x01000000u, 0x3F000000u, 0x3F800000u, 0xBF800000u, 0x3FC00000u, 0x40400000u,
+                            0x47400000u, 0x477FE000u, 0x477FF000u, 0x7F7F0000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x7F800000u, 0xFF800000u,
+                            0x7FC00000u, 0xFFC00000u, 0x7F800001u };
+    std::vector<float> A, B;
+    for (uint32_t a : sp) for (uint32_t b : sp) { A.push_back(bf(a)); B.push_back(bf(b)); }
+    for (int i = 0; i < (1 << 20); ++i) {   // random: subnormal and small exponents, exponents near 1, any exponent
+        uint32_t ab[2];
+        for (uint32_t& v : ab) {
+            const uint64_t r = g();
+            const uint32_t sel = static_cast<uint32_t>(r >> 60), e = sel < 6 ? static_cast<uint32_t>(r >> 32) % 4u
+                               : sel < 11 ? 100u + static_cast<uint32_t>(r >> 32) % 60u : static_cast<uint32_t>(r >> 32) % 256u;
+            v = (static_cast<uint32_t>(r & 1u) << 31) | (e << 23) | static_cast<uint32_t>((r >> 1) & 0x7FFFFFu);
+        }
+        A.push_back(bf(ab[0])); B.push_back(bf(ab[1]));
+    }
+    const size_t n_common = A.size();
+    struct Op { const char* name; float (*fn)(float, float); float (*hw)(float, float); float (*ref)(float, float); };
+    const Op ops[] = { { "fmul", pqx_bf16_fmul, pqx_bf16_fmul_hw, r_mul }, { "fdiv", pqx_bf16_fdiv, pqx_bf16_fdiv_hw, r_div },
+                       { "fadd", pqx_bf16_fadd, pqx_bf16_fadd_hw, r_add } };
+    for (const Op& op : ops) {
+        std::vector<float> a(A), b(B);
+        for (int i = 0; i < (1 << 18); ++i) {   // results near the fp32 subnormal edge
+            const uint64_t r = g();
+            const uint32_t ea = 1u + static_cast<uint32_t>(r >> 32) % 254u, d = static_cast<uint32_t>(r >> 48) % 28u;
+            const uint32_t ma = static_cast<uint32_t>(r & 0x7FFFFFu), mb = static_cast<uint32_t>((r >> 23) & 0x7FFFFFu);
+            const int64_t eb = op.ref == r_mul ? 127 - (int64_t) ea + (int64_t) d - 24 : (int64_t) ea + 127 - (int64_t) d + 24;
+            uint32_t ua = (ea << 23) | ma | (static_cast<uint32_t>(r >> 47 & 1u) << 31);
+            uint32_t ub = (static_cast<uint32_t>(eb < 0 ? 0 : eb > 254 ? 254 : eb) << 23) | mb;
+            if (op.ref == r_add) { ua = (static_cast<uint32_t>(r >> 32) % 4u << 23) | ma; ub = (ua ^ 0x80000000u) + static_cast<uint32_t>(d) - 14u; }
+            a.push_back(bf(ua)); b.push_back(bf(ub));
+        }
+        std::vector<float> want(a.size()), ieee(a.size()), ftz(a.size()), hw(a.size());
+        for (size_t i = 0; i < a.size(); ++i) want[i] = op.ref(a[i], b[i]);
+        Bin c1{ &a, &b, op.fn, &ieee }, c2{ &a, &b, op.fn, &ftz }, c3{ &a, &b, op.hw, &hw };
+        bin_run(&c1);
+        under_ftz(bin_run, &c2);
+        under_ftz(bin_run, &c3);
+        long d_ieee = 0, d_ftz = 0, d_hw = 0, sub = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            d_ieee += !f_same(want[i], ieee[i]);
+            d_ftz += !f_same(want[i], ftz[i]);
+            d_hw += !f_same(want[i], hw[i]);
+            sub += std::fpclassify(want[i]) == FP_SUBNORMAL;
+        }
+        expect(d_ieee == 0, "IEEE arm equals IEEE", (double) d_ieee);
+        expect(d_ftz == 0, "FTZ arm equals IEEE", (double) d_ftz);
+        expect(!kFtz || d_hw > 0, "control: the bare hardware operation differs in the FTZ arm", (double) d_hw);
+        std::printf("%s: %zu pairs (%zu common), %ld subnormal results; FTZ arm differs: bare %ld, checked %ld\n", op.name, a.size(),
+                    n_common, sub, d_hw, d_ftz);
+    }
+
+    // NaN-keeping max and clamp
+    long mb = 0;
+    for (uint32_t a : sp)
+        for (uint32_t b : sp) {
+            const float m = pqx_fmax_nan(bf(a), bf(b)), o = nmax(bf(a), bf(b));
+            mb += !(f_same(m, o) || (m == 0.0f && o == 0.0f));   // the sign of max(+0, -0) is not part of the contract
+            const float c = pqx_fclamp_nan(bf(a), -65504.0f, 65504.0f), oc = std::isnan(bf(a)) ? bf(a) : std::fmin(std::fmax(bf(a), -65504.0f), 65504.0f);
+            mb += !f_same(c, oc);
+        }
+    expect(mb == 0, "NaN-keeping max and clamp", (double) mb);
+
+    // every bf16 x / first / second to fp16, and every bf16 bias of the unscale, in both arms
+    const float pairs[][2] = { { 1.0f, 1.0f }, { 1.5f, 1.25f }, { 3.0f, 7.0f }, { 1e18f, 1e18f }, { 1.8446744e19f, 3.4e19f },
+                               { 0.5f, 0.75f }, { NAN, NAN }, { INFINITY, NAN } };
+    std::vector<std::array<float, 3>> rin;
+    for (const auto& p : pairs) for (uint32_t x = 0; x < 65536; ++x) rin.push_back({ static_cast<float>(x), p[0], p[1] });
+    std::vector<uint16_t> r_ieee(rin.size()), r_ftz(rin.size());
+    Resc q1{ &rin, &r_ieee }, q2{ &rin, &r_ftz };
+    rescale_run(&q1);
+    under_ftz(rescale_run, &q2);
+    long rb = 0;
+    for (size_t i = 0; i < rin.size(); ++i) {
+        const uint16_t want = o_f16((bf(static_cast<uint32_t>(rin[i][0]) << 16) / rin[i][1]) / rin[i][2]);
+        rb += !h_same(want, r_ieee[i]) + !h_same(want, r_ftz[i]);
+    }
+    expect(rb == 0, "rescale of every bf16 by (first, second), both arms", (double) rb);
+    const float ys[] = { 0.0f, -0.0f, 1.0f, -1.0f, 3.14159f, 1e-40f, -1.4e-45f, 1.2e-38f, 1e38f, -3e38f, FLT_MAX, INFINITY, -INFINITY,
+                         NAN, 65504.0f, 0.1f, 6e-39f };
+    const float sc[][2] = { { 1.0f, 1.0f }, { 1.5f, 1.25f }, { 1e18f, 1e18f }, { 0.5f, 3.0f }, { NAN, NAN }, { 1.1e-19f, 1.1e-19f } };
+    std::vector<std::array<float, 6>> uin;
+    for (float y : ys)
+        for (const auto& s : sc)
+            for (int scaled = 0; scaled < 2; ++scaled) {
+                uin.push_back({ y, (float) scaled, s[0], s[1], 0.0f, 0.0f });
+                for (uint32_t bias = 0; bias < 65536; bias += 7) uin.push_back({ y, (float) scaled, s[0], s[1], 1.0f, (float) bias });
+            }
+    for (uint32_t h = 0; h < 65536; ++h)   // fp16 y without a scale, with and without a bias
+        for (uint32_t bias : { 0u, 0x8000u, 0x0001u, 0x3F80u, 0x7F7Fu, 0xFF80u, 0x7FC0u })
+            uin.push_back({ pqx_f16_to_f32(static_cast<uint16_t>(h)), 0.0f, 1.0f, 1.0f, bias == 0u ? 0.0f : 1.0f, (float) bias });
+    std::vector<uint16_t> u_ieee(uin.size()), u_ftz(uin.size());
+    Elem e1{ &uin, &u_ieee }, e2{ &uin, &u_ftz };
+    unscale_run(&e1);
+    under_ftz(unscale_run, &e2);
+    long ub = 0;
+    for (size_t i = 0; i < uin.size(); ++i) {
+        const auto& q = uin[i];
+        const uint16_t want = ref_unscale(q[0], q[1] != 0, q[2], q[3], q[4] != 0, static_cast<uint16_t>(q[5]));
+        ub += (want != u_ieee[i]) + (want != u_ftz[i]);
+    }
+    expect(ub == 0, "unscale and bias, fp32 and fp16 y, both arms", (double) ub);
+    std::printf("rescale cases %zu, unscale cases %zu\n", rin.size(), uin.size());
+
+    // closed-form s == 1 fast-path predicate: boundaries, special values, and worst-case adversarial rows
+    const uint16_t b4344 = bf16_bits(4344.0f);   // 4320 in bf16 (0x4587), exact <= 4344; next bf16 is 4352 (0x4588) > 4344
+    expect(pqx_bf16_auto_is_unit_scale(0u, 1.0f) && pqx_bf16_auto_is_unit_scale(0u, FLT_MAX),
+           "fast path accepts zero row for finite suh_max >= 1", 0);
+    expect(pqx_bf16_auto_is_unit_scale(0x0001u, 1e38f), "fast path accepts subnormal amax with large finite suh_max", 0);
+    expect(pqx_bf16_auto_is_unit_scale(b4344, 1.0f) && !pqx_bf16_auto_is_unit_scale(b4344 + 1u, 1.0f),
+           "fast path boundary at 4344 (bf16 4320 accepted, 4352 refused)", (double) b4344);
+    expect(pqx_bf16_auto_is_unit_scale(bf16_bits(2896.0f), 1.5f) &&
+           !pqx_bf16_auto_is_unit_scale(bf16_bits(2896.0f), std::nextafter(1.5f, INFINITY)),
+           "fast path exact 1-ULP boundary at 2896 * 1.5 == 4344.0f", 0);
+    for (uint32_t bad_a : { 0x7F80u, 0x7F81u, 0x7FC0u, 0x7FFFu })
+        expect(!pqx_bf16_auto_is_unit_scale(bad_a, 1.0f), "fast path refuses Inf/NaN amax", (double) bad_a);
+    for (float bad_sm : { -1.0f, -0.0f, 0.0f, std::nextafter(1.0f, 0.0f), INFINITY, -INFINITY, NAN })
+        expect(!pqx_bf16_auto_is_unit_scale(0u, bad_sm), "fast path refuses suh_max < 1, negative, Inf or NaN", bad_sm);
+    for (float sm : { 1.0f, 1.5f, 4344.0f / 4320.0f, 100.0f, 1e10f }) {
+        // Worst-case row under contract 0 <= suh_abs[k] <= suh_max: every element at max admissible |x| and suh_abs[k] == sm
+        const uint16_t hi_x = bf16_bits(4344.0f / sm);
+        if ((hi_x & 0x7FFFu) >= 0x7F80u || !pqx_bf16_auto_is_unit_scale(hi_x, sm)) continue;
+        std::vector<uint16_t> ax(256, hi_x), ao1(256), ao2(256), aw(256);
+        std::vector<float> asa(256, sm), as1(2), as2(2), aws(2);
+        ref_auto(ax.data(), asa.data(), sm, 256, aw.data(), aws.data());
+        long f1 = 0, f2 = 0;
+        Rows r1{ 1, 256, &ax, &asa, sm, &ao1, &as1, &f1 }, r2{ 1, 256, &ax, &asa, sm, &ao2, &as2, &f2 };
+        rows_run(&r1);
+        under_ftz(rows_run, &r2);
+        long ad = (aws[0] != 1.0f) + (aws[1] != 1.0f) + !f_same(aws[0], as1[0]) + !f_same(aws[1], as1[1]) +
+                  !f_same(aws[0], as2[0]) + !f_same(aws[1], as2[1]) + (f1 != 1) + (f2 != 1);
+        for (int64_t k = 0; k < 256; ++k) ad += !h_same(aw[k], ao1[k]) + !h_same(aw[k], ao2[k]);
+        expect(ad == 0, "worst-case boundary row at amax * suh_max <= 4344 is bit-exact s == 1 in both arms", (double) ad);
+    }
+
+    // rows of mode "auto": every value family x suh family x K x M, against the formula, in both arms
+    long rows = 0, s1 = 0, sg = 0, sn = 0, fast_ieee = 0, fast_ftz = 0, row_bad = 0;
+    for (int64_t K : { 128, 256, 384, 4096 })
+        for (int64_t M : { 1, 3, 5 })
+            for (int xf = 0; xf < 10; ++xf)
+                for (int sf = 0; sf < 6; ++sf) {
+                    float sm = 0.0f;
+                    const std::vector<uint16_t> x = make_x(xf, M * K, g);
+                    const std::vector<float> sa = make_suh(sf, K, g, sm);
+                    std::vector<uint16_t> want(M * K), o1(M * K), o2(M * K);
+                    std::vector<float> ws(2 * M), s1v(2 * M), s2v(2 * M);
+                    for (int64_t m = 0; m < M; ++m) ref_auto(x.data() + m * K, sa.data(), sm, K, want.data() + m * K, ws.data() + 2 * m);
+                    Rows c1{ M, K, &x, &sa, sm, &o1, &s1v, &fast_ieee }, c2{ M, K, &x, &sa, sm, &o2, &s2v, &fast_ftz };
+                    rows_run(&c1);
+                    under_ftz(rows_run, &c2);
+                    for (int64_t m = 0; m < M; ++m) {
+                        ++rows;
+                        long d = 0;
+                        for (int i = 0; i < 2; ++i) d += !f_same(ws[2 * m + i], s1v[2 * m + i]) + !f_same(ws[2 * m + i], s2v[2 * m + i]);
+                        for (int64_t k = 0; k < K; ++k) d += !h_same(want[m * K + k], o1[m * K + k]) + !h_same(want[m * K + k], o2[m * K + k]);
+                        row_bad += d != 0;
+                        if (d && row_bad <= 5)
+                            std::printf("row K=%lld M=%lld xf=%d sf=%d m=%lld: %ld differences\n", (long long) K, (long long) M, xf, sf, (long long) m, d);
+                        const float f = ws[2 * m];
+                        (std::isnan(f) ? sn : f == 1.0f && ws[2 * m + 1] == 1.0f ? s1 : sg) += 1;
+                    }
+                }
+    expect(row_bad == 0, "auto rows equal the formula, both arms", (double) row_bad);
+    expect(s1 > 0 && sg > 0 && sn > 0 && fast_ieee > 0 && fast_ieee == fast_ftz,
+           "rows with s == 1 (including fast path), s > 1 and NaN all occur identically in both arms", (double) fast_ieee);
+    std::printf("auto rows %ld: s == 1 %ld (fast %ld), s > 1 %ld, NaN %ld\n", rows, s1, fast_ieee, sg, sn);
+    return done("BF16_MATH");
+}
+'''
+
+
+HARNESS_BF16_ROTATIONS = PRE_BF16 + r'''
+int main() {
+    for (size_t i = 0; i < 4; ++i) {
+        const std::string s = "suhs[" + std::to_string(i) + "] is required", v = "svhs[" + std::to_string(i) + "] is required";
+        expect(!refused([&] { pqx_bf16_check_rotations(i, true, true, "bf16"); }), "suh and svh given: accepted", (double) i);
+        expect(reason([&] { pqx_bf16_check_rotations(i, false, true, "bf16"); }).find(s) != std::string::npos,
+               "a None suh refused by name", (double) i);
+        expect(reason([&] { pqx_bf16_check_rotations(i, true, false, "bf16"); }).find(v) != std::string::npos,
+               "a None svh refused by name", (double) i);
+        expect(reason([&] { pqx_bf16_check_rotations(i, false, false, "bf16"); }).find(s) != std::string::npos,
+               "a None suh and svh refused", (double) i);
+    }
+    return done("BF16_ROTATIONS");
+}
+'''
+
+HARNESS_BF16_DEVICE = PRE_BF16 + r'''
+static_assert(kPqxBf16MaxGemmDevices == @MAX_DEVICES@, "the device bound differs from MAX_DEVICES of exl3_devctx.cuh");
+static_assert(kPqxBf16GemmTileRowsMax == @TILE_ROWS_MAX@, "the row tile bound differs from the exl3_gemm shapes");
+int main() {
+    for (int64_t d : { 0, 1, 15 })
+        expect(!refused([&] { pqx_bf16_check_gemm_device(d, "bf16"); }), "device ordinal in [0, 16) accepted", (double) d);
+    for (int64_t d : { int64_t(-1), int64_t(16), int64_t(64), std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max() })
+        expect(reason([&] { pqx_bf16_check_gemm_device(d, "bf16"); }).find("(got " + std::to_string(d) + ")") != std::string::npos,
+               "device ordinal outside [0, 16) refused with its value", (double) d);
+    return done("BF16_DEVICE");
+}
+'''
+
+# The per-device order of pqx_multi_gemv_bf16 on ROCm, with fake device calls: each call gives its log of device calls
+# and launches, then " | " and the refusal or the exception, if any.
+HARNESS_BF16_ORDER = PRE_BF16 + r'''
+struct Ops {
+    int warp = 32, capturing_stream = -1, events = 0, prewarms = 0;
+    bool fail_new = false, fail_prewarm = false, fail_wait = false, fail_record = false;
+    std::vector<std::string> log;
+    int warp_size() { log.push_back("warp"); return warp; }
+    bool capturing(int s) const { return s == capturing_stream; }
+    void prewarm(int s) { ++prewarms; log.push_back("prewarm " + std::to_string(s)); if (fail_prewarm) throw std::runtime_error("prewarm failed"); }
+    int new_event() { log.push_back("new"); if (fail_new) throw std::runtime_error("new_event failed"); return 100 + events++; }
+    void wait(int s, int e) { log.push_back("wait " + std::to_string(s) + " " + std::to_string(e)); if (fail_wait) throw std::runtime_error("wait failed"); }
+    void record(int e, int s) { log.push_back("record " + std::to_string(e) + " " + std::to_string(s)); if (fail_record) throw std::runtime_error("record failed"); }
+};
+using Order = PqxBf16DeviceOrder<int, int>;
+static std::string call(Order& o, Ops& ops, int s, bool throws = false) {
+    ops.log.clear();
+    const std::string r = reason([&] {
+        pqx_bf16_ordered(o, s, ops, 3, "bf16", [&] { ops.log.push_back("launch"); if (throws) throw std::runtime_error("launch failed"); });
+    });
+    std::string out;
+    for (const std::string& l : ops.log) out += (out.empty() ? "" : ", ") + l;
+    return r.empty() ? out : out + " | " + r;
+}
+static void is(const std::string& got, const std::string& want, const char* what) {
+    expect(got == want, what, 0);
+    if (got != want) std::printf("  got  [%s]\n  want [%s]\n", got.c_str(), want.c_str());
+}
+static bool has(const std::string& got, const char* part) { return got.find(part) != std::string::npos; }
+int main() {
+    Order o;
+    Ops ops;
+    ops.capturing_stream = 1;
+    std::string r = call(o, ops, 1);
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "first call on device 3") && has(r, "outside graph capture") && !o.warm &&
+           !o.has_event && !o.has_tail && !o.faulted && ops.prewarms == 0, "cold: a capturing stream refused before any launch", 0);
+    ops.capturing_stream = -1;
+    ops.warp = 64;
+    r = call(o, ops, 1);
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "32-lane waves") && has(r, "warpSize 64") && !o.warm && !o.has_event && ops.prewarms == 0,
+           "cold: warpSize 64 refused before any launch", 0);
+    ops.warp = 32;
+    ops.fail_new = true;
+    is(call(o, ops, 1), "warp, new | new_event failed", "cold: event creation failure happens before prewarm and launch");
+    expect(!o.warm && !o.has_event && !o.has_tail && !o.faulted && ops.prewarms == 0, "failed event creation leaves clean state", 0);
+    ops.fail_new = false;
+    is(call(o, ops, 1), "warp, new, prewarm 1, launch, record 100 1", "cold eager call: event before prewarm and launch, then record");
+    expect(o.warm && o.has_event && o.has_tail && !o.faulted && o.tail_stream == 1 && o.tail == 100, "the first completed call warms the device", 0);
+    is(call(o, ops, 1), "launch, record 100 1", "same stream: no wait, the tail recorded again");
+    is(call(o, ops, 2), "wait 2 100, launch, record 100 2", "another stream: wait for the tail first, then record");
+    expect(o.tail_stream == 2, "the tail moves to the stream of the last eager call", 0);
+    ops.capturing_stream = 3;
+    is(call(o, ops, 3), "launch", "warm capture: no external wait or record");
+    expect(o.tail_stream == 2 && o.has_tail, "a capture leaves the tail", 0);
+    ops.capturing_stream = -1;
+    is(call(o, ops, 2), "launch, record 100 2", "eager call on the tail stream after a capture: no wait");
+    is(call(o, ops, 1, true), "wait 1 100, launch, record 100 1 | launch failed", "a launch that throws still records its tail");
+    expect(o.tail_stream == 1 && o.warm && !o.faulted, "the tail follows the failed call", 0);
+    expect(ops.events == 1 && ops.prewarms == 1, "one event and one prewarm for the device", 0);
+
+    // Cold prewarm failure (e.g. slot 0 allocation failed): never launches, never marks warm, refuses capture
+    Order p;
+    Ops pops;
+    pops.fail_prewarm = true;
+    is(call(p, pops, 1), "warp, new, prewarm 1, record 100 1 | prewarm failed", "failed prewarm refuses before launch");
+    expect(!p.warm && p.has_event && p.has_tail && !p.faulted && p.tail_stream == 1, "failed prewarm leaves device cold", 0);
+    pops.capturing_stream = 2;
+    r = call(p, pops, 2);
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "outside graph capture"), "capture still refused after failed prewarm", 0);
+    pops.capturing_stream = -1;
+    pops.fail_prewarm = false;
+    is(call(p, pops, 2), "warp, wait 2 100, prewarm 2, launch, record 100 2", "retry waits on previous tail before prewarm");
+    expect(p.warm && !p.faulted, "device warms once prewarm and launch succeed", 0);
+
+    // Cold call whose launch throws: retry on another stream waits BEFORE prewarm
+    Order c;
+    Ops cops;
+    is(call(c, cops, 1, true), "warp, new, prewarm 1, launch, record 100 1 | launch failed", "cold call whose launch throws");
+    expect(!c.warm && c.has_tail && c.tail_stream == 1, "a failed cold call records its tail but does not warm the device", 0);
+    cops.capturing_stream = 2;
+    r = call(c, cops, 2);
+    expect(r.rfind("warp | ", 0) == 0 && has(r, "outside graph capture"), "capture still refused after a failed cold call", 0);
+    cops.capturing_stream = -1;
+    is(call(c, cops, 2), "warp, wait 2 100, prewarm 2, launch, record 100 2", "the next eager call orders before prewarm and launch");
+    expect(c.warm, "then the device is warm", 0);
+
+    // Record failure after launch: device is faulted; all subsequent eager and capture calls refused without launching
+    Order f;
+    Ops fops;
+    is(call(f, fops, 1), "warp, new, prewarm 1, launch, record 100 1", "warm device before record failure");
+    fops.fail_record = true;
+    is(call(f, fops, 1), "launch, record 100 1 | record failed", "record failure propagates");
+    expect(f.faulted && !f.has_tail, "record failure marks device faulted and clears tail", 0);
+    fops.fail_record = false;
+    r = call(f, fops, 1);
+    expect(r.rfind(" | ", 0) == 0 && has(r, "ordering event record failed on device 3"), "faulted: same-stream eager refused without launch", 0);
+    r = call(f, fops, 2);
+    expect(r.rfind(" | ", 0) == 0 && has(r, "ordering event record failed on device 3"), "faulted: cross-stream eager refused without launch", 0);
+    fops.capturing_stream = 3;
+    r = call(f, fops, 3);
+    expect(r.rfind(" | ", 0) == 0 && has(r, "ordering event record failed on device 3"), "faulted: capture refused without launch", 0);
+    return done("BF16_ORDER");
+}
+'''
+
+
 # Issue #8: the lines that must exist only in a ROCm build of csrc/bindings.cpp
 ROCM_ONLY = ('#include "rocm/quant/exl3_gemv_multirow_rdna.cuh"', 'm.def("rdna_moe",', 'm.def("rdna_moe_fits",',
              'm.def("rdna_moe_prewarm",')
@@ -799,9 +1622,8 @@ ROCM_SCOPE_CONTROLS = {   # source with the needle X -> whether X is ROCm-only
 _CPP_COMMENT_OR_STR = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
 
 
-def rocm_only_findings(text: str, needles=ROCM_ONLY) -> list:
-    """The needles that are not on exactly one code line inside `#if defined(USE_ROCM)`: every enclosing conditional
-    in its #if branch, not disabled by `#if 0`, and no other one that names USE_ROCM. Comments do not count."""
+def needle_frames(text: str, needles) -> tuple:
+    """({needle: [the enclosing conditionals of each code line that holds it]}, errors). Comments do not count."""
     cleaned = _CPP_COMMENT_OR_STR.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "\n" * m.group(0).count("\n"), text)
     stack, found = [], {n: [] for n in needles}
     for code in cleaned.splitlines():
@@ -809,14 +1631,22 @@ def rocm_only_findings(text: str, needles=ROCM_ONLY) -> list:
         if d and d.group(1).startswith("if"):
             stack.append(" ".join(f"#{d.group(1)} {d.group(2)}".split()))
         elif d and not stack:
-            return [f"#{d.group(1)} without #if"]
+            return None, [f"#{d.group(1)} without #if"]
         elif d:
             stack[-1:] = [] if d.group(1) == "endif" else [f"#{d.group(1)}"]   # #elif or #else: not the #if branch
         else:
             for n in needles:
                 if n in code:
                     found[n].append(list(stack))
-    bad = [f"unterminated {stack}"] if stack else []
+    return found, [f"unterminated {stack}"] if stack else []
+
+
+def rocm_only_findings(text: str, needles=ROCM_ONLY) -> list:
+    """The needles that are not on exactly one code line inside `#if defined(USE_ROCM)`: every enclosing conditional
+    in its #if branch, not disabled by `#if 0`, and no other one that names USE_ROCM. Comments do not count."""
+    found, bad = needle_frames(text, needles)
+    if found is None:
+        return bad
     for n, frames in found.items():
         if len(frames) != 1 or "#if defined(USE_ROCM)" not in frames[0] or any(
                 not f.startswith("#if") or re.fullmatch(r"#if\s+\(*0\)*", f) or ("USE_ROCM" in f and f != "#if defined(USE_ROCM)")
@@ -827,6 +1657,27 @@ def rocm_only_findings(text: str, needles=ROCM_ONLY) -> list:
 
 def rocm_scope_control_failures() -> list:
     return [src for src, want in ROCM_SCOPE_CONTROLS.items() if (not rocm_only_findings(src, ("X",))) != want]
+
+
+# The fused BF16 helpers: lines that every build of csrc/bindings.cpp (CUDA and ROCm) must hold
+BF16_BINDINGS = ('#include "pqx_bf16_fused.cuh"', 'm.def("bf16_rescale_to_fp16",', 'm.def("fp32_unscale_to_bf16_into",',
+                 'm.def("pqx_multi_gemv_bf16",')
+BOTH_SCOPE_CONTROLS = {   # source with the needle X -> whether X is in every build
+    "X": True, "#if defined(USE_ROCM)\n#endif\nX": True, "#if defined(USE_ROCM)\nX\n#endif": False,
+    "#if !defined(USE_ROCM)\nX\n#endif": False, "#ifdef Y\nX\n#endif": False, "#if 1\nX\n#endif": False,
+    "#if 0\n#else\nX\n#endif": False, "// X": False, "/* X */": False, "X\nX": False, "": False, "#endif\nX": False}
+
+
+def both_platform_findings(text: str, needles=BF16_BINDINGS) -> list:
+    """The needles that are not on exactly one code line outside every conditional. Comments do not count."""
+    found, bad = needle_frames(text, needles)
+    if found is None:
+        return bad
+    return bad + [f"{n} must be on one line outside every #if, found under {frames}" for n, frames in found.items() if frames != [[]]]
+
+
+def both_scope_control_failures() -> list:
+    return [src for src, want in BOTH_SCOPE_CONTROLS.items() if (not both_platform_findings(src, ("X",))) != want]
 
 
 def grab(pattern: str, text: str, rel: str) -> str:
@@ -862,7 +1713,7 @@ def build_run(td: Path, name: str, code: str, flags: list) -> tuple:
     src.write_text(code)
     cc = subprocess.run(["g++", "-std=c++17", *flags, str(src), "-o", str(exe)], capture_output=True, text=True)
     if cc.returncode != 0:
-        return -1, "COMPILE: " + cc.stderr[-1500:]
+        return -1, "COMPILE: " + cc.stderr[:1500]   # the first errors name the cause
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
     return run.returncode, run.stdout.strip()
 
@@ -962,11 +1813,58 @@ def main() -> int:
         run("issue8_scalars_ofast_control", lambda: h8(HARNESS_8_SCALARS), OFAST)
         run("issue8_disjoint", lambda: h8(HARNESS_8_DISJOINT), O3)
         run("issue8_prewarm", lambda: h8(HARNESS_8_PREWARM), O3)
+
+        q = "csrc/vendor/exllamav3_ext/quant/"
+
+        def gemm_expr(pattern):   # the trellis offset of the coop GEMM: one expression in the CUDA and the RDNA inner
+            got = {grab(pattern, rd(r), r) for r in (q + "exl3_gemm_inner.cuh", q8 + "exl3_gemm_inner_rdna.cuh")}
+            if len(got) != 1:
+                raise Missing(f"the CUDA and RDNA GEMM inners differ: {sorted(got)}")
+            return got.pop()
+
+        def tile_rows():
+            rows = [int(x) for m in re.findall(r"^#define\s+EXL3_GEMM_TILESIZE_M\s+(.+)$", rd(q + "exl3_kernel_map.cuh"), re.M)
+                    for x in m.split(",")]
+            if not rows:
+                raise Missing("no EXL3_GEMM_TILESIZE_M in exl3_kernel_map.cuh")
+            return str(max(rows))
+        vendored = {
+            "@GEMV_INDEX@": lambda: grab(r"constexpr int tile_elements = Exl3Width<bits>::tile_u16;.*?"
+                                         r"\(B \+ (\(k_tile \* n_tiles \+ tile_n\) \* tile_elements)\);", mr, mrel),
+            "@GEMM_STRIDE_K@": lambda: gemm_expr(r"\bint gl_b_stride_k = (blocks_n_full \* TILEBLOCKS_K \* TILE_U16);"),
+            "@GEMM_STRIDE_N@": lambda: gemm_expr(r"\bint gl_b_stride_n = (TILEBLOCKS_N \* TILE_U16);"),
+            "@GEMM_INDEX@": lambda: gemm_expr(r"gl_b_ptr = B \+ (slice0_k \* gl_b_stride_k \+ slice0_n \* gl_b_stride_n);"),
+            "@GEMM_SLICE_END@": lambda: gemm_expr(r"\bslice_end\s*=\s*(tiles_k \* tiles_n \* \(blockIdx\.x \+ 1\)) / num_slices;"),
+            "@GEMM_REDUCE_END@": lambda: grab(r"if \((total \* \(b \+ 1\)) / num_slices > beg\)", rd(q + "exl3_gemm_inner.cuh"), q + "exl3_gemm_inner.cuh"),
+            "@TILE_ROWS_MAX@": tile_rows,
+            "@MAX_DEVICES@": lambda: grab(r"^#define\s+MAX_DEVICES\s+(\d+)\s*$", rd(q + "exl3_devctx.cuh"), q + "exl3_devctx.cuh")}
+
+        def bf16(harness):   # the whole header as it is; a tree without it fails here, by name
+            def make():
+                missing = [r for r in ("csrc/pqx_bf16_fused.cuh", "csrc/pqx_bf16_fused.cu") if not (root / r).is_file()]
+                if missing:
+                    raise Missing(f"no {', '.join(missing)}")
+                text = harness
+                for key, value in vendored.items():
+                    text = text.replace(key, value()) if key in text else text
+                return text
+            return make
+        bf16_flags = O3 + ["-DPQX_BF16_HOST_TEST", "-DPQX_COMPAT_HOST_TEST", "-I", str(root / "csrc")]
+        run("bf16_guards", bf16(HARNESS_BF16_GUARDS), bf16_flags)
+        run("bf16_math", bf16(HARNESS_BF16_MATH), bf16_flags)
+        run("bf16_rotations", bf16(HARNESS_BF16_ROTATIONS), bf16_flags)
+        run("bf16_device", bf16(HARNESS_BF16_DEVICE), bf16_flags)
+        run("bf16_order", bf16(HARNESS_BF16_ORDER), bf16_flags)
     scope = [f"FAIL: scope control {src!r}" for src in rocm_scope_control_failures()] + [
         f"FAIL: csrc/bindings.cpp: {f}" for f in rocm_only_findings(bc)]
     results["issue8_rocm_guard"] = (1 if scope else 0, "\n".join(scope + [
         f"ISSUE8_ROCM_GUARD lines={len(ROCM_ONLY)} controls={len(ROCM_SCOPE_CONTROLS)} fail={len(scope)}"]))
     print(f"== issue8_rocm_guard rc={results['issue8_rocm_guard'][0]}\n{results['issue8_rocm_guard'][1]}", flush=True)
+    both = [f"FAIL: scope control {src!r}" for src in both_scope_control_failures()] + [
+        f"FAIL: csrc/bindings.cpp: {f}" for f in both_platform_findings(bc)]
+    results["bf16_bindings"] = (1 if both else 0, "\n".join(both + [
+        f"BF16_BINDINGS lines={len(BF16_BINDINGS)} controls={len(BOTH_SCOPE_CONTROLS)} fail={len(both)}"]))
+    print(f"== bf16_bindings rc={results['bf16_bindings'][0]}\n{results['bf16_bindings'][1]}", flush=True)
 
     def control_failed_at_runtime(key: str, tag: str) -> bool:
         rc, out = results[key]
@@ -976,7 +1874,9 @@ def main() -> int:
           and results["issue11"][0] == 0 and control_failed_at_runtime("issue11_control_32bit_min", "ISSUE11")
           and results["issue1"][0] == 0 and results["issue7_plan"][0] == 0 and results["issue7_C"][0] == 0
           and all(results[k][0] == 0 for k in ("issue12", "issue9_max_rows", "issue9_scratch", "issue9_scratch_hip", "issue8_fits",
-                                               "issue8_scalars", "issue8_disjoint", "issue8_prewarm", "issue8_rocm_guard"))
+                                               "issue8_scalars", "issue8_disjoint", "issue8_prewarm", "issue8_rocm_guard",
+                                               "bf16_guards", "bf16_math", "bf16_bindings", "bf16_rotations",
+                                               "bf16_device", "bf16_order"))
           and control_failed_at_runtime("issue7_C_ofast_control", "ISSUE7_C")
           and control_failed_at_runtime("issue8_scalars_ofast_control", "ISSUE8_SCALARS") and not unbound)
     print("issue7 float arguments checked:", named)

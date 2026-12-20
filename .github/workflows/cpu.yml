@@ -68,7 +68,7 @@ jobs:
           unpack="$(mktemp -d)"
           tar -xzf "$RUNNER_TEMP/sdist/pqx_ext-0.2.0.tar.gz" -C "$unpack"
           test -f "$unpack/pqx_ext-0.2.0/setup.py"
-          test "$(find "$unpack/pqx_ext-0.2.0/csrc" -type f | wc -l)" -eq 221
+          test "$(find "$unpack/pqx_ext-0.2.0/csrc" -type f | wc -l)" -eq 223
 
       - name: Host test of the pqx_compat.cuh reference forms
         run: |
@@ -77,8 +77,9 @@ jobs:
             tools/test_pqx_compat_ref.cpp -o "$RUNNER_TEMP/test_pqx_compat_ref"
           "$RUNNER_TEMP/test_pqx_compat_ref"
 
-      # Slices of csrc/ (hipify max/min, reconstruct_slice index limits, finite scalars) at -O3 and the -Ofast control.
-      - name: Host tests of the csrc guards of issues 1, 6 and 7
+      # Slices of csrc/ (hipify max/min, reconstruct_slice index limits, finite scalars, rdna_moe, the fused BF16 helpers)
+      # at -O3, with the -Ofast and FTZ controls.
+      - name: Host tests of the csrc guards
         run: python -I -B tools/test_csrc_guards.py
 
       # -O3 must refuse every non-finite or unsupported K; the -Ofast control must not, which is why setup.py omits it.

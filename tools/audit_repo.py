@@ -165,7 +165,9 @@ def _():
     assert M["version"] == VERSION and M["compat_header"] == "csrc/pqx_compat.cuh"
     assert M["files"] == CSRC, "manifest files map differs from csrc/"
     counts = {k: len(v) for k, v in M["sources"].items()}
-    assert counts == {"cuda": 125, "rocm": 104, "optionb": 6, "ext_rates": 2}, counts
+    assert counts == {"cuda": 126, "rocm": 105, "optionb": 6, "ext_rates": 2}, counts
+    both = [s for s in ("csrc/pqx_bf16_fused.cu",) if s not in M["sources"]["cuda"] or s not in M["sources"]["rocm"]]
+    assert not both, f"not in the CUDA and the ROCm _C sources: {both}"
     missing = [s for s in sum(M["sources"].values(), []) if s not in CSRC]
     assert not missing, missing
     enc = [s for s in sum(M["sources"].values(), []) if re.search(r"viterbi|quantize|encode", s, re.I)]
@@ -311,6 +313,25 @@ def _():
     for fn in ("rdna_moe", "rdna_moe_fits", "rdna_moe_prewarm"):
         assert f'm.def("{fn}", &pqx_{fn}, "{fn}"' in bc, f"_C.{fn} not bound to its checked wrapper"
     assert re.search(r"warp_?[sS]ize == 32", bc) and "// ---- rdna_moe guards" in bc, "rdna_moe: warpSize check and guards"
+    assert not g.both_scope_control_failures(), g.both_scope_control_failures()
+    assert not g.both_platform_findings(bc), g.both_platform_findings(bc)   # the fused BF16 helpers: CUDA and ROCm
+    fh, fc = read("csrc/pqx_bf16_fused.cuh"), read("csrc/pqx_bf16_fused.cu")
+    for guard in ('mode == "auto" || mode == "clamp" || mode == "off"', "K > 0 && K % 128 == 0", "!has_out_scale",
+                  "!(y_half && has_scale)", "col_offset <= out_cols - n", "bias_len == n", "n_pad[i]", "sum == out_cols",
+                  "!(mcg && mul1)", "M <= int_max / K && M <= int_max / max_n_pad", "c_bytes >= need", "exceeds its storage",
+                  "address range wraps", "overlaps the input", "// ---- bf16 fused guards", "// ---- end of bf16 fused guards",
+                  "shapes[i][0] <= int_max / shapes[i][2] / shapes[i][1]", "K <= int_max / kPqxBf16GemmTileRowsMax",
+                  "dev >= 0 && dev < kPqxBf16MaxGemmDevices", "TORCH_CHECK(has_suh,", "TORCH_CHECK(has_svh,",
+                  "ops.wait(stream, s.tail)", "TORCH_CHECK(!capturing,"):
+        assert guard in fh, f"pqx_bf16_fused.cuh missing guard: {guard}"
+    for guard in ("is_contiguous() && !t.is_neg() && !t.is_conj() && t.has_storage()", "CUDAGuard device_guard(dev)",
+                  "getCurrentCUDAStream(dev.index()).stream()", "cudaPeekAtLastError()", "pqx_bf16_check_disjoint(written",
+                  "pqx_bf16_check_gemm_device(dev.index(), who);", "kPqxBf16MaxGemmDevices == MAX_DEVICES",
+                  "pqx_bf16_check_rotations(i, suhs[i].has_value(), svhs[i].has_value(), who);",
+                  "pqx_bf16_ordered(orders[dev.index()], stream, ops, dev.index(), who, launch);"):
+        assert guard in fc, f"pqx_bf16_fused.cu missing: {guard}"
+    for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "__fmaf", "fmaf("):
+        assert bad not in fc and bad not in fh, f"pqx_bf16_fused: {bad}"
     assert "pqx_rdna_moe_run_prewarm" in bc and "cudaStreamSynchronize" in bc, "rdna_moe: checked prewarm publication"
     hc = read("csrc/optionb/optionb_moe_host.cu")
     assert "#include <cmath>" in hc and hc.index("std::isfinite(act_limit2)") < hc.index("act_limit_ = (float) act_limit;"), (
@@ -323,7 +344,8 @@ def _():
         "xh_" not in read("csrc/ext_rates/ext_rates_plan.h")), "ExtRatesPlan: reconstruct-only plans and a guarded weak-reference scratch pool (#9)"
     ps = xh[xh.index("ExtRatesPlan::poison_scratch()"):xh.index("ExtRatesPlan::info()")]
     assert "check_prepared();" in ps and "CUDAGuard guard(device_);" in ps and "fill_(" not in ps, "ExtRatesPlan::poison_scratch guards (#9)"
-    return "reconstruct_slice guards, ROCm-only rdna_moe, OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present"
+    return ("reconstruct_slice guards, ROCm-only rdna_moe, both-platform fused BF16 helpers and their guards, "
+            "OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present")
 
 
 FAKE_TORCH = r'''
