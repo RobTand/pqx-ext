@@ -303,6 +303,15 @@ def _():
     for fn in ("exl3_moe", "exl3_moe_coop", "had_r_128", "had_r_128_batch", "had_r_128_quant_int8",   # issue #7
                "act_mul_had_r_128_quant_int8", "had_r_128_dequant_int32", "igemm_had_dequant"):
         assert f'm.def("{fn}", &finite_args<&{fn}>::call, "{fn}");' in bc, f"_C.{fn} not bound through finite_args<>"
+    spec = importlib.util.spec_from_file_location("test_csrc_guards", ROOT / "tools" / "test_csrc_guards.py")
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    assert not g.rocm_scope_control_failures(), g.rocm_scope_control_failures()
+    assert not g.rocm_only_findings(bc), g.rocm_only_findings(bc)   # issue #8: rdna_moe is not built on CUDA
+    for fn in ("rdna_moe", "rdna_moe_fits", "rdna_moe_prewarm"):
+        assert f'm.def("{fn}", &pqx_{fn}, "{fn}"' in bc, f"_C.{fn} not bound to its checked wrapper"
+    assert re.search(r"warp_?[sS]ize == 32", bc) and "// ---- rdna_moe guards" in bc, "rdna_moe: warpSize check and guards"
+    assert "pqx_rdna_moe_run_prewarm" in bc and "cudaStreamSynchronize" in bc, "rdna_moe: checked prewarm publication"
     hc = read("csrc/optionb/optionb_moe_host.cu")
     assert "#include <cmath>" in hc and hc.index("std::isfinite(act_limit2)") < hc.index("act_limit_ = (float) act_limit;"), (
         "OptionBMoePlan: act_limit and act_limit2 finite checks before the fp32 cast")
@@ -314,7 +323,7 @@ def _():
         "xh_" not in read("csrc/ext_rates/ext_rates_plan.h")), "ExtRatesPlan: reconstruct-only plans and a guarded weak-reference scratch pool (#9)"
     ps = xh[xh.index("ExtRatesPlan::poison_scratch()"):xh.index("ExtRatesPlan::info()")]
     assert "check_prepared();" in ps and "CUDAGuard guard(device_);" in ps and "fill_(" not in ps, "ExtRatesPlan::poison_scratch guards (#9)"
-    return "reconstruct_slice guards, OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present"
+    return "reconstruct_slice guards, ROCm-only rdna_moe, OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present"
 
 
 FAKE_TORCH = r'''

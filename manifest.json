@@ -1,7 +1,7 @@
 {
  "compat_header": "csrc/pqx_compat.cuh",
  "files": {
-  "csrc/bindings.cpp": "dd2d54adc7f640a8e208f949ce2b8bd8b81bfd4ceb8cf02adf9ddc05ac4056b7",
+  "csrc/bindings.cpp": "f719b8b7e2ec1d1efee8c515b77239d69683d11de91248748e09ae331eba9968",
   "csrc/ext_rates/ext_rates_bind.cpp": "7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646",
   "csrc/ext_rates/ext_rates_dev.cuh": "4265c08cde6ede7aeec6a1df887cd02acd154da200fc3202aa9061c09e54ebb8",
   "csrc/ext_rates/ext_rates_host.cu": "d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729",
@@ -231,9 +231,9 @@
  "rocm_force_include": "csrc/vendor/exllamav3_ext/rocm/compat.h",
  "rocm_include_dir": "csrc/vendor/exllamav3_ext/rocm/include",
  "source_digests": {
-  "cuda": "5a822866b827ac789b28639947f90fe82d3194a42f0b619000cf994deee8359b",
-  "rocm": "f3b7df359a1e1e1effa7b8c29c804794a03508e6beed59f0e5994de115482248",
-  "rocm-portable": "28cedb8fc9ae567c65c9285d0651eb83dc8b97a548ebbf9db335f45e70999ba5"
+  "cuda": "6075aa89afd1396eb7b8d055d17dece08701c0538ce2d0115407321eaad3c252",
+  "rocm": "b0611a7f89c7ca9cd9ea9c422d600332eca56472060ed59c33e2a8616ad959c6",
+  "rocm-portable": "797c055c6091a2ece8468caa5727eb9b595729f69f0396f1209e814c1f985cf1"
  },
  "sources": {
   "cuda": [
