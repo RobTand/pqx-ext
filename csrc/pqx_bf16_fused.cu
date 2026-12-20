@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "pqx_bf16_fused.cuh"
+#include "pqx_gemv_bf16_epilogue.cuh"
 #include "quant/exl3_devctx.cuh"
 #include "quant/exl3_gemm.cuh"
 #if defined(USE_ROCM)
@@ -23,6 +24,8 @@
 #endif
 
 static_assert(kPqxBf16MaxGemmDevices == MAX_DEVICES, "pqx_bf16_fused: the device bound differs from exl3_devctx.cuh");
+static_assert(static_cast<int>(PqxBf16Mode::kAuto) == kPqxEpiAuto && static_cast<int>(PqxBf16Mode::kClamp) == kPqxEpiClamp &&
+              static_cast<int>(PqxBf16Mode::kOff) == kPqxEpiOff, "pqx_bf16_fused: the stacked kernels number the modes as PqxBf16Mode");
 
 namespace {
 
@@ -366,6 +369,29 @@ int64_t gemm_max_slices(int dev, const char* who)
 #endif
 }
 
+// The multiprocessor count of dev, and (ROCm) the 32-lane waves that the stacked kernels need. No synchronization.
+int64_t epi_num_sms(int64_t dev, const char* who)
+{
+    int n = 0;
+    const cudaError_t e = cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, static_cast<int>(dev));
+    TORCH_CHECK(e == cudaSuccess && n > 0, who, ": cudaDeviceGetAttribute(multiProcessorCount) failed on device ", dev, ": ",
+                cudaGetErrorString(e));
+    return n;
+}
+
+void epi_check_waves(int64_t dev, const char* who)
+{
+#if PQX_HIP
+    int warp = 0;
+    const cudaError_t e = cudaDeviceGetAttribute(&warp, cudaDevAttrWarpSize, static_cast<int>(dev));
+    TORCH_CHECK(e == cudaSuccess && warp == 32, who, ": the stacked kernels need 32-lane waves; device ", dev,
+                " has warpSize ", warp);
+#else
+    (void) dev;
+    (void) who;
+#endif
+}
+
 #if defined(USE_ROCM)
 // The device calls of pqx_bf16_ordered (pqx_bf16_fused.cuh) on one device
 struct RocmOrderOps
@@ -589,4 +615,195 @@ void pqx_multi_gemv_bf16(
 #else
     launch();
 #endif
+}
+
+c10::optional<at::Tensor> pqx_bf16_rescale_had128(
+    const at::Tensor& x_bf16,
+    const std::vector<at::Tensor>& suhs,
+    const at::Tensor& out_a_had,
+    const at::Tensor& out_sa_part,
+    const c10::optional<at::Tensor>& suh_abs,
+    const c10::optional<at::Tensor>& suh_max,
+    const std::string& mode,
+    const c10::optional<at::Tensor>& out_scale)
+{
+    static const char* const kSuh[] = { "suhs[0]", "suhs[1]", "suhs[2]", "suhs[3]" };
+    const char* who = "pqx_bf16_rescale_had128";
+    const PqxBf16Mode m = pqx_bf16_mode(mode, who);
+    const size_t S = suhs.size();
+    TORCH_CHECK(S >= 1 && S <= static_cast<size_t>(kPqxEpiMaxSuh), who, ": give 1 to ", kPqxEpiMaxSuh, " suhs (got ", S, ")");
+    const at::Device dev = device_of(x_bf16, who, "x_bf16");
+    const at::cuda::CUDAGuard device_guard(dev);
+    std::vector<PqxBf16Span> read = rescale_reads(x_bf16, suh_abs, suh_max, m, out_scale.has_value(), dev, who);
+    const int64_t M = x_bf16.size(0), K = x_bf16.size(1), ns = static_cast<int64_t>(S);
+    PqxRescaleHadParams p{};
+    for (size_t j = 0; j < S; ++j)
+    {
+        read.push_back(tensor_span(suhs[j], who, kSuh[j], dev, at::kHalf, { K }, 8));
+        p.suh[j] = ptr<uint16_t>(suhs[j]);
+    }
+    std::vector<PqxBf16Span> written{ tensor_span(out_a_had, who, "out_a_had", dev, at::kFloat, { ns, M, K }, 16),
+                                      tensor_span(out_sa_part, who, "out_sa_part", dev, at::kFloat, { ns, M, K / 128 }, 4) };
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
+    c10::optional<at::Tensor> scale;
+    if (m == PqxBf16Mode::kAuto)
+    {
+        if (out_scale)
+            scale = *out_scale;
+        else
+        {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            const cudaError_t e = cudaStreamIsCapturing(stream, &st);
+            TORCH_CHECK(e == cudaSuccess, who, ": cudaStreamIsCapturing failed: ", cudaGetErrorString(e));
+            TORCH_CHECK(st == cudaStreamCaptureStatusNone, who, ": mode \"auto\" needs a preallocated out_scale of shape (",
+                        M, ", 2) float32 under graph capture; the call allocates nothing while capturing");
+            scale = at::empty({ M, 2 }, x_bf16.options().dtype(at::kFloat));
+        }
+        written.push_back(tensor_span(*scale, who, "out_scale", dev, at::kFloat, { M, 2 }, 4));
+    }
+    pqx_bf16_check_disjoint(written.data(), written.size(), read.data(), read.size(), who);
+    if (M == 0)
+        return scale;
+    epi_check_waves(dev.index(), who);
+    p.x = ptr<uint16_t>(x_bf16);
+    p.suh_abs = m == PqxBf16Mode::kAuto ? ptr<float>(suh_abs) : nullptr;
+    p.suh_max = m == PqxBf16Mode::kAuto ? ptr<float>(suh_max) : nullptr;
+    p.scale = scale ? ptr<float>(*scale) : nullptr;
+    p.a_had = ptr<float>(out_a_had);
+    p.sa_part = ptr<float>(out_sa_part);
+    p.M = M;
+    p.K = K;
+    p.num_suh = static_cast<int>(S);
+    p.mode = static_cast<int>(m);
+    const char* why = pqx_rescale_had128_launch(p, stream);
+    TORCH_CHECK(why == nullptr, who, ": ", why ? why : "");
+    return scale;
+}
+
+void pqx_stacked_gemv_bf16(
+    const at::Tensor& a_had,
+    const at::Tensor& sa_part,
+    const std::vector<at::Tensor>& trellises,
+    const std::vector<at::Tensor>& svhs,
+    const std::vector<int64_t>& widths,
+    const std::vector<int64_t>& col_offsets,
+    const std::vector<int64_t>& a_had_idx,
+    at::Tensor& out_bf16,
+    const c10::optional<at::Tensor>& scale,
+    const c10::optional<std::vector<c10::optional<at::Tensor>>>& biases,
+    const c10::optional<at::Tensor>& splitk_buf,
+    int64_t ksplit)
+{
+    static const char* const kTrellis[] = { "trellises[0]", "trellises[1]", "trellises[2]", "trellises[3]" };
+    static const char* const kSvh[] = { "svhs[0]", "svhs[1]", "svhs[2]", "svhs[3]" };
+    static const char* const kBias[] = { "biases[0]", "biases[1]", "biases[2]", "biases[3]" };
+    const char* who = "pqx_stacked_gemv_bf16";
+    const int64_t int_max = std::numeric_limits<int>::max();
+    const size_t L = trellises.size();
+    TORCH_CHECK(L >= 1 && L <= static_cast<size_t>(kPqxEpiMaxLeaves), who, ": give 1 to ", kPqxEpiMaxLeaves,
+                " trellises (got ", L, ")");
+    TORCH_CHECK(svhs.size() == L && widths.size() == L && col_offsets.size() == L && a_had_idx.size() == L &&
+                (!biases || biases->size() == L), who, ": svhs, widths, col_offsets, a_had_idx and biases need one entry ",
+                "per trellis (", L, ")");
+    const at::Device dev = device_of(a_had, who, "a_had");
+    const at::cuda::CUDAGuard device_guard(dev);
+    std::vector<PqxBf16Span> read{ tensor_span(a_had, who, "a_had", dev, at::kFloat, { -1, -1, -1 }, 16) };
+    const int64_t ns = a_had.size(0), M = a_had.size(1), K = a_had.size(2);
+    TORCH_CHECK(K > 0 && K % 128 == 0 && K <= kPqxEpiMaxK, who, ": a_had must be (num_suh, M, K) with K a positive multiple ",
+                "of 128 and at most ", kPqxEpiMaxK, " (got K ", K, ")");
+    read.push_back(tensor_span(sa_part, who, "sa_part", dev, at::kFloat, { ns, M, K / 128 }, 4));
+    std::vector<PqxBf16Span> written{ tensor_span(out_bf16, who, "out_bf16", dev, at::kBFloat16, { M, -1 }, 2) };
+    if (scale)
+        read.push_back(tensor_span(*scale, who, "scale", dev, at::kFloat, { M, 2 }, 4));
+    PqxStackedGemvDesc d{};
+    int64_t weight_bytes = 0;
+    for (size_t i = 0; i < L; ++i)
+    {
+        read.push_back(tensor_span(trellises[i], who, kTrellis[i], dev, at::kShort, { K / 16, -1, -1 }, 16));
+        const int64_t tn = trellises[i].size(1), tile = trellises[i].size(2);
+        TORCH_CHECK(tn > 0 && tn <= int_max / 16 && tile % 8 == 0 && tile / 8 >= kPqxEpiMinK2 && tile / 8 <= kPqxEpiMaxK2, who,
+                    ": ", kTrellis[i], " must be (K / 16, n_pad / 16, 8 * k2) with k2 in [", kPqxEpiMinK2, ", ", kPqxEpiMaxK2,
+                    "] (a mul1 tile of 1.5 to 6 bits) and n_pad fitting int (got ", trellises[i].sizes(), ")");
+        TORCH_CHECK(widths[i] >= 0 && widths[i] <= int_max && col_offsets[i] >= 0 && col_offsets[i] <= int_max &&
+                    a_had_idx[i] >= 0 && a_had_idx[i] <= int_max, who, ": widths, col_offsets and a_had_idx must be ",
+                    "non-negative and fit int (leaf ", i, ")");
+        read.push_back(tensor_span(svhs[i], who, kSvh[i], dev, at::kHalf, { tn * 16 }, 8));
+        const c10::optional<at::Tensor> bias = biases ? (*biases)[i] : c10::nullopt;
+        if (bias)
+            read.push_back(tensor_span(*bias, who, kBias[i], dev, at::kBFloat16, { widths[i] }, 2));
+        d.leaf[i] = { reinterpret_cast<const uint32_t*>(trellises[i].data_ptr()),
+                      reinterpret_cast<const uint16_t*>(svhs[i].data_ptr()), ptr<uint16_t>(bias), static_cast<int>(tn * 16),
+                      static_cast<int>(widths[i]), static_cast<int>(col_offsets[i]), static_cast<int>(tile / 8),
+                      static_cast<int>(a_had_idx[i]), 0 };
+        weight_bytes += K / 16 * tn * 16 * (tile / 8);
+    }
+    TORCH_CHECK(out_bf16.size(1) <= int_max, who, ": out_bf16.size(1) must fit int (got ", out_bf16.size(1), ")");
+    pqx_bf16_check_disjoint(written.data(), written.size(), read.data(), read.size(), who);
+    if (M == 0)
+        return;
+    d.num_leaves = static_cast<int>(L);
+    d.M = static_cast<int>(pqx_imin(M, int_max));
+    d.K = static_cast<int>(K);
+    d.out_cols = static_cast<int>(out_bf16.size(1));
+    d.num_suh = static_cast<int>(pqx_imin(ns, int_max));
+    d.a_had = ptr<float>(a_had);
+    d.sa_part = ptr<float>(sa_part);
+    d.scale = ptr<float>(scale);
+    d.out = ptr<uint16_t>(out_bf16);
+    d.ksplit = 1;
+    if (const char* why = pqx_epilogue_check_desc(d))   // the leaves, before the split is chosen or any buffer is made
+        TORCH_CHECK(false, who, ": ", why);
+    const char* why = nullptr;
+    const int ks = pqx_epi_choose_ksplit(d.total_groups, K, M, weight_bytes, ksplit == 0 ? epi_num_sms(dev.index(), who) : 1,
+                                         ksplit, &why);
+    TORCH_CHECK(ks >= 1, who, ": ", why ? why : "");
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev.index()).stream();
+    at::Tensor work;
+    if (ks > 1)
+    {
+        const int64_t need = ks * M * static_cast<int64_t>(d.total_groups) * 512;
+        if (splitk_buf)
+        {
+            work = *splitk_buf;
+            written.push_back(tensor_span(work, who, "splitk_buf", dev, at::kFloat, std::vector<int64_t>(work.dim(), -1), 16));
+            TORCH_CHECK(work.numel() * 4 >= need, who, ": splitk_buf holds ", work.numel() * 4, " bytes; ", need,
+                        " are needed for ksplit ", ks, " (pqx_stacked_gemv_bf16_workspace_bytes)");
+            pqx_bf16_check_disjoint(written.data(), written.size(), read.data(), read.size(), who);
+        }
+        else
+        {
+            cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+            const cudaError_t e = cudaStreamIsCapturing(stream, &st);
+            TORCH_CHECK(e == cudaSuccess, who, ": cudaStreamIsCapturing failed: ", cudaGetErrorString(e));
+            TORCH_CHECK(st == cudaStreamCaptureStatusNone, who, ": ksplit ", ks, " needs splitk_buf of ", need, " bytes under ",
+                        "graph capture (pqx_stacked_gemv_bf16_workspace_bytes); the call allocates nothing while capturing");
+            work = at::empty({ need / 4 }, a_had.options());
+        }
+        d.splitk = ptr<float>(work);
+    }
+    d.ksplit = ks;
+    epi_check_waves(dev.index(), who);
+    why = pqx_stacked_gemv_bf16_launch(d, stream);
+    TORCH_CHECK(why == nullptr, who, ": ", why ? why : "");
+}
+
+int64_t pqx_stacked_gemv_bf16_workspace_bytes(
+    int64_t M,
+    int64_t K,
+    const std::vector<int64_t>& n_pads,
+    const std::vector<int64_t>& k2s,
+    int64_t device,
+    int64_t ksplit,
+    int64_t num_sms)
+{
+    const char* who = "pqx_stacked_gemv_bf16_workspace_bytes";
+    TORCH_CHECK(n_pads.size() == k2s.size(), who, ": n_pads and k2s need one entry per leaf (got ", n_pads.size(), " and ",
+                k2s.size(), ")");
+    const int64_t sms = num_sms > 0 ? num_sms : ksplit == 0 ? epi_num_sms(device, who) : 1;
+    int64_t resolved = 0;
+    const char* why = nullptr;
+    const int64_t bytes = pqx_epi_workspace_bytes(M, K, n_pads.data(), k2s.data(), static_cast<int64_t>(n_pads.size()), sms,
+                                                  ksplit, &resolved, &why);
+    TORCH_CHECK(bytes >= 0, who, ": ", why ? why : "");
+    return bytes;
 }

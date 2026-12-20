@@ -25,17 +25,22 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
                        a non-finite float argument of eight vendored entrypoints before they run. On ROCm only, it
                        adds rdna_moe, rdna_moe_fits and rdna_moe_prewarm, checked wrappers of the vendored
                        exl3_rocm_moe_decode. On CUDA and ROCm, it binds the fused BF16 helpers below.
-  csrc/pqx_bf16_fused.cuh, csrc/pqx_bf16_fused.cu
+  csrc/pqx_bf16_fused.cuh, csrc/pqx_bf16_fused.cu, csrc/pqx_bf16_math.cuh
                        fused BF16 decode helpers of pqx_ext._C on CUDA and ROCm (MIT, new code that calls the vendored
                        exl3_gemm): bf16_rescale_to_fp16, fp32_unscale_to_bf16_into and pqx_multi_gemv_bf16, their
-                       host guards, and fp32 math that keeps subnormals on every denormal mode.
+                       host guards, and (pqx_bf16_math.cuh) fp32 math that keeps subnormals on every denormal mode.
+  csrc/pqx_gemv_bf16_epilogue.cuh, csrc/pqx_gemv_bf16_epilogue.cu
+                       the stacked BF16 decode kernels of pqx_ext._C on CUDA and ROCm (MIT; the mul1 decode, lane
+                       constant and window extractor adapted from exllamav3 v1.7.4 exl3_gemv_fp32.cu and
+                       ext_rates_dev.cuh): pqx_bf16_rescale_had128 and pqx_stacked_gemv_bf16 (direct and split-K),
+                       bound from csrc/pqx_bf16_fused.cu, their torch-free guards and the split-K chooser.
   ROCm staging         csrc/vendor/ stays byte-identical to exllamav3 v1.7.4 on disk and in the sdist. A ROCm build
                        of setup.py rewrites one line of the staged copy of csrc/vendor/exllamav3_ext/ngram.cu in
                        build/hip_src/: std::min(n_runs, r + group) in build_tasks becomes a size_t comparison, so
                        hipify cannot narrow it to int. The build stops if that text does not occur exactly once.
 
 sha256  path
-fa385a233203be3622ab55a8b81b72f2be15148fec3280a3d736bbeed279f8b6  csrc/bindings.cpp
+69364972ee74dc297d0ec4b20fc07aea885795fd1499db32006fb9b808351e6d  csrc/bindings.cpp
 7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646  csrc/ext_rates/ext_rates_bind.cpp
 4265c08cde6ede7aeec6a1df887cd02acd154da200fc3202aa9061c09e54ebb8  csrc/ext_rates/ext_rates_dev.cuh
 d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729  csrc/ext_rates/ext_rates_host.cu
@@ -51,9 +56,12 @@ bde408076ac50c9c91a395e86e21dade8272728ea0a023d68a908575af1e182d  csrc/optionb/o
 ee593a0385ac41d3eceb3f73c8c5bbdd891033ac154f38fbb010de0d100dca1f  csrc/optionb/optionb_moe_params.cuh
 2a08590d91784de8f5ccfb14ca12903453f992391053ae85c13f500064c89acf  csrc/optionb/optionb_moe_plan.h
 ead1cbd146d6da1cc87b929ff11390ed0296bc372605b291fe9f7d94cbd6599d  csrc/optionb/optionb_moe_smem.h
-3c2d66674a6b677932333c964c251adb2acafb4cce0d0a83b30d52cbe64d9931  csrc/pqx_bf16_fused.cu
-7e13567c6189c7934cbd2ffd666ac855e41aa2f641732c1c37f290d9c784f333  csrc/pqx_bf16_fused.cuh
+4af859cb96af37762eecd9dde365f6bc8bd34ea19eeb38746ba2acba181a3398  csrc/pqx_bf16_fused.cu
+7b23cf861aa2def8f350fc511b80f887b538f6133e41bee30e3d208a4d158955  csrc/pqx_bf16_fused.cuh
+e0ba6c14301960ff7f85c903a3f3ea61db24ecc344283727798854260722045e  csrc/pqx_bf16_math.cuh
 ef48ae11d93642430b59810ae2b845e6ef434614c11f29a0ec7b76c53ca7de49  csrc/pqx_compat.cuh
+0dd899a0dd79759d9de21853226675cd4a33c0f34964713a069e58fa840ca09e  csrc/pqx_gemv_bf16_epilogue.cu
+bd56dfc1eae63b1867a743c0f7cc691117d3242327616e82bd9cb734048d3c22  csrc/pqx_gemv_bf16_epilogue.cuh
 27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff  csrc/vendor/LICENSE
 02de42ead5036b863b088ff5eef1e2bc3ff00ef2a78c47b7e3c032641bb62b58  csrc/vendor/exllamav3_ext/arch.cuh
 dd6038fa6eb8b28df56b184e358e5633421af76eeb40bad4abc522ce6ba54f57  csrc/vendor/exllamav3_ext/compat.cuh

@@ -2,8 +2,8 @@
 // The m.def lines of the vendored entrypoints are taken from exllamav3 v1.7.4 exllamav3_ext/bindings.cpp (MIT,
 // Copyright (c) 2025 Turboderp). This file is the root of the source closure that scripts/compute_closure.py
 // computes: each header below, and only these, brings kernel sources into the build (pqx_bf16_fused.cuh brings
-// pqx_bf16_fused.cu, the fused BF16 decode helpers). Option B (OptionBMoePlan) and the
-// extended rates (ExtRatesPlan) are the separate modules pqx_ext._optionb and pqx_ext._ext_rates.
+// pqx_bf16_fused.cu, the fused BF16 decode helpers; pqx_gemv_bf16_epilogue.cuh brings their stacked kernels). Option B
+// (OptionBMoePlan) and the extended rates (ExtRatesPlan) are the separate modules pqx_ext._optionb and pqx_ext._ext_rates.
 #include <torch/extension.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -23,6 +23,7 @@
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
 #include "pqx_bf16_fused.cuh"
+#include "pqx_gemv_bf16_epilogue.cuh"
 #if defined(USE_ROCM)
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -445,6 +446,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("bias") = c10::nullopt, py::arg("mcg") = false, py::arg("mul1") = true,
           py::arg("x_fp16_buf") = c10::nullopt, py::arg("a_had_buf") = c10::nullopt, py::arg("scale_buf") = c10::nullopt,
           py::arg("c_buf") = c10::nullopt);
+    m.def("pqx_bf16_rescale_had128", &pqx_bf16_rescale_had128, "pqx_bf16_rescale_had128", py::arg("x_bf16"), py::arg("suhs"),
+          py::arg("out_a_had"), py::arg("out_sa_part"), py::arg("suh_abs") = c10::nullopt, py::arg("suh_max") = c10::nullopt,
+          py::arg("mode") = "auto", py::arg("out_scale") = c10::nullopt);
+    m.def("pqx_stacked_gemv_bf16", &pqx_stacked_gemv_bf16, "pqx_stacked_gemv_bf16", py::arg("a_had"), py::arg("sa_part"),
+          py::arg("trellises"), py::arg("svhs"), py::arg("widths"), py::arg("col_offsets"), py::arg("a_had_idx"),
+          py::arg("out_bf16"), py::arg("scale") = c10::nullopt, py::arg("biases") = c10::nullopt,
+          py::arg("splitk_buf") = c10::nullopt, py::arg("ksplit") = 0);
+    m.def("pqx_stacked_gemv_bf16_workspace_bytes", &pqx_stacked_gemv_bf16_workspace_bytes,
+          "pqx_stacked_gemv_bf16_workspace_bytes", py::arg("M"), py::arg("K"), py::arg("n_pads"), py::arg("k2s"),
+          py::arg("device") = 0, py::arg("ksplit") = 0, py::arg("num_sms") = 0);
 
     // mul1_ring embeddings and the ngram embedding sidecar
     m.def("ngram_hash_cpu", &ngram_hash_cpu, "ngram_hash_cpu");
