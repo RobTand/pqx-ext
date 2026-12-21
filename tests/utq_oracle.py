@@ -338,6 +338,7 @@ def v7(ref, fixtures):
     target_codes = {
         "sm_121a": 1, "gfx1201": 2,
         "sm_80": 3, "sm_86": 4, "sm_89": 5, "sm_90": 6, "sm_120": 7,
+        "gfx1151": 8, "gfx1100": 9,
     }
     cur_target = pqx_ext.utq1_target(0)
     info = plan.info()

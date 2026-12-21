@@ -57,6 +57,16 @@ def rocm_arches(value: str) -> str:
     return ";".join(arches)
 
 
+def utq_rocm_arches(value: str) -> list:
+    """Wave32 RDNA 3 / 3.5 / 4 targets with native WMMA (gfx11xx, gfx12xx) from PYTORCH_ROCM_ARCH."""
+    arches = list(dict.fromkeys(a for a in rocm_arches(value).split(";") if re.fullmatch(r"gfx1[12]\d\d", a)))
+    if not arches:
+        raise SystemExit(
+            f"PYTORCH_ROCM_ARCH: {value!r} contains no UTQ wave32 WMMA target (gfx11xx or gfx12xx)"
+        )
+    return arches
+
+
 def parse_commands(argv: list):
     """The setup.py commands of argv, parsed with their options by setuptools (so `sdist -d build_ext` is one
     command). [] means display options only or an argv that setuptools itself will reject (no torch import)."""
@@ -296,9 +306,11 @@ def extensions(modules: list):
         utq = lambda m: m.startswith("utq")
         # No FP32 denormal flush in either UTQ module: a BF16-scaled FP32 product can be subnormal and still be
         # restored by sv (R1 P0-1); the encoder also needs no contraction.
-        # The UTQ code objects target gfx1201 alone (the serving target; an explicit --offload-arch also keeps
-        # cpp_extension from adding the wheel's arch list), so the HIP resource gate covers every shipped kernel.
-        own_of = lambda m: own + ["--offload-arch=gfx1201"] + (["-ffp-contract=off"] if m == "utq_encode" else [])
+        # UTQ code objects honor PYTORCH_ROCM_ARCH filtered to wave32 WMMA targets (gfx11xx/gfx12xx; explicit
+        # --offload-arch flags keep cpp_extension from adding non-WMMA gfx10xx arches), and the HIP resource gate
+        # checks every compiled UTQ arch separately.
+        utq_arches = utq_rocm_arches(os.environ["PYTORCH_ROCM_ARCH"]) if any(utq(m) for m in modules) else []
+        own_of = lambda m: own + [f"--offload-arch={a}" for a in utq_arches] + (["-ffp-contract=off"] if m == "utq_encode" else [])
         built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]],
                         include_dirs=[str(base / "csrc")] if utq(m) else inc.copy(),
                         extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if utq(m) else force + fmap),

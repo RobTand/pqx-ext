@@ -43,6 +43,8 @@ enum UtqTarget : int
     kUtqTargetSm89 = 5,
     kUtqTargetSm90 = 6,
     kUtqTargetSm120 = 7,
+    kUtqTargetGfx1151 = 8,
+    kUtqTargetGfx1100 = 9,
 };
 
 static inline bool utq_csv_contains(const char* csv, const char* token)
@@ -92,6 +94,8 @@ static inline int utq_target_code(const char* t)
     if (std::strcmp(t, "sm_89") == 0)   return kUtqTargetSm89;
     if (std::strcmp(t, "sm_90") == 0)   return kUtqTargetSm90;
     if (std::strcmp(t, "sm_120") == 0)  return kUtqTargetSm120;
+    if (std::strcmp(t, "gfx1151") == 0) return kUtqTargetGfx1151;
+    if (std::strcmp(t, "gfx1100") == 0) return kUtqTargetGfx1100;
     return kUtqTargetNone;
 }
 

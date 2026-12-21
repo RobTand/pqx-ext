@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT
 // Kernel C of pqx_ext._utq: mode H16 for M > kUtqMGemv rows. utq_row_exp writes the power-of-two exponent of each
 // (distinct su, row): e = 0 if A == 0 or A is not finite, else floor(log2 A) - 13, A = max_k |RN32(x * su)|. The MMA
-// kernels contract a = RN16(q * 2^-e) with the decoded FP16 codewords in FP32 (m16n8k16 on CUDA, the gfx12 WMMA on
-// HIP) and store ldexp(FP64(acc) * FP64(sv), e) with one rounding, then the bias; with split-K they write FP32 partials
+// kernels contract a = RN16(q * 2^-e) with the decoded FP16 codewords in FP32 (m16n8k16 on CUDA, RDNA wave32 WMMA on
+// HIP: gfx11 half16 / interleaved D and gfx12 half8 / contiguous D) and store ldexp(FP64(acc) * FP64(sv), e) with one rounding, then the bias; with split-K they write FP32 partials
 // that utq_splitk_reduce sums in slice order before the same epilogue.
 // Block: BM rows (16, 64, 128) x 64 columns (4 tiles of one leaf), 8 warps, k steps of 64 (4 k tiles). Warp w takes
 // column tile w % 4 and k half w / 4 (two k tiles of every step) over all BM rows (BM / 16 m16 tiles); its lanes decode
@@ -236,7 +236,11 @@ union UtqMmaSmem
 __device__ __forceinline__ void utq_acc_pos(int lane, int j, int& r, int& c)
 {
 #if PQX_HIP
+#if defined(__GFX11__)
+    r = 2 * j + (lane >> 4);                        // gfx11 D: column lane % 16, interleaved rows 2 j + (lane / 16)
+#else
     r = 8 * (lane >> 4) + j;                        // gfx12 D: column lane % 16, rows 8 (lane / 16) .. + 7
+#endif
     c = lane & 15;
 #else
     r = (lane >> 2) + ((j & 2) ? 8 : 0);            // m16n8k16 C of n8 half j >> 2: rows g, g + 8; columns 2 tig, + 1
@@ -385,6 +389,38 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
 {
     constexpr int MT = BM / 16;
 #if PQX_HIP
+#if defined(__GFX11__)
+    // RDNA 3 / 3.5 (gfx11): each lane decodes half of K (k = 0..7 on lanes 0..15, k = 8..15 on lanes 16..31), then
+    // exchanges with lane ^ 16 (same column lane & 15, warp-uniform active mask) to form the full half16 B operand.
+    const pqx_v8h b8 = utq_mma_decode_b<K2>(w, mt);
+    uint32_t bh[4], b16[8];
+    __builtin_memcpy(bh, &b8, sizeof bh);
+    const bool hi = (lane & 16) != 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        const uint32_t o = pqx_shfl_xor(bh[j], 16);
+        b16[j] = hi ? o : bh[j];                    // k = 0..7
+        b16[j + 4] = hi ? bh[j] : o;                // k = 8..15
+    }
+    pqx_v16h b;
+    __builtin_memcpy(&b, b16, sizeof b);
+    #pragma unroll
+    for (int m = 0; m < MT; ++m)
+    {
+        // kUtqMmaLd = 72 halves (144 B): rows are 16 B aligned, not 32 B aligned. Load two 16 B aligned uint4s.
+        const uint4* ap = reinterpret_cast<const uint4*>(&abuf[16 * m + (lane & 15)][16 * ks]);
+        const uint4 a2[2] = { ap[0], ap[1] };
+        pqx_v16h a;
+        __builtin_memcpy(&a, a2, sizeof a);
+        pqx_v8f c;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) c[i] = acc[m][i];
+        c = pqx_wmma_f16(a, b, c);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[m][i] = c[i];
+    }
+#else
     const pqx_v8h b = utq_mma_decode_b<K2>(w, mt);
     #pragma unroll
     for (int m = 0; m < MT; ++m)
@@ -397,6 +433,7 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
         #pragma unroll
         for (int i = 0; i < 8; ++i) acc[m][i] = c[i];
     }
+#endif
 #else
     uint32_t b[4];
     utq_mma_decode_b<K2>(w, mt, b);

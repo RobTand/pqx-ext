@@ -438,6 +438,19 @@ def rocm_extensions_get_prefix_maps():
         cxx_r, nv_r = exts_r[0].extra_compile_args["cxx"], exts_r[0].extra_compile_args["nvcc"]
         assert any("offload-arch" in f for f in cxx_r) and any("gpu-rdc" in f for f in cxx_r), cxx_r
         assert "--offload-arch=gfx1201" in nv_r and "-fno-gpu-rdc" in nv_r, nv_r
+        # UTQ modules honor PYTORCH_ROCM_ARCH (default gfx1201;gfx1151), filtering out non-WMMA gfx10xx
+        with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH=None), fake_torch(hip=True):
+            exts_d = {e.name: e for e in T.extensions(["utq", "utq_encode"])[0]}
+        for name, ext_obj in exts_d.items():
+            nv_u = ext_obj.extra_compile_args["nvcc"]
+            assert "--offload-arch=gfx1201" in nv_u and "--offload-arch=gfx1151" in nv_u, (name, nv_u)
+        with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1030;gfx1100;gfx1151;gfx1201;gfx1151"), fake_torch(hip=True):
+            exts_f = {e.name: e for e in T.extensions(["C", "utq"])[0]}
+        nv_u = exts_f["pqx_ext._utq"].extra_compile_args["nvcc"]
+        assert [f for f in nv_u if f.startswith("--offload-arch=")] == [
+            "--offload-arch=gfx1100", "--offload-arch=gfx1151", "--offload-arch=gfx1201"], nv_u
+        with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1030"), fake_torch(hip=True):
+            assert refused(T.extensions, ["utq"], need="no UTQ wave32 WMMA target")
 
 
 @test

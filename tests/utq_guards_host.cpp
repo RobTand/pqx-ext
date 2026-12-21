@@ -169,7 +169,9 @@ int main()
             utq_target_code("sm_86") == kUtqTargetSm86 &&
             utq_target_code("sm_89") == kUtqTargetSm89 &&
             utq_target_code("sm_90") == kUtqTargetSm90 &&
-            utq_target_code("sm_120") == kUtqTargetSm120;
+            utq_target_code("sm_120") == kUtqTargetSm120 &&
+            utq_target_code("gfx1151") == kUtqTargetGfx1151 && kUtqTargetGfx1151 == 8 &&
+            utq_target_code("gfx1100") == kUtqTargetGfx1100 && kUtqTargetGfx1100 == 9;
         expect(pos_ok && neg_ok && code_ok, "WS-13: utq_cuda_target_name and utq_target_code fail closed across targets and cubin inventory");
     }
     std::printf("%s\n", fails ? "UTQ_GUARDS_FAIL" : "UTQ_GUARDS_PASS");

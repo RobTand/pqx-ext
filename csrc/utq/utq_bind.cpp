@@ -31,7 +31,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("info", [] {
         py::dict d;
         const int hip = utq_is_hip();
-        d["module"] = "_utq"; d["is_hip"] = hip; d["has_mma"] = 1;   // MMA on CUDA, WMMA on gfx1201
+        d["module"] = "_utq"; d["is_hip"] = hip; d["has_mma"] = 1;   // MMA on CUDA, WMMA on RDNA 3/3.5/4 (gfx11/gfx12)
         d["abi"] = kUtq1AbiVersion;
         return d;
     });

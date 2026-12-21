@@ -240,10 +240,11 @@ jobs:
           shopt -s nullglob
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
           : > /out/gated_so.sha256
-          for m in utq utq_encode; do       # UTQ code objects target gfx1201 only (setup.py), whatever the arch list
+          UTQ_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.utq_rocm_arches(os.environ["PYTORCH_ROCM_ARCH"])))')
+          for m in utq utq_encode; do       # gate every compiled UTQ RDNA3/3.5/4 arch
             so=$(one build/lib*/pqx_ext/_${m}.*so)
             python -I -B tools/hip_resource_gate.py --so "$so" --build-log "/out/${m}_build.log" --roster "$m" \
-              --expected-arch gfx1201 --out "/out/dist/${m}_hip_gate.json"
+              --expected-arch "$UTQ_ARCH_LIST" --out "/out/dist/${m}_hip_gate.json"
             sha256sum "$so" >> /out/gated_so.sha256
           done
           python setup.py build_py

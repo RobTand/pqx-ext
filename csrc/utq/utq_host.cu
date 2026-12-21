@@ -382,7 +382,10 @@ std::string utq1_target(int64_t device)
     }
     if (prop.warpSize != 32) return "";
 #if PQX_HIP
-    return std::string(prop.gcnArchName).rfind("gfx1201", 0) == 0 ? "gfx1201" : "";
+    const std::string arch_full(prop.gcnArchName);
+    const std::string arch = arch_full.substr(0, arch_full.find(':'));
+    if (arch == "gfx1201" || arch == "gfx1151" || arch == "gfx1100") return arch;
+    return "";
 #else
     return utq_cuda_target_name(prop.major, prop.minor, fa.binaryVersion, kUtqCompiledCubins);
 #endif
@@ -457,7 +460,7 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
     target_ = target_code(utq1_target(device_));
     TORCH_CHECK(target_ != kUtqTargetNone, who,
                 ": this build has no native UTQ code for cuda:", device_,
-                " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, or gfx1201)");
+                " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
     UTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     slots_.sms = num_sms_;
     const UtqKernel gemvs[4] = {utq_gemv_r1, utq_gemv_r2, utq_gemv_r4, utq_gemv_r8};

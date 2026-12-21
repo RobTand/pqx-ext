@@ -352,7 +352,7 @@ __device__ __forceinline__ void xr_mma16816(uint32_t a0, uint32_t a1, uint32_t a
 
 }  // namespace ext_rates
 
-// Warp primitives and the gfx12 WMMA of the UTQ kernels (csrc/utq*), which include no vendored compat header.
+// Warp primitives and RDNA wave32 WMMA (gfx11 / gfx12) of the UTQ kernels (csrc/utq*), which include no vendored compat header.
 __device__ __forceinline__ void pqx_syncwarp()
 {
 #if PQX_HIP
@@ -401,13 +401,27 @@ __device__ __forceinline__ T pqx_shfl_up(T v, int delta)
 
 #if PQX_HIP
 typedef _Float16 pqx_v8h __attribute__((ext_vector_type(8)));
+typedef _Float16 pqx_v16h __attribute__((ext_vector_type(16)));
 typedef float pqx_v8f __attribute__((ext_vector_type(8)));
-// d = a (16 x 16, lane l: row l % 16, k 8 (l / 16) .. + 7) * b (lane l: column l % 16, the same k) + c (lane l:
-// column l % 16, rows 8 (l / 16) .. + 7). gfx12 only; other targets trap (utq1_target refuses them).
+// RDNA 4 (gfx12): d = a (16 x 16, lane l: row l % 16, k 8 (l / 16) .. + 7) * b (lane l: column l % 16, the same k)
+// + c (lane l: column l % 16, rows 8 (l / 16) .. + 7). Non-gfx12 targets trap (utq1_target refuses unsupported archs).
 __device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v8h a, pqx_v8h b, pqx_v8f c)
 {
 #if defined(__GFX12__)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+// RDNA 3 / 3.5 (gfx11, e.g. gfx1151 Strix Halo & gfx1100): d = a (16 x 16, lane l: row l % 16, k 0..15 in both
+// half-waves) * b (lane l: column l % 16, k 0..15 in both half-waves) + c (lane l: column l % 16, interleaved rows
+// 2 j + (l / 16) for j = 0..7). Non-gfx11 targets trap.
+__device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v16h a, pqx_v16h b, pqx_v8f c)
+{
+#if defined(__GFX11__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
     (void) a; (void) b;
     __builtin_trap();

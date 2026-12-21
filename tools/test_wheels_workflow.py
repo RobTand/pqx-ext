@@ -306,7 +306,7 @@ def test_gates_and_audits():
     """The tree, workflow, gate and wheel audits stay in every build job, the tree audit before the build. Each job gates
     its modules by the exact rosters of tools/kernel_rosters.json, hashes every gated .so into gated_so.sha256 for the
     wheel audit and requires every gate report: CUDA ptxas gates of all four kernel modules, ROCm HIP gates of the two
-    UTQ modules on gfx1201."""
+    UTQ modules across every compiled UTQ RDNA3/3.5/4 arch."""
     rosters = json.loads((ROOT / "tools/kernel_rosters.json").read_text(encoding="utf-8"))
     want = {"cuda": ("ptxas_gate.py", ["optionb", "ext_rates", "utq", "utq_encode"], "_gate.json"),
             "rocm": ("hip_resource_gate.py", ["utq", "utq_encode"], "_hip_gate.json")}
@@ -327,8 +327,11 @@ def test_gates_and_audits():
                          r"\s*sha256sum \"\$so\" >> /out/gated_so\.sha256\n\s*done", post)
         if not loop or loop.group(1).split() != mods or not all(m in rosters for m in mods):
             bad.append(f"{j}: no {tool} roster loop over {mods} that hashes each gated .so")
-        if kind == "rocm" and not re.search(r"hip_resource_gate\.py [^\n]*--expected-arch gfx1201 ", post):
-            bad.append(f"{j}: the HIP gate does not cover gfx1201")
+        if kind == "rocm":
+            if "setup.utq_rocm_arches" not in post:
+                bad.append(f"{j}: UTQ_ARCH_LIST is not derived from setup.utq_rocm_arches")
+            if not re.search(r'hip_resource_gate\.py [^\n]*--expected-arch "\$UTQ_ARCH_LIST" ', post):
+                bad.append(f"{j}: the HIP gate does not cover every compiled UTQ arch ($UTQ_ARCH_LIST)")
         if not re.search(r"tools/audit_repo\.py --wheel \"\$wheel\" --gated-so /out/gated_so\.sha256", post):
             bad.append(f"{j}: the wheel is not audited against the gated .so digests")
         need = re.search(r"for f in ([^;\n]+); do\s+test -s \"\$DIST_DIR/\$f\"", post)

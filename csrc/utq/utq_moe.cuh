@@ -787,6 +787,36 @@ __device__ __forceinline__ void utq_moe_mma2(const __half (&a)[kUtqMoeMmaRows][k
                                               float (&acc)[2][8])
 {
 #if PQX_HIP
+#if defined(__GFX11__)
+    // RDNA 3 / 3.5 (gfx11): lanes 0..15 hold k = 0..7 and lanes 16..31 hold k = 8..15 for column lane & 15.
+    // Exchange across half-waves (warp-uniform active mask) to form the full half16 B operand.
+    const bool hi = (lane & 16) != 0;
+    uint32_t b16[8];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        const uint32_t o = pqx_shfl_xor(b[j], 16);
+        b16[j] = hi ? o : b[j];                     // k = 0..7
+        b16[j + 4] = hi ? b[j] : o;                 // k = 8..15
+    }
+    pqx_v16h bv;
+    __builtin_memcpy(&bv, b16, sizeof bv);
+    #pragma unroll
+    for (int m = 0; m < 2; ++m)
+    {
+        // kUtqMmaLd = 72 halves (144 B): load two 16 B aligned uint4s to avoid misaligned 32 B vector load.
+        const uint4* ap = reinterpret_cast<const uint4*>(&a[16 * m + (lane & 15)][16 * ks]);
+        const uint4 a2[2] = { ap[0], ap[1] };
+        pqx_v16h av;
+        __builtin_memcpy(&av, a2, sizeof av);
+        pqx_v8f c;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) c[i] = acc[m][i];
+        c = pqx_wmma_f16(av, bv, c);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[m][i] = c[i];
+    }
+#else
     pqx_v8h bv;
     __builtin_memcpy(&bv, b, sizeof bv);
     #pragma unroll
@@ -800,6 +830,7 @@ __device__ __forceinline__ void utq_moe_mma2(const __half (&a)[kUtqMoeMmaRows][k
         #pragma unroll
         for (int i = 0; i < 8; ++i) acc[m][i] = c[i];
     }
+#endif
 #else
     const int g = lane >> 2, t = lane & 3;
     #pragma unroll
