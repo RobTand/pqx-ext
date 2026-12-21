@@ -1,8 +1,13 @@
 """pqx_ext.encode: the ATGQ encoder of pqx_ext._atgq_encode, imported on first use (vLLM never loads it).
 
-atgq_trellis_search(x, gain, k2, codes_out, values_out, work, *, prev=None, cut=0, affine=False)
+atgq_trellis_search(x, gain, k2, codes_out, values_out, work, *, prev=None, cut=0, affine=False, status=None)
     The canonical trellis search of every 256-slot ring (FP16 path metrics; CUDA and ROCm give the same codes).
-atgq_trellis_search_workspace_bytes(tiles, k2), atgq_pack(windows, k2, out), atgq_codeword_table(device)"""
+atgq_trellis_search_workspace_bytes(tiles, k2), atgq_pack(windows, k2, out, *, status=None), atgq_codeword_table(device)
+
+status: None, or a device I32 [1] tensor that the kernels OR violation bits into (0x1 nonfinite x or gain, 0x2 FP16
+cost overflow or unreachable boundary, 0x4 invalid prev or ring, 0x8 pack overlap) without a host wait; the caller
+zeroes it, and reads it once per batch before it uses or serializes the codes. A failed search tile has NaN values.
+With None the call waits for its own status word and raises RuntimeError on a nonzero value."""
 import importlib
 
 __all__ = ("atgq_trellis_search", "atgq_trellis_search_workspace_bytes", "atgq_pack", "atgq_codeword_table")
