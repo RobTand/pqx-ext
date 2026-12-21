@@ -69,8 +69,10 @@ int main()
     expect(atgq_layout(shape(9728, 2560, 8), 1, s48, l) == nullptr && l.ksplit == 12, "9728x2560 M=1: 12 slices, 5 full waves");
     expect(atgq_choose_split(1, 320, 96, 8, 48) == 40 && atgq_choose_split(40, 152, 128, 8, 64) == 16 &&
            atgq_choose_split(160, 160, 128, 8, 96) == 4 && atgq_choose_split(256, 160, 128, 8, 64) == 1, "choose_split values");
-    // a saturated grid (two or more blocks per SM) does not split, though below two waves of its slots
+    // a saturated MMA grid (two or more blocks per SM) does not split, though below two waves of its slots; sms = 0 (the
+    // GEMV route) keeps the wave rule alone
     expect(atgq_choose_split(160, 160, 128, 8, 64) == 1 && atgq_choose_split(152, 160, 256, 8, 64) == 1, "saturated grid");
+    expect(atgq_choose_split(128, 1792, 384, 32, 0) == 3, "GEMV 128 groups over 1792 k tiles splits");
     // the workspace query bounds every layout up to its rows (monotone) on narrow and wide shapes
     bool mono = true;
     for (const AtgqShape& s : {narrow, control, shape(2560, 9728, 6), shape(1024, 64, 4, 4, 2)})
