@@ -181,9 +181,12 @@ def v8s(ref, fixtures):
     order). The wide control neither splits nor needs workspace nor launches the reducer."""
     rng = np.random.default_rng(88)
     res, ok = {}, True
+    slots = plan_of(*rand_leaf(rng, 256, 64, 8), 8).info()["slots_gemv_r1"]
+    wide = 64 * 2 * slots                                              # 2 x slots groups: two full waves, no split
     for name, K, ns, k2s, M, split in (("narrow 5120x48 M=1", 5120, [48], [12], 1, True), ("narrow 5120x48 M=4", 5120, [48], [16], 4, True),
                                        ("narrow 5120x48 M=8", 5120, [48], [6], 8, True), ("narrow 5120x48 MMA M=16", 5120, [48], [9], 16, True),
-                                       ("wave tail 2560x9728 M=1", 2560, [9728], [6], 1, None), ("control 256x16384 M=1", 256, [16384], [8], 1, False)):
+                                       ("wave tail 2560x9728 M=1", 2560, [9728], [6], 1, None),
+                                       (f"control 256x{wide} M=1 (two waves)", 256, [wide], [8], 1, False)):
         lin = Linear(ref, rng, K, ns, k2s, torch.bfloat16)
         info = lin.plan.info()
         ks = info[f"ksplit_m{M}"] if M <= 8 else info["mma_ksplit_m16"]

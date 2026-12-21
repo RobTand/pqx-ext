@@ -127,6 +127,15 @@ Atgq1LinearPlan::Atgq1LinearPlan(const std::vector<at::Tensor>& trellises, const
     target_ = target_code(atgq1_target(device_));
     TORCH_CHECK(target_ != kAtgqTargetNone, who, ": this build has no native ATGQ code for cuda:", device_, " (sm_121a or gfx1201)");
     ATGQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
+    const AtgqKernel gemvs[4] = {atgq_gemv_r1, atgq_gemv_r2, atgq_gemv_r4, atgq_gemv_r8};
+    const AtgqKernel mmas[3] = {atgq_mma_small, atgq_mma_tiled_c2, atgq_mma_tiled_c1};
+    for (int i = 0; i < 7; ++i)                                       // the split-K choice fills these slots
+    {
+        const AtgqKernel k = i < 4 ? gemvs[i] : mmas[i - 4];
+        int occ = 0;
+        ATGQ_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k, kAtgqThreads, 0));
+        (i < 4 ? slots_.gemv[i] : slots_.mma[i - 4]) = static_cast<int64_t>(num_sms_) * (occ > 0 ? occ : 1);
+    }
     shape_.num_leaves = static_cast<int>(J);
     shape_.K = su[0].defined() ? su[0].numel() : 0;
     for (size_t i = 0; i < J; ++i)
@@ -180,7 +189,7 @@ int64_t Atgq1LinearPlan::workspace_bytes(int64_t rows, int64_t selected) const
         return 0;                                   // the column route keeps every partial sum in registers
     }
     const char* why = nullptr;
-    const int64_t b = atgq_workspace_bytes(shape_, rows, num_sms_, &why);
+    const int64_t b = atgq_workspace_bytes(shape_, rows, slots_, &why);
     TORCH_CHECK(why == nullptr, "Atgq1LinearPlan.workspace_bytes: ", why);
     return b;
 }
@@ -266,7 +275,7 @@ void Atgq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const
     check_tensor(work, "work", {at::kByte}, {-1}, device_, kAtgqWorkAlign);
     if (c.M == 0) return;
     AtgqLayout l;
-    const char* why = atgq_layout(shape_, c.M, num_sms_, l);           // every size checked before the first launch
+    const char* why = atgq_layout(shape_, c.M, slots_, l);             // every size checked before the first launch
     TORCH_CHECK(why == nullptr, who, ": ", why);
     TORCH_CHECK(work.numel() >= l.total, who, ": work has ", work.numel(), " bytes, the call needs ", l.total);
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};   // the whole workspace is a written span
@@ -357,12 +366,13 @@ std::map<std::string, int64_t> Atgq1LinearPlan::info() const
     std::map<std::string, int64_t> d = {{"abi", kAtgq1AbiVersion}, {"target", target_}, {"m_gemv", kAtgqMGemv}, {"lut", 0},
         {"group_cols", kAtgqGroupCols}, {"tile_bm_small", 16}, {"tile_bm_c2", 64}, {"tile_bm_c1", 128}, {"tile_bk", kAtgqMmaBK},
         {"num_leaves", shape_.num_leaves}, {"k", shape_.K}, {"n_total", atgq_total_n(shape_)}, {"num_su", shape_.num_su},
-        {"num_sms", num_sms_}, {"device", device_}, {"total_groups", total_groups_}};
+        {"num_sms", num_sms_}, {"device", device_}, {"total_groups", total_groups_},
+        {"slots_gemv_r1", slots_.gemv[0]}, {"slots_gemv_r8", slots_.gemv[3]}, {"slots_mma_c2", slots_.mma[1]}, {"slots_mma_c1", slots_.mma[2]}};
     for (int i = 0; i < shape_.num_leaves; ++i) d["scale_bf16_" + std::to_string(i)] = leaf_[i].scale_bf16;
     for (const int64_t m : {1, 2, 4, 8, 16, 64, 512})                   // the split factor of each route at sample row counts
     {
         AtgqLayout l;
-        if (atgq_layout(shape_, m, num_sms_, l) == nullptr) d[(m <= kAtgqMGemv ? "ksplit_m" : "mma_ksplit_m") + std::to_string(m)] = l.ksplit;
+        if (atgq_layout(shape_, m, slots_, l) == nullptr) d[(m <= kAtgqMGemv ? "ksplit_m" : "mma_ksplit_m") + std::to_string(m)] = l.ksplit;
     }
     return d;
 }

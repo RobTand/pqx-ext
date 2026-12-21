@@ -73,16 +73,37 @@ static inline int64_t atgq_total_n(const AtgqShape& s)
     return t;
 }
 
-// Split-K slices for `blocks` blocks of one pass: 1 when they give at least `target` blocks, else enough slices to reach
-// it, each slice keeping at least `slice_tiles` k tiles. No byte floor (an underfilled narrow projection splits).
-static inline int atgq_choose_split(int64_t blocks, int64_t tiles_k, int64_t target, int64_t slice_tiles)
+// Concurrent blocks of each route on the device: SMs (CUs) times the occupancy of the kernel, queried by the plan
+struct AtgqSlots
 {
-    if (blocks <= 0 || blocks >= target) return 1;
-    int64_t ks = atgq_cdiv(target, blocks);
-    const int64_t cap = tiles_k / slice_tiles;
-    ks = ks < cap ? ks : cap;
-    ks = ks < kAtgqMaxSplit ? ks : kAtgqMaxSplit;
-    return ks < 2 ? 1 : static_cast<int>(ks);
+    int64_t gemv[4] = {1, 1, 1, 1};                 // r1, r2, r4, r8
+    int64_t mma[3] = {1, 1, 1};                     // BM 16, 64, 128
+};
+
+static inline AtgqSlots atgq_slots_uniform(int64_t sms, int64_t per_sm)
+{
+    AtgqSlots s;
+    for (int64_t& v : s.gemv) v = sms * per_sm;
+    for (int64_t& v : s.mma) v = sms * per_sm;
+    return s;
+}
+
+// Split-K slices of a pass of `blocks` blocks over `slots` concurrent blocks. None at two or more waves; below, the
+// count with the fewest waves per unit of work, ceil(blocks * ks / slots) / ks (the smallest of equal ones), so an
+// underfilled grid fills the device and a wave tail is not left a quarter full. Each slice keeps at least `slice_tiles`
+// k tiles; at most kAtgqMaxSplit slices. No byte floor (an underfilled narrow projection splits).
+static inline int atgq_choose_split(int64_t blocks, int64_t tiles_k, int64_t slots, int64_t slice_tiles)
+{
+    if (blocks <= 0 || slots <= 0 || blocks >= 2 * slots) return 1;
+    int64_t cap = tiles_k / slice_tiles;
+    cap = cap < kAtgqMaxSplit ? cap : kAtgqMaxSplit;
+    int64_t best = 1, best_w = atgq_cdiv(blocks, slots);
+    for (int64_t ks = 2; ks <= cap; ++ks)
+    {
+        const int64_t w = atgq_cdiv(blocks * ks, slots);
+        if (w * best < best_w * ks) { best = ks; best_w = w; }       // strictly fewer waves per unit of work
+    }
+    return static_cast<int>(best);
 }
 
 // The route, grid and workspace of one call with M rows. Workspace: [row exponents | FP32 partials], 256 B parts.
@@ -94,18 +115,18 @@ struct AtgqLayout
     int64_t row_blocks = 0, row_exp = 0, a16 = 0, partials = 0, total = 0;   // byte offsets and the total
 };
 
-static inline const char* atgq_layout(const AtgqShape& s, int64_t M, int64_t num_sms, AtgqLayout& l)
+static inline const char* atgq_layout(const AtgqShape& s, int64_t M, const AtgqSlots& slots, AtgqLayout& l)
 {
     l = AtgqLayout{};
     if (M < 0 || M > kAtgqI32Max) return "M must be in [0, 2^31)";
     if (M == 0) return nullptr;
     const int64_t groups = atgq_groups(s), n_total = atgq_total_n(s), tiles_k = s.K / 16;
-    const int64_t sms = num_sms > 0 ? num_sms : 1;
     if (M <= kAtgqMGemv)
     {
         l.rows = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : 8;
         l.row_blocks = 1;
-        l.ksplit = atgq_choose_split(groups, tiles_k, 2 * sms, kAtgqSliceTilesGemv);
+        l.ksplit = atgq_choose_split(groups, tiles_k, slots.gemv[l.rows == 1 ? 0 : l.rows == 2 ? 1 : l.rows == 4 ? 2 : 3],
+                                     kAtgqSliceTilesGemv);
     }
     else
     {
@@ -113,7 +134,8 @@ static inline const char* atgq_layout(const AtgqShape& s, int64_t M, int64_t num
         l.bm = M <= 16 ? 16 : M <= 256 ? 64 : 128;
         l.row_blocks = atgq_cdiv(M, l.bm);
         if (groups > kAtgqI32Max / l.row_blocks) return "the MMA grid does not fit int32 blocks";
-        l.ksplit = atgq_choose_split(groups * l.row_blocks, tiles_k, sms, kAtgqSliceTilesMma);
+        l.ksplit = atgq_choose_split(groups * l.row_blocks, tiles_k, slots.mma[l.bm == 16 ? 0 : l.bm == 64 ? 1 : 2],
+                                     kAtgqSliceTilesMma);
         l.row_exp = 0;
         l.total = atgq_align(s.num_su * M * 4);                     // int32 exponent of each (distinct su, row)
         if (M > std::numeric_limits<int64_t>::max() / 4 / s.num_su / s.K) return "the FP16 operands do not fit int64 bytes";
@@ -131,21 +153,21 @@ static inline const char* atgq_layout(const AtgqShape& s, int64_t M, int64_t num
 }
 
 // Worst case over every M <= rows (monotone in rows): every M up to the point where no larger M splits, then M = rows
-static inline int64_t atgq_workspace_bytes(const AtgqShape& s, int64_t rows, int64_t num_sms, const char** why)
+static inline int64_t atgq_workspace_bytes(const AtgqShape& s, int64_t rows, const AtgqSlots& slots, const char** why)
 {
     int64_t best = 0;
     AtgqLayout l;
     *why = nullptr;
-    const int64_t sms = num_sms > 0 ? num_sms : 1;
-    const int64_t stop = 256 + 128 * (atgq_cdiv(sms, atgq_groups(s)) + 1);   // beyond: BM 128, ksplit 1, bytes grow with M
+    const int64_t most = slots.mma[2] > slots.mma[1] ? slots.mma[2] : slots.mma[1];
+    const int64_t stop = 256 + 128 * (atgq_cdiv(2 * most, atgq_groups(s)) + 1);   // beyond: BM 128, ksplit 1, grows with M
     for (int64_t M = 1; M <= rows && M <= stop; ++M)
     {
-        if ((*why = atgq_layout(s, M, num_sms, l)) != nullptr) return -1;
+        if ((*why = atgq_layout(s, M, slots, l)) != nullptr) return -1;
         best = l.total > best ? l.total : best;
     }
     if (rows > stop)
     {
-        if ((*why = atgq_layout(s, rows, num_sms, l)) != nullptr) return -1;
+        if ((*why = atgq_layout(s, rows, slots, l)) != nullptr) return -1;
         best = l.total > best ? l.total : best;
     }
     return best;

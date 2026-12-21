@@ -37,11 +37,12 @@ int main()
 {
     AtgqLayout l;
     const char* why;
+    const AtgqSlots s48 = atgq_slots_uniform(48, 2);   // 48 SMs, two blocks per SM
     // R1: K = 2,147,483,632, N = 16, k2 = 4 has 2,147,483,632 words: accepted, and every row count has a layout
     const AtgqShape big_k = shape(2147483632, 16, 4);
     expect(atgq_check_shape(big_k) == nullptr, "K 2147483632 N 16 k2 4 accepted (words fit int32)");
     for (int64_t M : {1, 8, 9, 64, 4096})
-        expect(atgq_layout(big_k, M, 48, l) == nullptr && fits(big_k, M, l), "K 2147483632: layout of M fits its launches");
+        expect(atgq_layout(big_k, M, s48, l) == nullptr && fits(big_k, M, l), "K 2147483632: layout of M fits its launches");
     expect(refuses(atgq_check_shape(shape(2147483648LL, 16, 4)), "K must be a positive multiple of 16 that fits int32"),
            "K 2^31 refused");
     expect(refuses(atgq_check_shape(shape(2147483632, 16, 5)), "a trellis word count must fit int32"), "K 2147483632 k2 5: words refused");
@@ -50,20 +51,24 @@ int main()
     expect(refuses(atgq_check_shape(shape(16, 1LL << 29, 4, 4)), "the sum of N must fit int32"), "4 x N 2^29 refused");
     // rows: M = 2^31 refused; M * N past the reduce limit refused with its rule, by the query as by the launch layout
     const AtgqShape wide = shape(4096, 4096, 8);
-    expect(refuses(atgq_layout(wide, 1LL << 31, 48, l), "M must be in [0, 2^31)"), "M 2^31 refused");
-    expect(refuses(atgq_layout(wide, (1LL << 31) - 1, 48, l), "M * N is too large"), "M 2^31-1 x N 4096 refused");
-    expect(atgq_workspace_bytes(wide, (1LL << 31) - 1, 48, &why) == -1 && refuses(why, "M * N is too large"),
+    expect(refuses(atgq_layout(wide, 1LL << 31, s48, l), "M must be in [0, 2^31)"), "M 2^31 refused");
+    expect(refuses(atgq_layout(wide, (1LL << 31) - 1, s48, l), "M * N is too large"), "M 2^31-1 x N 4096 refused");
+    expect(atgq_workspace_bytes(wide, (1LL << 31) - 1, s48, &why) == -1 && refuses(why, "M * N is too large"),
            "workspace query refuses the same rows");
     // MMA: num_su * M must fit int32
     const AtgqShape four = shape(1024, 64, 8, 4, 4);
-    expect(atgq_check_shape(four) == nullptr && refuses(atgq_layout(four, 1LL << 30, 48, l), "num_su * M must fit int32"),
+    expect(atgq_check_shape(four) == nullptr && refuses(atgq_layout(four, 1LL << 30, s48, l), "num_su * M must fit int32"),
            "num_su 4 x M 2^30 refused");
     // split-K without a byte floor (Amendment D): the narrow 5120 x 48 projection splits in both routes
     const AtgqShape narrow = shape(5120, 48, 12);
-    expect(atgq_layout(narrow, 1, 48, l) == nullptr && l.ksplit > 1 && l.partials >= 0 && l.total > 0, "5120x48 GEMV M=1 splits");
-    expect(atgq_layout(narrow, 16, 48, l) == nullptr && l.ksplit > 1 && l.total > 0, "5120x48 MMA M=16 splits");
+    expect(atgq_layout(narrow, 1, s48, l) == nullptr && l.ksplit > 1 && l.partials >= 0 && l.total > 0, "5120x48 GEMV M=1 splits");
+    expect(atgq_layout(narrow, 16, s48, l) == nullptr && l.ksplit > 1 && l.total > 0, "5120x48 MMA M=16 splits");
     const AtgqShape control = shape(256, 16384, 8);
-    expect(atgq_layout(control, 1, 48, l) == nullptr && l.ksplit == 1 && l.total == 0, "256x16384 M=1 does not split");
+    expect(atgq_layout(control, 1, s48, l) == nullptr && l.ksplit == 1 && l.total == 0, "256x16384 M=1 (two waves) does not split");
+    // wave tail: 40 groups over 96 slots (one 42 % wave) split to fill whole waves
+    expect(atgq_layout(shape(9728, 2560, 8), 1, s48, l) == nullptr && l.ksplit == 12, "9728x2560 M=1: 12 slices, 5 full waves");
+    expect(atgq_choose_split(1, 320, 96, 8) == 40 && atgq_choose_split(40, 152, 128, 8) == 16 &&
+           atgq_choose_split(160, 160, 128, 8) == 4 && atgq_choose_split(256, 160, 128, 8) == 1, "choose_split values");
     // the workspace query bounds every layout up to its rows (monotone) on narrow and wide shapes
     bool mono = true;
     for (const AtgqShape& s : {narrow, control, shape(2560, 9728, 6), shape(1024, 64, 4, 4, 2)})
@@ -71,8 +76,8 @@ int main()
         int64_t prev = 0;
         for (int64_t rows = 0; rows <= 700; ++rows)
         {
-            const int64_t w = atgq_workspace_bytes(s, rows, 48, &why);
-            mono = mono && w >= prev && (rows == 0 || (atgq_layout(s, rows, 48, l) == nullptr && l.total <= w));
+            const int64_t w = atgq_workspace_bytes(s, rows, s48, &why);
+            mono = mono && w >= prev && (rows == 0 || (atgq_layout(s, rows, s48, l) == nullptr && l.total <= w));
             prev = w;
         }
     }

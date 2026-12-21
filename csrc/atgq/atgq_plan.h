@@ -38,6 +38,7 @@ private:
     AtgqLeaf leaf_[kAtgqMaxLeaves] = {};            // the bound leaves, built once
     PqxEpiSpan planes_[kAtgqMaxSpans] = {};         // their byte spans, checked once
     int device_ = 0, num_sms_ = 0, target_ = kAtgqTargetNone, total_groups_ = 0;
+    AtgqSlots slots_;                               // concurrent blocks of each GEMV and MMA kernel (measured occupancy)
 };
 
 class Atgq1MoePlan
