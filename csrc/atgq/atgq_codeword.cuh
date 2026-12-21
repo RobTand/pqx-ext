@@ -23,16 +23,21 @@ __device__ __forceinline__ uint32_t atgq_hash(uint32_t s)
 #endif
 }
 
-// C of the states s0 (low half) and s1 (high half)
-__device__ __forceinline__ __half2 atgq_cw2(uint32_t s0, uint32_t s1)
+// C of the byte sums z0 (low half) and z1 (high half), given as a = 0x6400 + z
+__device__ __forceinline__ __half2 atgq_cw2_a(uint32_t a0, uint32_t a1)
 {
-    const uint32_t a0 = pqx_bytesum_add(atgq_hash(s0), 0x6400u), a1 = pqx_bytesum_add(atgq_hash(s1), 0x6400u);
     const __half2 a = __halves2half2(__ushort_as_half((unsigned short) a0), __ushort_as_half((unsigned short) a1));
     const __half2 g = __half2half2(__ushort_as_half((unsigned short) 0x16EEu));
     const __half2 b = __half2half2(__ushort_as_half((unsigned short) 0xC131u));
     const __half2 one = __half2half2(__ushort_as_half((unsigned short) 0x3C00u));
     const __half2 t = __hfma2(a, g, b);
     return __hmul2(t, __hfma2(t, t, one));
+}
+
+// C of the states s0 (low half) and s1 (high half)
+__device__ __forceinline__ __half2 atgq_cw2(uint32_t s0, uint32_t s1)
+{
+    return atgq_cw2_a(pqx_bytesum_add(atgq_hash(s0), 0x6400u), pqx_bytesum_add(atgq_hash(s1), 0x6400u));
 }
 
 __device__ __forceinline__ uint32_t atgq_h2bits(__half2 h)

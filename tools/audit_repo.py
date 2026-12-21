@@ -54,7 +54,7 @@ M = json.loads(read("manifest.json"))
 CSRC = {rel: sha((ROOT / rel).read_bytes()) for rel in sorted(
     str(PurePosixPath(Path(dp).relative_to(ROOT), f)) for dp, _, fs in os.walk(ROOT / "csrc") for f in fs)}
 LICENSE_FILES = tuple(re.findall(r'"([^"]+)"', re.search(r"^license-files = \[(.*)\]$", read("pyproject.toml"), re.M).group(1)))
-PACKAGE_FILES = ("pqx_ext/__init__.py", "setup.py", "pyproject.toml", "manifest.json", "MANIFEST.in", "README.md")
+PACKAGE_FILES = ("pqx_ext/__init__.py", "pqx_ext/encode.py", "setup.py", "pyproject.toml", "manifest.json", "MANIFEST.in", "README.md")
 SDIST_GENERATED = {"PKG-INFO", "setup.cfg"} | {f"pqx_ext.egg-info/{n}" for n in (
     "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "requires.txt", "top_level.txt")}
 PRIVATE = re.compile(r"(^|/)(runs|scripts|build|dist|\.git|__pycache__)/|(^|/)(REPORT\.md|SHA256SUMS)$|(^|/)(submit_build_|driver_build_|"
@@ -165,13 +165,13 @@ def _():
     assert M["version"] == VERSION and M["compat_header"] == "csrc/pqx_compat.cuh"
     assert M["files"] == CSRC, "manifest files map differs from csrc/"
     counts = {k: len(v) for k, v in M["sources"].items()}
-    assert counts == {"cuda": 128, "rocm": 107, "optionb": 6, "ext_rates": 2, "atgq": 2}, counts
+    assert counts == {"cuda": 128, "rocm": 107, "optionb": 6, "ext_rates": 2, "atgq": 2, "atgq_encode": 2}, counts
     both = [s for s in ("csrc/pqx_bf16_fused.cu", "csrc/pqx_gemv_bf16_epilogue.cu", "csrc/pqx_moe_bf16_swiglu.cu")
             if s not in M["sources"]["cuda"] or s not in M["sources"]["rocm"]]
     assert not both, f"not in the CUDA and the ROCm _C sources: {both}"
     missing = [s for s in sum(M["sources"].values(), []) if s not in CSRC]
     assert not missing, missing
-    enc = [s for s in sum(M["sources"].values(), []) if re.search(r"viterbi|quantize|encode", s, re.I)]
+    enc = [s for k, v in M["sources"].items() if k != "atgq_encode" for s in v if re.search(r"viterbi|quantize|encode", s, re.I)]
     assert not enc, enc
     return {"csrc_files": len(CSRC), "sources": counts}
 
@@ -201,7 +201,7 @@ def _():
                     missing.append(f"{f.relative_to(ROOT)} -> {inc}")
     missing = sorted({m for m in missing if "/vendor/" not in m.split(" -> ")[0]})   # upstream's own platform guards
     assert not missing, missing
-    for m in ("atgq",):   # the ATGQ modules: no file of csrc/vendor/ (pqx_compat.cuh skips ptx.cuh under PQX_NO_VENDOR)
+    for m in ("atgq", "atgq_encode"):   # the ATGQ modules: no file of csrc/vendor/ (pqx_compat.cuh skips ptx.cuh under PQX_NO_VENDOR)
         todo, seen = [ROOT / s for s in M["sources"][m]], set()
         while todo:
             f = todo.pop()
@@ -453,7 +453,7 @@ def _():
     ns = {}
     funcs = [ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("selected_modules", "rocm_arches")]
     assert len(funcs) == 2
-    exec("import re\nMODULES = (\"C\", \"optionb\", \"ext_rates\", \"atgq\")\n" + "\n\n".join(funcs), ns)
+    exec("import re\nMODULES = (\"C\", \"optionb\", \"ext_rates\", \"atgq\", \"atgq_encode\")\n" + "\n\n".join(funcs), ns)
     for v in ("unknown", "C,bogus", "", " , "):
         try:
             ns["selected_modules"](v)
@@ -799,9 +799,9 @@ def check_wheel(path: str, gated_so: str | None):
     def _():
         data = _read_wheel_checked(path)
         info = f"{DIST}.dist-info"
-        so = {m: [n for n in data if re.fullmatch(rf"pqx_ext/_{m}\.[^/]*\.so", n)] for m in ("C", "optionb", "ext_rates", "atgq")}
+        so = {m: [n for n in data if re.fullmatch(rf"pqx_ext/_{m}\.[^/]*\.so", n)] for m in ("C", "optionb", "ext_rates", "atgq", "atgq_encode")}
         assert all(len(v) == 1 for v in so.values()), so
-        want = {"pqx_ext/__init__.py", *(v[0] for v in so.values())} | {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD", "top_level.txt")}
+        want = {"pqx_ext/__init__.py", "pqx_ext/encode.py", *(v[0] for v in so.values())} | {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD", "top_level.txt")}
         want |= {f"{info}/licenses/{n}" for n in LICENSE_FILES}
         missing, extra = sorted(want - set(data)), sorted(set(data) - want)
         assert not missing and not extra, f"missing={missing} stray={extra}"

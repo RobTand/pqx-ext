@@ -571,13 +571,159 @@ def v11b(ref, fixtures):
     return {"cases": res, "pass": all(res.values())}
 
 
+# ---------------------------------------------------------------- V9: the canonical encoder (pqx_ext.encode)
+def encode(x: np.ndarray, gain: np.ndarray, k2: int, prev=None, cut=0, affine=False, chunk=256):
+    """Codes [T, 256] (uint16) and values of the device search, in chunks of `chunk` tiles."""
+    from pqx_ext import encode as E
+    T = x.shape[0]
+    codes = np.empty((T, 256), dtype=np.uint16)
+    vals = np.empty((T, 256), dtype=np.float32)
+    work = torch.empty(E.atgq_trellis_search_workspace_bytes(min(T, chunk), k2), dtype=torch.uint8, device=DEV)
+    for a in range(0, T, chunk):
+        b = min(T, a + chunk)
+        xt = torch.from_numpy(np.ascontiguousarray(x[a:b], dtype=np.float32)).to(DEV)
+        gt = torch.from_numpy(np.ascontiguousarray(gain[a:b]).astype(np.float16)).to(DEV)
+        co = torch.empty(b - a, 256, dtype=torch.int16, device=DEV)
+        vo = torch.empty(b - a, 256, dtype=torch.float32, device=DEV)
+        pv = torch.from_numpy(prev[a:b].view(np.int16).copy()).to(DEV) if prev is not None else None
+        E.atgq_trellis_search(xt, gt, k2, co, vo, work, prev=pv, cut=cut, affine=affine)
+        codes[a:b] = co.cpu().numpy().view(np.uint16)
+        vals[a:b] = vo.cpu().numpy()
+    return codes, vals
+
+
+def v9_inputs(T, k2, seed):
+    """Seeded integer draws only (bit-stable across NumPy builds): targets on a 1/512 grid, gains on a 1/1024 grid."""
+    rng = np.random.default_rng([seed, k2])
+    x = (rng.integers(-2048, 2048, (T, 256)) / 512).astype(np.float32)
+    gain = (rng.integers(256, 2048, (T, 256)) / 1024).astype(np.float16)
+    return x, gain
+
+
+@test("V9")
+def v9(ref, fixtures):
+    from pqx_ext import encode as E
+    res, ok = {}, True
+    book = bits16(E.atgq_codeword_table(0))
+    g, b = np.array([0x16EE, 0xC131], dtype="<u2").view("<f2").astype(np.float64)
+    t = ((1024 + np.arange(1021, dtype=np.float64)) * g + b).astype("<f2").astype(np.float64)
+    want = (t * (1 + t * t).astype("<f2")).astype("<f2")
+    res["book"] = bool(np.array_equal(book, want.view(np.uint16))) and hashlib.sha256(book.tobytes()).hexdigest() == BOOK_SHA
+    allbook = ref.values(np.arange(65536))
+    fx = Path(fixtures).parent / "fixtures-cqNFchRh"
+    rows = {}
+    for k in RATES:                                                    # (c) WS0 FP16-metric fixtures, every rate
+        k2 = int(2 * k)
+        e = np.load(fx / f"K{k}".replace(".", "p") / "expected.npz")
+        codes, vals = encode(e["target"], e["gain"], k2)
+        fixt = bool(np.array_equal(codes, e["half_windows"][0]))
+        vals_ok = bool(np.array_equal(vals, allbook[codes].astype(np.float32)))
+        packed = torch.empty(2, 8 * k2, dtype=torch.int16, device=DEV)  # (e) the packer
+        E.atgq_pack(torch.from_numpy(codes.view(np.int16).copy()).to(DEV), k2, packed)
+        pack_ok = bool(np.array_equal(packed.cpu().numpy(), e["half_wire"][0]))
+        rng = np.random.default_rng(900 + k2)                          # (c) the reference search on two more rings
+        xr = (rng.integers(-2048, 2048, (2, 256)) / 512).astype(np.float32)
+        gr = (rng.integers(256, 2048, (2, 256)) / 1024).astype(np.float32)
+        rc, _ = encode(xr, gr, k2)
+        cpu = np.stack([ref.encode_ring(xr[i], k, gr[i], half_metric=True) for i in range(2)])
+        rand_ok = bool(np.array_equal(rc, cpu))
+        rows[f"k2={k2}"] = {"fixture": fixt, "values": vals_ok, "pack_vs_wire": pack_ok, "cpu_reference": rand_ok}
+        ok = ok and fixt and vals_ok and pack_ok and rand_ok
+    res["rates"] = rows
+    tb = {}                                                            # (d) tail-biting refinement
+    for k2, cut in ((4, 32), (9, 64), (13, 128), (16, 256)):
+        x, gain = v9_inputs(64, k2, 77)
+        c0, _ = encode(x, gain, k2)
+        gz = gain.copy()
+        gz[:, ::13] = 0
+        c1, v1 = encode(-x, gz, k2, prev=c0, cut=cut, affine=True)
+        A = k2 // 2
+        ends = ((c1[:, cut - 1::cut] ^ c0[:, cut - 1::cut]) & ((1 << (16 - A)) - 1)) == 0
+        try:
+            ref.pack(c1[None], k2 / 2)
+            ring = True
+        except ValueError:
+            ring = False
+        tb[f"k2={k2} cut={cut}"] = bool(ends.all()) and ring and bool(np.array_equal(v1, allbook[c1].astype(np.float32)))
+    res["tail_biting"] = tb
+    E2 = {"k2 15": lambda: encode(*v9_inputs(1, 4, 1), 15), "cut 48": lambda: encode(*v9_inputs(1, 8, 1), 8, prev=np.zeros((1, 256), np.uint16), cut=48),
+          "cut without prev": lambda: E.atgq_trellis_search(torch.zeros(1, 256, device=DEV), torch.ones(1, 256, dtype=torch.float16, device=DEV), 8,
+                                                             torch.empty(1, 256, dtype=torch.int16, device=DEV), torch.empty(1, 256, device=DEV),
+                                                             torch.empty(1 << 20, dtype=torch.uint8, device=DEV), cut=32),
+          "work too small": lambda: E.atgq_trellis_search(torch.zeros(1, 256, device=DEV), torch.ones(1, 256, dtype=torch.float16, device=DEV), 8,
+                                                           torch.empty(1, 256, dtype=torch.int16, device=DEV), torch.empty(1, 256, device=DEV),
+                                                           torch.empty(1000, dtype=torch.uint8, device=DEV))}
+    res["refusals"] = {k: refused(v) for k, v in E2.items()}
+    res["lazy_import"] = "pqx_ext._atgq_encode" in sys.modules and "pqx_ext._atgq_encode" not in getattr(pqx_ext, "__dict__", {})
+    ok = ok and res["book"] and all(tb.values()) and all(res["refusals"].values())
+    return {**res, "pass": bool(ok)}
+
+
+@test("V9x")
+def v9x(ref, fixtures, out_dir=None):
+    """(a) the cross-silicon dataset: 4096 seeded rings per rate (and a cut-64 refinement); the comparison of the CUDA and
+    the ROCm files runs in a separate step (tests/atgq_v9_compare.py)."""
+    arrays, digests = {}, {}
+    for k in RATES:
+        k2 = int(2 * k)
+        x, gain = v9_inputs(4096, k2, 20261220)
+        digests[f"k2={k2}"] = hashlib.sha256(x.tobytes() + gain.tobytes()).hexdigest()
+        c, _ = encode(x, gain, k2)
+        c64, _ = encode(-x[:512], gain[:512], k2, prev=c[:512], cut=64, affine=True)
+        arrays[f"k2_{k2}"] = c
+        arrays[f"k2_{k2}_cut64"] = c64
+    target = pqx_ext.atgq1_target(0) or "unknown"
+    path = Path(V9X_DIR or ".") / f"v9_codes_{target}.npz"
+    np.savez_compressed(path, **arrays)
+    return {"file": str(path), "inputs_sha256": digests, "codes_sha256": {k: hashlib.sha256(v.tobytes()).hexdigest() for k, v in arrays.items()},
+            "pass": True}
+
+
+@test("V9b")
+def v9b(ref, fixtures):
+    """(b) k2 4..8 against the research CUDA kernel pass.cuh (CUDA only; give its path as fixtures/../pass.cuh)."""
+    import ctypes
+    import subprocess
+    src = Path(fixtures).parent / "pass.cuh"
+    if torch.version.hip or not src.is_file():
+        return {"skipped": "CUDA only, needs pass.cuh", "pass": True}
+    so = Path(V9X_DIR or ".") / "pass_search.so"
+    subprocess.run(["nvcc", "-x", "cu", "-arch=sm_121a", "--cudart=shared", str(src), "-O3", "-std=c++17", "-Xcompiler=-fPIC",
+                    "--shared", "-o", str(so)], check=True, capture_output=True)
+    fn = ctypes.CDLL(str(so)).search
+    fn.argtypes = [ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 7 + [ctypes.c_int]
+    book = torch.from_numpy(ref.values(np.arange(65536)).copy()).to(DEV)
+    rows, ok = {}, True
+    for k2 in (4, 5, 6, 7, 8):
+        x, gain = v9_inputs(96, k2, 4242)
+        xt = torch.from_numpy(x).to(DEV) * torch.from_numpy(gain).to(DEV).float()
+        w = torch.from_numpy(gain).to(DEV)
+        y = torch.empty_like(xt)
+        idx = torch.empty(96, 256, dtype=torch.int16, device=DEV)
+        hist = torch.empty((96, 256, 65536 >> (k2 // 2)), dtype=torch.uint8, device=DEV)
+        rc = fn(k2, 96, xt.data_ptr(), y.data_ptr(), idx.data_ptr(), w.data_ptr(), hist.data_ptr(), book.data_ptr(),
+                torch.cuda.current_stream().cuda_stream, 0)
+        torch.cuda.synchronize()
+        mine, vals = encode(x, gain, k2)
+        n = int((idx.cpu().numpy().view(np.uint16) != mine).sum())
+        rows[f"k2={k2}"] = {"rc": rc, "tiles": 96, "mismatch": n, "values_mismatch": int((y.cpu().numpy() != vals).sum())}
+        ok = ok and rc == 0 and n == 0 and rows[f"k2={k2}"]["values_mismatch"] == 0
+    return {"rates": rows, "pass": bool(ok)}
+
+
+V9X_DIR = None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--reference", required=True)
     ap.add_argument("--fixtures", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--only", default="")
+    ap.add_argument("--v9x-dir", default=None)
     a = ap.parse_args()
+    global V9X_DIR
+    V9X_DIR = a.v9x_dir
     ref = type("Ref", (), runpy.run_path(a.reference))
     only = [t for t in a.only.split(",") if t] or list(TESTS)
     result = {"device": torch.cuda.get_device_name(0), "target": pqx_ext.atgq1_target(0), "torch": torch.__version__,
