@@ -129,33 +129,14 @@ __device__ __forceinline__ void atgq_mma_16(const AtgqMmaSmem<BM>& sm, int ra, i
 
 __device__ __forceinline__ float atgq_pow2(int e) { return pqx_bf16_ffrom(static_cast<uint32_t>(e + 127) << 23); }   // normal e
 
-template <int BM>
-__device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
+// The K loop of one block for one rate: K2 is a template argument of the whole loop (one switch per block)
+template <int BM, int K2>
+__device__ __forceinline__ void atgq_mma_kloop(const AtgqLinearParams& p, const AtgqLeaf& L, AtgqMmaSmem<BM>& sm, int64_t row0,
+                                               int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wm, int wk,
+                                               float (&acc)[BM == 16 ? 1 : BM / 32][8])
 {
     constexpr int WK = BM == 16 ? 2 : 1, MT = BM == 16 ? 1 : BM / 32;
-    __shared__ AtgqMmaSmem<BM> sm;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int g = blockIdx.x, z = blockIdx.z;
-    const int64_t row0 = p.row_base + static_cast<int64_t>(blockIdx.y) * BM;
-    const AtgqLeaf L = atgq_pick_leaf(p, atgq_leaf_of_group(p, g));
-    const int col0 = (g - L.group_begin) * kAtgqGroupCols, ntiles = (L.n - col0) / 16 < 4 ? (L.n - col0) / 16 : 4;
-    const int wn = warp & 3, wm = WK == 2 ? 0 : warp >> 2, wk = WK == 2 ? warp >> 2 : 0;
-    const int tiles_k = p.k / 16, tiles_n = L.n / 16;
-    int kt_beg, kt_end;
-    atgq_slice(tiles_k, z, p.ksplit, kt_beg, kt_end);
-    for (int r = threadIdx.x; r < BM; r += kAtgqThreads)
-    {
-        const int e = row0 + r < p.m ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row0 + r] : 0;
-        const int e1 = -e < 127 ? -e : 127;                          // -e >= -114: e1 normal, e2 = -e - e1 in 0..35
-        sm.e[r] = e;
-        sm.inv[r][0] = atgq_pow2(e1);
-        sm.inv[r][1] = atgq_pow2(-e - e1);
-    }
-    float acc[MT][8];
-    #pragma unroll
-    for (int m = 0; m < MT; ++m)
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) acc[m][j] = 0.0f;
     const int kk8 = threadIdx.x & 7;                                  // this thread's 8 inputs of every staged row
     for (int kt0 = kt_beg; kt0 < kt_end; kt0 += 4)
     {
@@ -169,7 +150,7 @@ __device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
             {
                 const uint32_t* tile = L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + tn) * 4 * L.k2;
                 __half2 cw[4];
-                ATGQ_K2_SWITCH(L.k2, atgq_lane_cw<K2>(tile, lane, cw));
+                atgq_lane_cw<K2>(tile, lane, cw);
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) v[i] = atgq_h2bits(cw[i]);
             }
@@ -215,6 +196,36 @@ __device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
                 atgq_mma_16<BM>(sm, wm * (MT * 16) + 16 * m, 16 * wn, 16 * ks, lane, acc[m]);
         }
     }
+}
+
+template <int BM>
+__device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
+{
+    constexpr int WK = BM == 16 ? 2 : 1, MT = BM == 16 ? 1 : BM / 32;
+    __shared__ AtgqMmaSmem<BM> sm;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = blockIdx.x, z = blockIdx.z;
+    const int64_t row0 = p.row_base + static_cast<int64_t>(blockIdx.y) * BM;
+    const AtgqLeaf L = atgq_pick_leaf(p, atgq_leaf_of_group(p, g));
+    const int col0 = (g - L.group_begin) * kAtgqGroupCols, ntiles = (L.n - col0) / 16 < 4 ? (L.n - col0) / 16 : 4;
+    const int wn = warp & 3, wm = WK == 2 ? 0 : warp >> 2, wk = WK == 2 ? warp >> 2 : 0;
+    const int tiles_k = p.k / 16, tiles_n = L.n / 16;
+    int kt_beg, kt_end;
+    atgq_slice(tiles_k, z, p.ksplit, kt_beg, kt_end);
+    for (int r = threadIdx.x; r < BM; r += kAtgqThreads)
+    {
+        const int e = row0 + r < p.m ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row0 + r] : 0;
+        const int e1 = -e < 127 ? -e : 127;                          // -e >= -114: e1 normal, e2 = -e - e1 in 0..35
+        sm.e[r] = e;
+        sm.inv[r][0] = atgq_pow2(e1);
+        sm.inv[r][1] = atgq_pow2(-e - e1);
+    }
+    float acc[MT][8];
+    #pragma unroll
+    for (int m = 0; m < MT; ++m)
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[m][j] = 0.0f;
+    ATGQ_K2_SWITCH(L.k2, (atgq_mma_kloop<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wm, wk, acc)));
     if (WK == 2)
     {
         __syncthreads();
@@ -249,5 +260,5 @@ __device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
 }
 
 __global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_small(AtgqLinearParams p) { atgq_mma_body<16>(p); }
-__global__ __launch_bounds__(kAtgqThreads, 1) void atgq_mma_tiled_c1(AtgqLinearParams p) { atgq_mma_body<128>(p); }
+__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_tiled_c1(AtgqLinearParams p) { atgq_mma_body<128>(p); }   // 2 per SM
 __global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_tiled_c2(AtgqLinearParams p) { atgq_mma_body<64>(p); }
