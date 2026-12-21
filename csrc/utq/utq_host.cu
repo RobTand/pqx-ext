@@ -376,11 +376,11 @@ std::string utq1_target(int64_t device)
 #if PQX_HIP
     return std::string(prop.gcnArchName).rfind("gfx1201", 0) == 0 ? "gfx1201" : "";
 #else
-    return prop.major == 12 && prop.minor == 1 && fa.binaryVersion == 121 ? "sm_121a" : "";
+    return utq_cuda_target_name(prop.major, prop.minor, fa.binaryVersion);
 #endif
 }
 
-static int target_code(const std::string& t) { return t == "sm_121a" ? kUtqTargetSm121a : t == "gfx1201" ? kUtqTargetGfx1201 : kUtqTargetNone; }
+static int target_code(const std::string& t) { return utq_target_code(t.c_str()); }
 
 // A dense, contiguous, plain tensor of one of the dtypes on device, with the given sizes (-1: any), base alignment and
 // a storage that holds it. Public operands need 16 B alignment (WS2 ABI v1); the workspace needs 256 B.
@@ -447,7 +447,9 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
     refuse_capture(device_, who);
     utq_blas_prepare_device(device_);                                 // prepare dedicated BLAS handle outside capture
     target_ = target_code(utq1_target(device_));
-    TORCH_CHECK(target_ != kUtqTargetNone, who, ": this build has no native UTQ code for cuda:", device_, " (sm_121a or gfx1201)");
+    TORCH_CHECK(target_ != kUtqTargetNone, who,
+                ": this build has no native UTQ code for cuda:", device_,
+                " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, or gfx1201)");
     UTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     slots_.sms = num_sms_;
     const UtqKernel gemvs[4] = {utq_gemv_r1, utq_gemv_r2, utq_gemv_r4, utq_gemv_r8};

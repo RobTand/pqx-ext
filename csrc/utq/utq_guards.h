@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include "pqx_gemv_bf16_epilogue.cuh"   // PqxEpiSpan, pqx_epi_span, pqx_epi_check_spans
 
@@ -32,7 +33,49 @@ constexpr int64_t kUtqGrid1D = (int64_t(1) << 24) - 1;
 static inline int64_t utq_grid1d(int64_t blocks) { return blocks < kUtqGrid1D ? blocks : kUtqGrid1D; }
 constexpr int64_t kUtqGridY = 65535;               // CUDA and HIP grid.y and grid.z limit
 enum UtqOutFmt : int { kUtqOutF16 = 0, kUtqOutBF16 = 1, kUtqOutF32 = 2 };
-enum UtqTarget : int { kUtqTargetNone = 0, kUtqTargetSm121a = 1, kUtqTargetGfx1201 = 2 };
+enum UtqTarget : int
+{
+    kUtqTargetNone = 0,
+    kUtqTargetSm121a = 1,
+    kUtqTargetGfx1201 = 2,
+    kUtqTargetSm80 = 3,
+    kUtqTargetSm86 = 4,
+    kUtqTargetSm89 = 5,
+    kUtqTargetSm90 = 6,
+    kUtqTargetSm120 = 7,
+};
+
+// Fail-closed CUDA target recognition: requires exact native cubin match (binary_version == major * 10 + minor)
+// for a supported sm_80+ architecture (cp.async.cg + m16n8k16 MMA).
+static inline const char* utq_cuda_target_name(int major, int minor, int binary_version)
+{
+    if (major < 0 || minor < 0 || minor > 9) return "";
+    const int cc = major * 10 + minor;
+    if (binary_version != cc) return "";
+    switch (cc)
+    {
+        case 80:  return "sm_80";
+        case 86:  return "sm_86";
+        case 89:  return "sm_89";
+        case 90:  return "sm_90";
+        case 120: return "sm_120";
+        case 121: return "sm_121a";
+        default:  return "";
+    }
+}
+
+static inline int utq_target_code(const char* t)
+{
+    if (!t) return kUtqTargetNone;
+    if (std::strcmp(t, "sm_121a") == 0) return kUtqTargetSm121a;
+    if (std::strcmp(t, "gfx1201") == 0) return kUtqTargetGfx1201;
+    if (std::strcmp(t, "sm_80") == 0)   return kUtqTargetSm80;
+    if (std::strcmp(t, "sm_86") == 0)   return kUtqTargetSm86;
+    if (std::strcmp(t, "sm_89") == 0)   return kUtqTargetSm89;
+    if (std::strcmp(t, "sm_90") == 0)   return kUtqTargetSm90;
+    if (std::strcmp(t, "sm_120") == 0)  return kUtqTargetSm120;
+    return kUtqTargetNone;
+}
 
 // k2 = 2 * bits: 4..14 and 16 (2 to 8 bits; 7.5 is not a rate)
 static inline bool utq_valid_k2(int64_t k2) { return k2 >= 4 && k2 <= 16 && k2 != 15; }

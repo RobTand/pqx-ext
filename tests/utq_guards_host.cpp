@@ -128,6 +128,37 @@ int main()
         }
         expect(p01_ok, "R1 P0-1: BLAS workspace bounds every su_idx span across the 48 MiB W16 cap");
     }
+    // WS-13: fail-closed CUDA target matching across Ampere/Ada/Hopper/Blackwell + target code mapping
+    {
+        auto eq = [](const char* a, const char* b) { return a && b && std::strcmp(a, b) == 0; };
+        const bool pos_ok =
+            eq(utq_cuda_target_name(8, 0, 80), "sm_80") &&
+            eq(utq_cuda_target_name(8, 6, 86), "sm_86") &&
+            eq(utq_cuda_target_name(8, 9, 89), "sm_89") &&
+            eq(utq_cuda_target_name(9, 0, 90), "sm_90") &&
+            eq(utq_cuda_target_name(12, 0, 120), "sm_120") &&
+            eq(utq_cuda_target_name(12, 1, 121), "sm_121a");
+        const bool neg_ok =
+            eq(utq_cuda_target_name(7, 5, 75), "") &&       // Turing unsupported
+            eq(utq_cuda_target_name(8, 7, 87), "") &&       // Orin unlisted
+            eq(utq_cuda_target_name(8, 6, 80), "") &&       // binary mismatch (PTX/fallback SASS)
+            eq(utq_cuda_target_name(8, 9, 86), "") &&       // binary mismatch
+            eq(utq_cuda_target_name(12, 1, 120), "") &&     // sm_120 binary on sm_121 device
+            eq(utq_cuda_target_name(12, 0, 121), "") &&     // sm_121 binary on sm_120 device
+            eq(utq_cuda_target_name(8, 6, 0), "");          // no binary
+        const bool code_ok =
+            utq_target_code(nullptr) == kUtqTargetNone &&
+            utq_target_code("") == kUtqTargetNone &&
+            utq_target_code("sm_75") == kUtqTargetNone &&
+            utq_target_code("sm_121a") == kUtqTargetSm121a &&
+            utq_target_code("gfx1201") == kUtqTargetGfx1201 &&
+            utq_target_code("sm_80") == kUtqTargetSm80 &&
+            utq_target_code("sm_86") == kUtqTargetSm86 &&
+            utq_target_code("sm_89") == kUtqTargetSm89 &&
+            utq_target_code("sm_90") == kUtqTargetSm90 &&
+            utq_target_code("sm_120") == kUtqTargetSm120;
+        expect(pos_ok && neg_ok && code_ok, "WS-13: utq_cuda_target_name and utq_target_code fail closed across targets");
+    }
     std::printf("%s\n", fails ? "UTQ_GUARDS_FAIL" : "UTQ_GUARDS_PASS");
     return fails ? 1 : 0;
 }

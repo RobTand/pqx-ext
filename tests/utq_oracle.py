@@ -1,4 +1,4 @@
-"""UTQ oracle suite of pqx_ext (V0-V11 of the WS3 kernel spec and the R1 checks), on one GPU (sm_121a or gfx1201).
+"""UTQ oracle suite of pqx_ext (V0-V11 of the WS3 kernel spec and the R1 checks), on one supported GPU target.
 Usage: python -I tests/utq_oracle.py --reference UTQ_REFERENCE_PY --fixtures FIXTURE_DIR --out RESULT.json [--only V1,V2]
 The reference is the NumPy encoder-contract module (unpack, values, pack, decode, encode_ring); the fixture directory holds
 one K<rate>/ directory per rate (model.safetensors, expected.npz). Exit 0 when every selected test passes."""
@@ -335,12 +335,17 @@ def v7(ref, fixtures):
     res = {name: refused(fn, m) for name, (fn, m) in cases.items()}
     res["G=0: no launch, no allocation"] = quiet_call(lambda: plan.decode_tiles_into(torch.empty(0, dtype=torch.int32, device=DEV),
                                                                                     h(0, 64, 16)))["quiet"]
+    target_codes = {
+        "sm_121a": 1, "gfx1201": 2,
+        "sm_80": 3, "sm_86": 4, "sm_89": 5, "sm_90": 6, "sm_120": 7,
+    }
+    cur_target = pqx_ext.utq1_target(0)
     info = plan.info()
-    res["info"] = (info["abi"] == 1 and info["target"] in (1, 2) and info["m_gemv"] == 8
+    res["info"] = (info["abi"] == 1 and info["target"] == target_codes.get(cur_target, -1) and info["m_gemv"] == 8
                    and all(f"ksplit_m{m}" in info for m in (1, 2, 4, 8)) and (mixed.info()["scale_bf16_0"], mixed.info()["scale_bf16_1"]) == (0, 1))
     res["per-leaf dtype: two su rows"] = mixed.info()["num_su"] == 2
     res["resident"] = [t.data_ptr() for t in plan.resident_tensors()] == [tr.data_ptr(), su.data_ptr(), sv.data_ptr()]
-    res["target"] = pqx_ext.utq1_target(0) in ("sm_121a", "gfx1201") and pqx_ext.utq1_target(99) == ""
+    res["target"] = cur_target in target_codes and pqx_ext.utq1_target(-1) == "" and pqx_ext.utq1_target(99) == ""
     res["abi_version"] = pqx_ext.UTQ1_ABI_VERSION == 1
     return {"cases": res, "pass": all(res.values())}
 
@@ -1600,8 +1605,11 @@ def v9b(ref, fixtures):
         return {"skipped": "CUDA only", "pass": True}
     if not src.is_file():
         return {"error": f"CUDA qualification needs {src}", "pass": False}
+    target = pqx_ext.utq1_target(0)
+    if not target.startswith("sm_"):
+        return {"error": f"CUDA qualification needs a supported CUDA target, got {target!r}", "pass": False}
     so = Path(V9X_DIR or ".") / "pass_search.so"
-    subprocess.run(["nvcc", "-x", "cu", "-arch=sm_121a", "--cudart=shared", str(src), "-O3", "-std=c++17", "-Xcompiler=-fPIC",
+    subprocess.run(["nvcc", "-x", "cu", f"-arch={target}", "--cudart=shared", str(src), "-O3", "-std=c++17", "-Xcompiler=-fPIC",
                     "--shared", "-o", str(so)], check=True, capture_output=True)
     fn = ctypes.CDLL(str(so)).search
     fn.argtypes = [ctypes.c_int, ctypes.c_int] + [ctypes.c_void_p] * 7 + [ctypes.c_int]

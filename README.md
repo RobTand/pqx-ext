@@ -66,8 +66,9 @@ on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
 ## UTQ1 (`utq1_cubic`) kernels
 
 The UTQ modules have no file of `csrc/vendor/` in their source closure (`-DPQX_NO_VENDOR`). They serve the 12 rates
-`k2 = 2 * bits` in 4..14 and 16 (2 to 8 bits; 7.5 is not a rate) on `sm_121a` and `gfx1201`. `utq1_target(device)`
-returns `"sm_121a"`, `"gfx1201"` or `""`; a plan refuses a device without native code.
+`k2 = 2 * bits` in 4..14 and 16 (2 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
+`sm_120`, `sm_121a`) and ROCm (`gfx1201`). `utq1_target(device)` returns the matched native target string or `""`;
+a plan refuses a device without matching native code.
 
 - Wire: `trellis` I16 `[K/16, N/16, 8*k2]`, `su` `[K]` and `sv` `[N]` (F16 or BF16, one dtype per leaf), `K` and
   `N` multiples of 16. The 16-bit window of a weight ends at ring bit `((p+1)*k2)//2` (`csrc/trellis_ring.cuh`).

@@ -15,6 +15,10 @@
 
 #include "utq/utq_gemv.cuh"
 
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ < 800
+    #error "pqx_ext._utq requires CUDA sm_80 or newer (cp.async.cg and m16n8k16 MMA)"
+#endif
+
 constexpr int kUtqMmaBK = 64;
 constexpr int kUtqMmaLd = kUtqMmaBK + 8;          // padded row stride (halves): 144 B, rows stay 16 B aligned
 

@@ -3,7 +3,7 @@
 pqx_ext._C          dense GEMM/GEMV, INT8 prefill, Hadamard, reconstruct, mul1_ring/ngram, uniform-K MoE
 pqx_ext._optionb    OptionBMoePlan (alias MixedRateMoEPlan): mixed-K MoE decode (dp4a + MMA; MMA emulated on ROCm)
 pqx_ext._ext_rates  ExtRatesPlan: extended half rates (gemv, reconstruct; mma on CUDA only)
-pqx_ext._utq        UTQ1 serving ABI v1: UTQ1_ABI_VERSION, utq1_target, Utq1LinearPlan (sm_121a and gfx1201)
+pqx_ext._utq        UTQ1 serving ABI v1: UTQ1_ABI_VERSION, utq1_target, Utq1LinearPlan (sm_80/86/89/90/120/121a, gfx1201)
 The public names of the four modules are re-exported here."""
 import torch
 
