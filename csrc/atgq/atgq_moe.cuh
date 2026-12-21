@@ -473,7 +473,7 @@ __device__ __forceinline__ void atgq_moe_staged_range(const AtgqMoeParams& p, co
         pqx_syncwarp();
         if (t < ntiles)
             atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3,
-                                     reinterpret_cast<const float (&)[ROWS][16]>(st.q[warp]), acc, nullptr);
+                                     reinterpret_cast<const float (&)[ROWS][16]>(st.q[warp]), acc);
         pqx_syncwarp();
     }
 }

@@ -10,32 +10,13 @@
 
 #include "atgq/atgq_columns.cuh"
 
-// Perf A/B (kernel spec perf item 4): 1 = the GEMV reads C from an LDS book of the 1,021 byte sums (filled per block by
-// the same FP16 arithmetic, so C is bit-identical), 0 = the ALU-h2 codeword. The shipped default is the measured one.
-#ifndef ATGQ_GEMV_LUT
-#define ATGQ_GEMV_LUT 0
-#endif
-
 template <int ROWS>
 struct AtgqGemvSmem
 {
     uint4 tiles[kAtgqWarps][64];                    // 4 tiles of at most 16 uint4 (k2 <= 16)
     float q[kAtgqWarps][ROWS][16];
     float red[kAtgqWarps][ROWS][kAtgqGroupCols];
-#if ATGQ_GEMV_LUT
-    __half book[1024];
-#endif
 };
-
-__device__ __forceinline__ __half2 atgq_gemv_cw2(const __half* book, uint32_t s0, uint32_t s1)
-{
-#if ATGQ_GEMV_LUT
-    return __halves2half2(book[pqx_bytesum_add(atgq_hash(s0), 0u)], book[pqx_bytesum_add(atgq_hash(s1), 0u)]);
-#else
-    (void) book;
-    return atgq_cw2(s0, s1);
-#endif
-}
 
 // The k tiles [beg, end) of slice z of ksplit
 __device__ __forceinline__ void atgq_slice(int tiles_k, int z, int ksplit, int& beg, int& end)
@@ -85,7 +66,7 @@ __device__ __forceinline__ void atgq_stage_q(const AtgqLinearParams& p, const At
 // One tile of one lane: acc[r][0] (column c) and acc[r][1] (column c + 8) over the 16 k rows
 template <int K2, int ROWS>
 __device__ __forceinline__ void atgq_gemv_tile(const uint32_t* tile, const uint32_t (&meta)[4], const uint32_t (&meta3)[4],
-                                               const float (&q)[ROWS][16], float (&acc)[ROWS][2], const __half* book)
+                                               const float (&q)[ROWS][16], float (&acc)[ROWS][2])
 {
     #pragma unroll
     for (int i = 0; i < 4; ++i)                     // mma lane 4c + i: k rows 2i, 2i + 1, 2i + 8, 2i + 9
@@ -96,7 +77,7 @@ __device__ __forceinline__ void atgq_gemv_tile(const uint32_t* tile, const uint3
         #pragma unroll
         for (int j = 0; j < 4; ++j)
         {
-            const __half2 h = atgq_gemv_cw2(book, w[2 * j], w[2 * j + 1]);
+            const __half2 h = atgq_cw2(w[2 * j], w[2 * j + 1]);
             f[2 * j] = __low2float(h);
             f[2 * j + 1] = __high2float(h);
         }
@@ -152,12 +133,7 @@ __device__ __forceinline__ void atgq_gemv_range(const AtgqLinearParams& p, const
             atgq_load_q<ROWS>(p, L, row0, nk, lane, qin);
         }
         pqx_syncwarp();
-        if (t < ntiles)
-#if ATGQ_GEMV_LUT
-            atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3, sm.q[warp], acc, sm.book);
-#else
-            atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3, sm.q[warp], acc, nullptr);
-#endif
+        if (t < ntiles) atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3, sm.q[warp], acc);
         pqx_syncwarp();
     }
 }
@@ -189,10 +165,6 @@ __device__ __forceinline__ void atgq_gemv_body(const AtgqLinearParams& p)
     float acc[ROWS][2];
     #pragma unroll
     for (int r = 0; r < ROWS; ++r) acc[r][0] = acc[r][1] = 0.0f;
-#if ATGQ_GEMV_LUT
-    for (int z = threadIdx.x; z < 1021; z += kAtgqThreads) sm.book[z] = __low2half(atgq_cw2_a(0x6400u + z, 0x6400u + z));
-    __syncthreads();
-#endif
     ATGQ_K2_SWITCH(L.k2, atgq_gemv_range<K2, ROWS>(p, L, row0, col0 / 16, ntiles, kt0, kt1, sm, acc));
     atgq_gemv_block_sum<ROWS>(sm, acc);
     for (int i = threadIdx.x; i < ROWS * kAtgqGroupCols; i += kAtgqThreads)
