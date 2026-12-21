@@ -26,7 +26,7 @@ _REMARK = re.compile(r"remark:\s+(Function Name|ScratchSize \[bytes/lane\]|VGPRs
                      r"Dynamic Stack|LDS Size \[bytes/block\]|Occupancy \[waves/SIMD\]):\s+(\S+)")
 _FIELDS = (".name", ".vgpr_count", ".sgpr_count", ".vgpr_spill_count", ".sgpr_spill_count", ".private_segment_fixed_size",
            ".uses_dynamic_stack", ".wavefront_size", ".group_segment_fixed_size")
-_PRIVATE_INSN = re.compile(r"\b(?:scratch|buffer)_\w+")
+_PRIVATE_INSN = re.compile(r"\b(?:scratch_\w+|buffer_(?!gl[012]_inv\b|wbl2\b)\w+)")
 _DIS_FN = re.compile(r"^[0-9a-fA-F]+ <([^>]+)>:\s*$")
 _DIS_INSN = re.compile(r"^\s+[a-z_][a-z0-9_.]*(?:\s|$)")
 ROSTERS = Path(__file__).with_name("kernel_rosters.json")
@@ -209,9 +209,10 @@ def self_test() -> dict:
                     {"gfx1201": parse_disassembly(dis(d if d is not None else m, insn, empty))},
                     parse_remarks(rem(r, scratch)), ["gfx1201"], names)
 
-    ok = run() == []
+    ok = (run() == [] and run(insn="buffer_gl0_inv") == [] and run(insn="buffer_gl1_inv") == [])
     red = {"spill": run(spill="3"), "scratch_insn": run(insn="scratch_store_b32 off, v0, off"),
            "buffer_insn": run(insn="buffer_store_b32 v0, off, s[0:3], 0"),
+           "buffer_load_insn": run(insn="buffer_load_b32 v0, off, s[0:3], 0"),
            "empty_dump": run(d=[]), "empty_body": run(empty=(names[1],)),
            "missing_meta": run(m=names[:1]), "duplicate_meta": run(m=names + names[:1]), "substituted_meta": run(m=sub),
            "substituted_dis": run(d=sub), "missing_remark": run(r=names[:1]), "duplicate_remark": run(r=names + names[:1]),
