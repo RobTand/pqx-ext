@@ -157,13 +157,14 @@ void atgq_moe_route(AtgqMoeParams p)
     }
 }
 
-// The 128-input block kb of role entry E for the rows of the block, into q[r][0..127] (lane l: inputs 4l .. 4l + 3)
-template <bool GU>
+// The 128-input block kb of role entry E for the first ROWS rows of the block, into q[r][0..127] (lane l: inputs
+// 4l .. 4l + 3)
+template <bool GU, int ROWS>
 __device__ __forceinline__ void atgq_moe_stage(const AtgqMoeParams& p, const AtgqMoeEntry& E, const int32_t (&slot)[kAtgqMoeRows],
                                                int kb, int klog, int lane, float (&q)[kAtgqMoeRows][kAtgqMoeCols])
 {
     #pragma unroll
-    for (int r = 0; r < kAtgqMoeRows; ++r)
+    for (int r = 0; r < ROWS; ++r)
     {
         float v[4];
         #pragma unroll
@@ -183,9 +184,9 @@ __device__ __forceinline__ void atgq_moe_stage(const AtgqMoeParams& p, const Atg
 }
 
 // acc[r][t][h]: tile t (lane >> 3, + 4), column half h (c, c + 8) of the group, over the k tiles of one 128 block
-template <int K2, bool ATGQ>
+template <int K2, bool ATGQ, int ROWS>
 __device__ __forceinline__ void atgq_moe_tiles(const AtgqMoeEntry& E, int tn0, int kb, int lane, const float (&q)[kAtgqMoeRows][kAtgqMoeCols],
-                                               float (&acc)[kAtgqMoeRows][2][2])
+                                               float (&acc)[ROWS][2][2])
 {
     const int c = lane & 7, tiles_n = E.np / 16;
     #pragma unroll 1
@@ -221,7 +222,7 @@ __device__ __forceinline__ void atgq_moe_tiles(const AtgqMoeEntry& E, int tn0, i
                     }
                 }
                 #pragma unroll
-                for (int r = 0; r < kAtgqMoeRows; ++r)
+                for (int r = 0; r < ROWS; ++r)
                 {
                     const float* qk = q[r] + 16 * kk + 2 * i;
                     float a = acc[r][tt][0], b = acc[r][tt][1];
@@ -251,32 +252,33 @@ struct AtgqMoeSmem
 #endif
 
 // The FP32 sums acc[r][tile][half] of one role over all K: the codec and rate are template arguments of the whole loop
-template <int K2, bool ATGQ, bool GU>
+template <int K2, bool ATGQ, bool GU, int ROWS>
 __device__ __forceinline__ void atgq_moe_accumulate(const AtgqMoeParams& p, const AtgqMoeEntry& E, const int32_t (&slot)[kAtgqMoeRows],
-                                                    int g, int klog, AtgqMoeSmem& sm, float (&acc)[kAtgqMoeRows][2][2])
+                                                    int g, int klog, AtgqMoeSmem& sm, float (&acc)[ROWS][2][2])
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int kb = warp; kb < (E.kp + 127) / 128; kb += kAtgqWarps)
     {
-        atgq_moe_stage<GU>(p, E, slot, kb, klog, lane, sm.u.q[warp]);
+        atgq_moe_stage<GU, ROWS>(p, E, slot, kb, klog, lane, sm.u.q[warp]);
         pqx_syncwarp();
-        atgq_moe_tiles<K2, ATGQ>(E, 8 * g, kb, lane, sm.u.q[warp], acc);
+        atgq_moe_tiles<K2, ATGQ, ROWS>(E, 8 * g, kb, lane, sm.u.q[warp], acc);
         pqx_syncwarp();
     }
 }
 
-// y[r][col] (col < 128 of group g) of role entry E for the rows of the block: FP32 sum, output had128, then sv
-template <bool GU>
+// y[r][col] (col < 128 of group g) of role entry E for the first ROWS rows of the block (the chunk's slots rounded up
+// to 1 or 4; each row's sums are independent of the others): FP32 sum, output had128, then sv
+template <bool GU, int ROWS>
 __device__ __forceinline__ void atgq_moe_role(const AtgqMoeParams& p, const AtgqMoeEntry& E, const int32_t (&slot)[kAtgqMoeRows],
                                               int g, int klog, AtgqMoeSmem& sm, float (&y)[kAtgqMoeRows][kAtgqMoeCols])
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    float acc[kAtgqMoeRows][2][2] = {};
-    if (E.codec) { ATGQ_K2_SWITCH(E.k2, (atgq_moe_accumulate<K2, true, GU>(p, E, slot, g, klog, sm, acc))); }
-    else { ATGQ_K2_SWITCH_LEGACY(E.k2, (atgq_moe_accumulate<K2, false, GU>(p, E, slot, g, klog, sm, acc))); }
+    float acc[ROWS][2][2] = {};
+    if (E.codec) { ATGQ_K2_SWITCH(E.k2, (atgq_moe_accumulate<K2, true, GU, ROWS>(p, E, slot, g, klog, sm, acc))); }
+    else { ATGQ_K2_SWITCH_LEGACY(E.k2, (atgq_moe_accumulate<K2, false, GU, ROWS>(p, E, slot, g, klog, sm, acc))); }
     const int c = lane & 7, t = lane >> 3;
     #pragma unroll
-    for (int r = 0; r < kAtgqMoeRows; ++r)
+    for (int r = 0; r < ROWS; ++r)
         #pragma unroll
         for (int tt = 0; tt < 2; ++tt)
         {
@@ -284,7 +286,7 @@ __device__ __forceinline__ void atgq_moe_role(const AtgqMoeParams& p, const Atgq
             sm.u.red[warp][r][16 * (t + 4 * tt) + c + 8] = acc[r][tt][1];
         }
     __syncthreads();
-    for (int i = threadIdx.x; i < kAtgqMoeRows * kAtgqMoeCols; i += kAtgqThreads)
+    for (int i = threadIdx.x; i < ROWS * kAtgqMoeCols; i += kAtgqThreads)
     {
         const int r = i / kAtgqMoeCols, col = i % kAtgqMoeCols;
         float s = 0.0f;
@@ -295,7 +297,7 @@ __device__ __forceinline__ void atgq_moe_role(const AtgqMoeParams& p, const Atgq
     __syncthreads();
     if (E.rot & 2)                                  // output had128 per row (warp r)
     {
-        if (warp < kAtgqMoeRows)
+        if (warp < ROWS)
         {
             float v[4];
             #pragma unroll
@@ -306,7 +308,7 @@ __device__ __forceinline__ void atgq_moe_role(const AtgqMoeParams& p, const Atgq
         }
         __syncthreads();
     }
-    for (int i = threadIdx.x; i < kAtgqMoeRows * kAtgqMoeCols; i += kAtgqThreads)
+    for (int i = threadIdx.x; i < ROWS * kAtgqMoeCols; i += kAtgqThreads)
     {
         const int r = i / kAtgqMoeCols, col = i % kAtgqMoeCols, n = kAtgqMoeCols * g + col;
         y[r][col] = n < E.np ? pqx_bf16_fmul(y[r][col], atgq_h2f(E.sv[n], E.scale_bf16)) : 0.0f;
@@ -365,8 +367,16 @@ void atgq_moe_gu(AtgqMoeParams p)
     int32_t slot[kAtgqMoeRows];
     if (!atgq_moe_chunk(p, p.chunk_base + blockIdx.y, e, slot)) return;
     const int g = blockIdx.x;
-    atgq_moe_role<true>(p, p.table[e * p.r + 0], slot, g, p.h, sm, sm.y[0]);
-    if (p.r == 3) atgq_moe_role<true>(p, p.table[e * p.r + 1], slot, g, p.h, sm, sm.y[1]);
+    if (slot[1] < 0)                                                // one slot (decode over many experts): one row
+    {
+        atgq_moe_role<true, 1>(p, p.table[e * p.r + 0], slot, g, p.h, sm, sm.y[0]);
+        if (p.r == 3) atgq_moe_role<true, 1>(p, p.table[e * p.r + 1], slot, g, p.h, sm, sm.y[1]);
+    }
+    else
+    {
+        atgq_moe_role<true, kAtgqMoeRows>(p, p.table[e * p.r + 0], slot, g, p.h, sm, sm.y[0]);
+        if (p.r == 3) atgq_moe_role<true, kAtgqMoeRows>(p, p.table[e * p.r + 1], slot, g, p.h, sm, sm.y[1]);
+    }
     for (int i = threadIdx.x; i < kAtgqMoeRows * kAtgqMoeCols; i += kAtgqThreads)
     {
         const int r = i / kAtgqMoeCols, col = i % kAtgqMoeCols, n = kAtgqMoeCols * g + col;
@@ -398,7 +408,8 @@ void atgq_moe_down(AtgqMoeParams p)
     int32_t slot[kAtgqMoeRows];
     if (!atgq_moe_chunk(p, p.chunk_base + blockIdx.y, e, slot)) return;
     const int g = blockIdx.x;
-    atgq_moe_role<false>(p, p.table[e * p.r + p.r - 1], slot, g, p.i, sm, sm.y[0]);
+    if (slot[1] < 0) atgq_moe_role<false, 1>(p, p.table[e * p.r + p.r - 1], slot, g, p.i, sm, sm.y[0]);
+    else atgq_moe_role<false, kAtgqMoeRows>(p, p.table[e * p.r + p.r - 1], slot, g, p.i, sm, sm.y[0]);
     for (int i = threadIdx.x; i < kAtgqMoeRows * kAtgqMoeCols; i += kAtgqThreads)
     {
         const int r = i / kAtgqMoeCols, col = i % kAtgqMoeCols, n = kAtgqMoeCols * g + col;
