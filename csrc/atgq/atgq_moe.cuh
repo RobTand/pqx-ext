@@ -197,7 +197,7 @@ __device__ __forceinline__ void atgq_moe_tiles(const AtgqMoeEntry& E, int tn0, i
             const int tn = tn0 + (lane >> 3) + 4 * tt;
             if (tn >= tiles_n) continue;
             const uint32_t* tile = E.trellis + (static_cast<int64_t>(kt) * tiles_n + tn) * 4 * K2;
-            #pragma unroll
+            #pragma unroll 1                                  // one lane quarter at a time: fewer live registers, more waves
             for (int i = 0; i < 4; ++i)
             {
                 uint32_t w[8];
@@ -234,10 +234,19 @@ __device__ __forceinline__ void atgq_moe_tiles(const AtgqMoeEntry& E, int tn0, i
 
 struct AtgqMoeSmem
 {
-    float q[kAtgqWarps][kAtgqMoeRows][kAtgqMoeCols];
-    float red[kAtgqWarps][kAtgqMoeRows][kAtgqMoeCols];
+    union                                           // a warp writes red[w] over its own q[w] after its K loop
+    {
+        float q[kAtgqWarps][kAtgqMoeRows][kAtgqMoeCols];
+        float red[kAtgqWarps][kAtgqMoeRows][kAtgqMoeCols];
+    } u;
     float y[2][kAtgqMoeRows][kAtgqMoeCols];         // gate (or the only role), up
 };
+
+#if PQX_HIP
+#define ATGQ_MOE_F32_BOUNDS __launch_bounds__(kAtgqThreads, 2)   // two blocks per CU (20 KB LDS each)
+#else
+#define ATGQ_MOE_F32_BOUNDS __launch_bounds__(kAtgqThreads, 1)
+#endif
 
 // The FP32 sums acc[r][tile][half] of one role over all K: the codec and rate are template arguments of the whole loop
 template <int K2, bool ATGQ, bool GU>
@@ -247,9 +256,9 @@ __device__ __forceinline__ void atgq_moe_accumulate(const AtgqMoeParams& p, cons
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int kb = warp; kb < (E.kp + 127) / 128; kb += kAtgqWarps)
     {
-        atgq_moe_stage<GU>(p, E, slot, kb, klog, lane, sm.q[warp]);
+        atgq_moe_stage<GU>(p, E, slot, kb, klog, lane, sm.u.q[warp]);
         pqx_syncwarp();
-        atgq_moe_tiles<K2, ATGQ>(E, 8 * g, kb, lane, sm.q[warp], acc);
+        atgq_moe_tiles<K2, ATGQ>(E, 8 * g, kb, lane, sm.u.q[warp], acc);
         pqx_syncwarp();
     }
 }
@@ -269,8 +278,8 @@ __device__ __forceinline__ void atgq_moe_role(const AtgqMoeParams& p, const Atgq
         #pragma unroll
         for (int tt = 0; tt < 2; ++tt)
         {
-            sm.red[warp][r][16 * (t + 4 * tt) + c] = acc[r][tt][0];
-            sm.red[warp][r][16 * (t + 4 * tt) + c + 8] = acc[r][tt][1];
+            sm.u.red[warp][r][16 * (t + 4 * tt) + c] = acc[r][tt][0];
+            sm.u.red[warp][r][16 * (t + 4 * tt) + c + 8] = acc[r][tt][1];
         }
     __syncthreads();
     for (int i = threadIdx.x; i < kAtgqMoeRows * kAtgqMoeCols; i += kAtgqThreads)
@@ -278,7 +287,7 @@ __device__ __forceinline__ void atgq_moe_role(const AtgqMoeParams& p, const Atgq
         const int r = i / kAtgqMoeCols, col = i % kAtgqMoeCols;
         float s = 0.0f;
         #pragma unroll
-        for (int w = 0; w < kAtgqWarps; ++w) s = pqx_bf16_fadd(s, sm.red[w][r][col]);
+        for (int w = 0; w < kAtgqWarps; ++w) s = pqx_bf16_fadd(s, sm.u.red[w][r][col]);
         y[r][col] = s;
     }
     __syncthreads();
@@ -342,7 +351,7 @@ __device__ __forceinline__ bool atgq_moe_chunk(const AtgqMoeParams& p, int64_t c
     return true;
 }
 
-__global__ __launch_bounds__(kAtgqThreads, 1)
+__global__ ATGQ_MOE_F32_BOUNDS
 void atgq_moe_gu(AtgqMoeParams p)
 {
     __shared__ AtgqMoeSmem sm;
@@ -375,7 +384,7 @@ void atgq_moe_gu(AtgqMoeParams p)
     }
 }
 
-__global__ __launch_bounds__(kAtgqThreads, 1)
+__global__ ATGQ_MOE_F32_BOUNDS
 void atgq_moe_down(AtgqMoeParams p)
 {
     __shared__ AtgqMoeSmem sm;

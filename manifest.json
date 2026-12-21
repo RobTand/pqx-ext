@@ -9,7 +9,7 @@
   "csrc/atgq/atgq_host.cu": "3772350ea6a0fbc11d711b9aa25b3fdbd1f15ce3894be14aee4a54169fb4e78e",
   "csrc/atgq/atgq_leaf.h": "fe2eb09899db3118e77da57e1d6ef878c21aed2189a7d9858453e9d9d4f5f5d2",
   "csrc/atgq/atgq_mma.cuh": "6d86f53dd61ad30c8c49aaf3d44456a271eb7ba151922da142bda8f12afb8e6a",
-  "csrc/atgq/atgq_moe.cuh": "d57d3f6efbee3289b5eb18cba812108d8c56ae5ae34be1703e0433ec444b851f",
+  "csrc/atgq/atgq_moe.cuh": "c24d0ebe71b8f51b333dc34a154af75289dd6dadf3f4b6a46c9694bf2972b234",
   "csrc/atgq/atgq_params.cuh": "63f51ed0183cfafc59bc8342b176e1ae1d22485b20cbc6f28a46103ec42e273e",
   "csrc/atgq/atgq_plan.h": "f1e000f00c9e1fa97e3b473d6f274229383224aef13f681c174a899b751cae45",
   "csrc/atgq_encode/atgq_encode_bind.cpp": "08ca78814f00dbce9341bc1d48257f37f9898d9d995cb6bb94dc904362a0543d",
