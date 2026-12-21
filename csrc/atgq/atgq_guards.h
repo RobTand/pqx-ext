@@ -34,6 +34,18 @@ static inline bool atgq_valid_k2(int64_t k2) { return k2 >= 4 && k2 <= 16 && k2 
 static inline int64_t atgq_align(int64_t b) { return (b + kAtgqWorkAlign - 1) / kAtgqWorkAlign * kAtgqWorkAlign; }
 static inline int64_t atgq_cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
+// Row element offset inside the MMA FP16 operand buffer [num_su, M, K]: widen before multiplying so r * K cannot wrap
+// signed int32 (e.g. M = 9, K = 268,435,456, r = 8 -> 2^31 halves).
+#if defined(__CUDACC__) || defined(__HIP__) || defined(__HIPCC__)
+__host__ __device__ __forceinline__
+#else
+static inline
+#endif
+int64_t atgq_a16_row_offset(int r, int k)
+{
+    return static_cast<int64_t>(r) * k;
+}
+
 struct AtgqShape
 {
     int64_t K = 0, n[kAtgqMaxLeaves] = {}, k2[kAtgqMaxLeaves] = {};

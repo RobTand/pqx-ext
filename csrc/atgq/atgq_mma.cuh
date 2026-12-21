@@ -190,7 +190,7 @@ __device__ __forceinline__ void atgq_mma_kloop(const AtgqLinearParams& p, const 
         for (int r = threadIdx.x >> 3; r < BM; r += kAtgqThreads / 8)  // the FP16 operands of atgq_row_exp, 16 B per load
         {
             uint4 a = make_uint4(0, 0, 0, 0);
-            if (row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end)) a = *reinterpret_cast<const uint4*>(arow + r * p.k);
+            if (row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end)) a = *reinterpret_cast<const uint4*>(arow + atgq_a16_row_offset(r, p.k));
             *reinterpret_cast<uint4*>(&sm.a[r][8 * kk8]) = a;
         }
         __syncthreads();

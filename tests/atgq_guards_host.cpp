@@ -43,6 +43,15 @@ int main()
     expect(atgq_check_shape(big_k) == nullptr, "K 2147483632 N 16 k2 4 accepted (words fit int32)");
     for (int64_t M : {1, 8, 9, 64, 4096})
         expect(atgq_layout(big_k, M, s48, l) == nullptr && fits(big_k, M, l), "K 2147483632: layout of M fits its launches");
+    // R2 P0-4: MMA row offset r * K crossing 2^31 halves must stay positive int64 (M = 9, K = 2^28, r = 8 -> 2^31)
+    const AtgqShape r2_p04 = shape(268435456, 16, 6);
+    expect(atgq_check_shape(r2_p04) == nullptr && atgq_layout(r2_p04, 9, s48, l) == nullptr && l.bm == 16 && fits(r2_p04, 9, l),
+           "R2 P0-4: M 9 K 268435456 N 16 k2 6 accepted on atgq_mma_small");
+    expect(atgq_a16_row_offset(7, 268435456) == 1879048192LL &&
+           atgq_a16_row_offset(8, 268435456) == 2147483648LL &&
+           atgq_a16_row_offset(15, 268435456) == 4026531840LL &&
+           atgq_a16_row_offset(127, 2147483632) == 127LL * 2147483632LL,
+           "R2 P0-4: atgq_a16_row_offset widens r * K past 2^31");
     expect(refuses(atgq_check_shape(shape(2147483648LL, 16, 4)), "K must be a positive multiple of 16 that fits int32"),
            "K 2^31 refused");
     expect(refuses(atgq_check_shape(shape(2147483632, 16, 5)), "a trellis word count must fit int32"), "K 2147483632 k2 5: words refused");
