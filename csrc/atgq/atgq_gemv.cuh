@@ -231,7 +231,15 @@ __device__ __forceinline__ void atgq_splitk_one(const AtgqLinearParams& p, int64
 {
     const int col = static_cast<int>(i % p.n_total);
     float s = 0.0f;
-    for (int z = 0; z < p.ksplit; ++z) s = pqx_bf16_fadd(s, p.partials[z * mn + i]);
+    for (int z0 = 0; z0 < p.ksplit; z0 += 8)                          // 8 loads in flight, then the slices in order
+    {
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] = z0 + j < p.ksplit ? p.partials[(z0 + j) * mn + i] : 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (z0 + j < p.ksplit) s = pqx_bf16_fadd(s, v[j]);
+    }
     const AtgqLeaf L = atgq_pick_leaf(p, atgq_leaf_of_col(p, col));
     const float sv = atgq_h2f(L.sv[col - L.col_offset], L.scale_bf16);
     if (p.h16)
