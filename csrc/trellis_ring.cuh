@@ -119,6 +119,55 @@ PQX_RING_FN void pqx_ring_extract8(const uint32_t* tile, uint32_t meta, uint32_t
     pqx_ring_extract8_words<K2>(r, meta, w, meta3);
 }
 
+// The span of lane c of the dense GEMV: positions 32 c .. 32 c + 31 of a tile (mma lanes 4 c .. 4 c + 3, the windows of
+// utq_gemv_tile in its order). Their bits are W consecutive ring words: u[0] the word before u[1] (circular: the last
+// word for c = 0), u[1] word (c k2) >> 1. Even k2: window j ends at bit 32 + E(j) of u, E(j) = ((j + 1) k2) >> 1, an offset
+// fixed per rate. Odd k2: a lane with c odd starts 16 bits into u[1]; v[m] = fshr(u[m + 1], u[m], 16 - 16 (c & 1)) aligns
+// both phases, and window j ends at bit 16 + E(j) of v. One load of each word replaces 3 per mma lane (6 for class B).
+template <int K2> constexpr int pqx_span_words() { return K2 % 2 == 0 ? K2 / 2 + 1 : (K2 + 3) / 2; }
+template <int K2> constexpr int pqx_span_len() { return K2 % 2 == 0 ? pqx_span_words<K2>() : pqx_span_words<K2>() - 1; }
+
+PQX_RING_FN int pqx_span_first(int k2, int c) { return (c * k2) >> 1; }
+PQX_RING_FN int pqx_span_wrap(int k2, int c) { return c ? ((c * k2) >> 1) - 1 : 4 * k2 - 1; }
+
+template <int K2, int... M>
+PQX_RING_FN void pqx_span_align_seq(const uint32_t (&u)[pqx_span_words<K2>()], uint32_t sh16, uint32_t (&v)[pqx_span_len<K2>()],
+                                    std::integer_sequence<int, M...>)
+{
+    if constexpr (K2 % 2 == 0) ((v[M] = u[M]), ...);
+    else ((v[M] = pqx_ring_fshr(u[M + 1], u[M], sh16)), ...);
+}
+
+// The stream v of the windows from the words u: u itself (even k2), or u aligned by sh16 = 16 - 16 (c & 1) (odd k2)
+template <int K2>
+PQX_RING_FN void pqx_span_align(const uint32_t (&u)[pqx_span_words<K2>()], uint32_t sh16, uint32_t (&v)[pqx_span_len<K2>()])
+{
+    pqx_span_align_seq<K2>(u, sh16, v, std::make_integer_sequence<int, pqx_span_len<K2>()>{});
+}
+
+// Window J of the span: the 16 bits of v that end at bit e (MSB first)
+template <int K2, int J>
+PQX_RING_FN uint32_t pqx_span_win(const uint32_t (&v)[pqx_span_len<K2>()])
+{
+    constexpr int e = (K2 % 2 == 0 ? 32 : 16) + (((J + 1) * K2) >> 1), m = (e - 1) >> 5, sh = (-e) & 31;
+    static_assert(m < pqx_span_len<K2>() && (sh <= 16 || m >= 1), "window inside the span");
+    if constexpr (sh <= 16) return (v[m] >> sh) & 0xFFFFu;
+    else return pqx_ring_fshr(v[m], v[m - 1], sh) & 0xFFFFu;
+}
+
+template <int K2, int I, int... J>
+PQX_RING_FN void pqx_span_wins(const uint32_t (&v)[pqx_span_len<K2>()], uint32_t (&w)[8], std::integer_sequence<int, J...>)
+{
+    ((w[J] = pqx_span_win<K2, 8 * I + J>(v)), ...);
+}
+
+// Windows 8 I .. 8 I + 7 of the span (mma lane 4 c + I): the w of pqx_ring_extract8 for that lane
+template <int K2, int I>
+PQX_RING_FN void pqx_span_extract8(const uint32_t (&v)[pqx_span_len<K2>()], uint32_t (&w)[8])
+{
+    pqx_span_wins<K2, I>(v, w, std::make_integer_sequence<int, 8>{});
+}
+
 // Pair constant of windows p and p + 1 for an even p (the gfx12 WMMA B fragment and the column route): idx_lo |
 // idx_hi << 6 | shift << 12 of the 2 words before the end of window p + 1
 PQX_RING_FN uint32_t pqx_ring_pair_meta(int k2, int p)

@@ -493,8 +493,9 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
     }
     if (p.ksplit > 1)
     {
-        const unsigned blocks = static_cast<unsigned>(utq_grid1d(utq_cdiv(c.M * p.n_total, kUtqThreads)));
-        utq_splitk_reduce<<<blocks, kUtqThreads, 0, st>>>(p);
+        const dim3 grid(static_cast<unsigned>(utq_grid1d(utq_cdiv(p.n_total, kUtqReduceThreads))),
+                        static_cast<unsigned>(c.M < kUtqGridY ? c.M : kUtqGridY));
+        utq_splitk_reduce<<<grid, kUtqReduceThreads, 0, st>>>(p);
         utq_launched(who);
     }
 }

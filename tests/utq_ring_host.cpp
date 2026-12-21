@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // V2 (host build): every 16-bit window value s at every ring position p of every UTQ rate, through the shared
-// extractor of csrc/trellis_ring.cuh (class A for k2 <= 13, class B for 14 and 16) and the pair extractor.
+// extractor of csrc/trellis_ring.cuh (class A for k2 <= 13, class B for 14 and 16), the pair extractor and the GEMV
+// lane span (position p in the span of lane p / 32, window p % 32).
 // Build: g++ -O2 -std=c++17 -DPQX_COMPAT_HOST_TEST -I csrc tests/utq_ring_host.cpp
 #include <cstdio>
 #include <cstdint>
@@ -49,6 +50,23 @@ template <int K2> static uint32_t pair_window(const uint32_t* tile, int p)
     return (p & 1) ? b : a;
 }
 
+template <int K2> static uint32_t span_window(const uint32_t* tile, int p)
+{
+    const int c = p >> 5;
+    uint32_t u[pqx_span_words<K2>()], v[pqx_span_len<K2>()], w[8];
+    u[0] = tile[pqx_span_wrap(K2, c)];
+    for (int m = 1; m < pqx_span_words<K2>(); ++m) u[m] = tile[pqx_span_first(K2, c) + m - 1];
+    pqx_span_align<K2>(u, 16u - 16u * static_cast<uint32_t>(c & 1), v);
+    switch ((p >> 3) & 3)
+    {
+        case 0: pqx_span_extract8<K2, 0>(v, w); break;
+        case 1: pqx_span_extract8<K2, 1>(v, w); break;
+        case 2: pqx_span_extract8<K2, 2>(v, w); break;
+        default: pqx_span_extract8<K2, 3>(v, w); break;
+    }
+    return w[p & 7];
+}
+
 template <int K2> static long run_rate(std::mt19937& rng, long& checked)
 {
     long fail = 0;
@@ -62,9 +80,10 @@ template <int K2> static long run_rate(std::mt19937& rng, long& checked)
             put_window(tile, K2, e, s);
             const uint32_t want = ref_window(tile, K2, e);
             const uint32_t a = lane_window<K2>(tile.data(), p), b = pair_window<K2>(tile.data(), p);
-            checked += 2;
-            if ((want != s || a != s || b != s) && ++fail <= 5)
-                std::printf("FAIL k2=%d p=%d s=%u ref=%u lane=%u pair=%u\n", K2, p, s, want, a, b);
+            const uint32_t d = span_window<K2>(tile.data(), p);
+            checked += 3;
+            if ((want != s || a != s || b != s || d != s) && ++fail <= 5)
+                std::printf("FAIL k2=%d p=%d s=%u ref=%u lane=%u pair=%u span=%u\n", K2, p, s, want, a, b, d);
         }
     }
     return fail;
