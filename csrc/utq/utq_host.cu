@@ -631,6 +631,9 @@ Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::ve
         std::copy(f, f + 6, keys[e].begin() + 6 * role);
         for (const at::Tensor* t : {&trellises[i], &su[i], &sv[i]}) planes_.push_back(span_of(*t, "plane"));
     }
+    const int64_t cols = staged_ ? 64 : kUtqMoeCols;
+    TORCH_CHECK(Ia_ / cols <= kUtqGrid1D && utq_cdiv(H_, cols) <= kUtqGrid1D,
+                who, ": MoE column grid exceeds one launch");
     std::vector<int32_t> order(E_);
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&] (int32_t a, int32_t b) { return keys[a] < keys[b]; });
@@ -751,8 +754,8 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                 utq_launched(who);
             }
         }
-        const unsigned rblocks = static_cast<unsigned>(utq_grid1d(utq_cdiv(rows * H_, kUtqThreads)));
-        utq_moe_reduce<<<rblocks, kUtqThreads, 0, st>>>(p);
+        const dim3 rgrid(static_cast<unsigned>(utq_grid1d(utq_cdiv(H_, kUtqMoeReduceThreads))), static_cast<unsigned>(rows));   // rows <= 512
+        utq_moe_reduce<<<rgrid, kUtqMoeReduceThreads, 0, st>>>(p);
         utq_launched(who);
     }
 }

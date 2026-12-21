@@ -590,20 +590,35 @@ void utq_moe_down(UtqMoeParams p)
     }
 }
 
-__global__ __launch_bounds__(kUtqThreads)
+// Block (x, y): token y, 64 columns per block (grid-stride in x). Each token's topk slots are decided once in shared
+// memory (s_on, s_w) so the per-column loop has zero 64-bit div/mod and skips inactive slots block-uniformly while
+// keeping wide SM spread at M = 1 (e.g. 32 blocks for H = 2048).
+constexpr int kUtqMoeReduceThreads = 64;
+
+__global__ __launch_bounds__(kUtqMoeReduceThreads)
 void utq_moe_reduce(UtqMoeParams p)
 {
-    const int64_t mh = static_cast<int64_t>(p.m) * p.h;
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kUtqThreads + threadIdx.x; i < mh; i += static_cast<int64_t>(gridDim.x) * kUtqThreads)
+    __shared__ float s_w[32];                       // topk <= 32 <= kUtqMoeReduceThreads
+    __shared__ int32_t s_on[32];
+    const int64_t t = blockIdx.y;
+    if (threadIdx.x < p.topk)
     {
-        const int64_t t = i / p.h, n = i % p.h;
+        const int64_t s = t * p.topk + threadIdx.x;
+        const bool on = utq_moe_local(p, s) >= 0;
+        s_on[threadIdx.x] = on;
+        s_w[threadIdx.x] = on ? utq_moe_weight(p, s) : 0.0f;
+    }
+    __syncthreads();
+    const float* yt = p.y + t * p.topk * p.h;
+    for (int64_t n = static_cast<int64_t>(blockIdx.x) * kUtqMoeReduceThreads + threadIdx.x;
+         n < p.h; n += static_cast<int64_t>(gridDim.x) * kUtqMoeReduceThreads)
+    {
         float acc = 0.0f;
+        #pragma unroll 4
         for (int k = 0; k < p.topk; ++k)
-        {
-            const int64_t s = t * p.topk + k;
-            if (utq_moe_local(p, s) >= 0) acc = pqx_bf16_fadd(acc, pqx_bf16_fmul(utq_moe_weight(p, s), p.y[s * p.h + n]));
-        }
-        static_cast<uint16_t*>(p.out)[i] = p.x_bf16 ? pqx_f32_to_bf16(acc) : pqx_f32_to_f16(acc);
+            if (s_on[k])
+                acc = pqx_bf16_fadd(acc, pqx_bf16_fmul(s_w[k], yt[k * static_cast<int64_t>(p.h) + n]));
+        static_cast<uint16_t*>(p.out)[t * p.h + n] = p.x_bf16 ? pqx_f32_to_bf16(acc) : pqx_f32_to_f16(acc);
     }
 }
 
