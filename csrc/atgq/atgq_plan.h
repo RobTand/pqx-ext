@@ -52,6 +52,7 @@ public:
     std::vector<at::Tensor> resident_tensors() const;
 
 private:
+    static constexpr int64_t kAtgqMoePassRows = 512;   // token rows of one pass of the routed pipeline (workspace bound)
     struct Layout { int64_t S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, total = 0, chunks = 0; };
     const char* layout(int64_t rows, Layout& l) const;
     std::vector<at::Tensor> trellises_, su_, sv_;

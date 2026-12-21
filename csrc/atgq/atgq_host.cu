@@ -456,15 +456,15 @@ Atgq1MoePlan::Atgq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
     g2l_ = g2l;
 }
 
-// The checked layout of M rows: S = M topk slots; off, sorted, ex [S, 2], act [S, Ia] and y [S, H] in 256 B parts
+// The checked layout of M rows. The pipeline runs in passes of at most kAtgqMoePassRows token rows (the route, the
+// projections and the reduce of each pass in turn; the mode, F32 or H16, follows M); the workspace holds one pass:
+// S = pass * topk slots; off, sorted, ex [S, 2], act [S, Ia] and y [S, H] in 256 B parts.
 const char* Atgq1MoePlan::layout(int64_t rows, Layout& l) const
 {
     l = Layout{};
     if (rows < 0 || rows > kAtgqI32Max / topk_) return "M * topk must fit int32";
-    l.S = rows * topk_;
-    if (l.S > std::numeric_limits<int64_t>::max() / 16 / (Ia_ + H_)) return "the slot buffers do not fit int64 bytes";
-    // one-dimensional grids (row exponents: S blocks; reduce: M H threads) stay below 2^32 threads (the HIP limit)
-    if (l.S > kAtgqGrid1D) return "M * topk exceeds one row-exponent launch";
+    const int64_t pass = rows < kAtgqMoePassRows ? rows : kAtgqMoePassRows;
+    l.S = pass * topk_;
     l.off = 0;
     l.sorted = atgq_align((E_ + 1) * 4);
     l.ex = l.sorted + atgq_align(l.S * 4);
@@ -477,15 +477,10 @@ const char* Atgq1MoePlan::layout(int64_t rows, Layout& l) const
 
 int64_t Atgq1MoePlan::workspace_bytes(int64_t rows) const
 {
-    int64_t best = 0;
     Layout l;
-    for (const int64_t m : {rows < kAtgqMGemv ? rows : static_cast<int64_t>(kAtgqMGemv), rows})   // every byte grows with M
-    {
-        const char* why = layout(m, l);
-        TORCH_CHECK(why == nullptr, "Atgq1MoePlan.workspace_bytes: ", why);
-        best = l.total > best ? l.total : best;
-    }
-    return best;
+    const char* why = layout(rows, l);                                 // monotone in rows, constant beyond one pass
+    TORCH_CHECK(why == nullptr, "Atgq1MoePlan.workspace_bytes: ", why);
+    return l.total;
 }
 
 void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& out,
@@ -503,7 +498,6 @@ void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     const char* why = layout(M, l);                                    // every size checked before the first launch
     TORCH_CHECK(why == nullptr, who, ": ", why);
     TORCH_CHECK(work.numel() >= l.total, who, ": work has ", work.numel(), " bytes, the call needs ", l.total);
-    TORCH_CHECK(M * H_ <= kAtgqI32Max * static_cast<int64_t>(kAtgqThreads), who, ": M * H is too large for the reduce launch");
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
     const PqxEpiSpan r[3] = {span_of(x, "x"), span_of(ids, "ids"), span_of(weights, "weights")};
     check_disjoint(w, 2, r, 3, who);
@@ -521,28 +515,42 @@ void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     const cudaStream_t st = atgq_stream(device_);
     const bool h16 = M > kAtgqMGemv;
     const unsigned g_gu = static_cast<unsigned>(Ia_ / 128), g_dn = static_cast<unsigned>(atgq_cdiv(H_, 128));
-    atgq_moe_route<<<static_cast<unsigned>(E_), kAtgqThreads, 0, st>>>(p);
-    atgq_launched(who);
-    for (int stage = 0; stage < 2; ++stage)
+    const char* x0 = static_cast<const char*>(x.data_ptr());
+    const char* i0 = static_cast<const char*>(ids.data_ptr());
+    const char* w0 = static_cast<const char*>(weights.data_ptr());
+    char* o0 = static_cast<char*>(out.data_ptr());
+    using MoeKernel = void (*)(AtgqMoeParams);
+    for (int64_t m0 = 0; m0 < M; m0 += kAtgqMoePassRows)                // passes of at most kAtgqMoePassRows rows
     {
-        if (h16)
+        const int64_t rows = M - m0 < kAtgqMoePassRows ? M - m0 : kAtgqMoePassRows, S = rows * topk_;
+        const int64_t chunks = atgq_cdiv(S, h16 ? kAtgqMoeMmaRows : kAtgqMoeRows) + E_;
+        p.x = x0 + m0 * H_ * x.element_size();
+        p.ids = i0 + m0 * topk_ * ids.element_size();
+        p.weights = w0 + m0 * topk_ * weights.element_size();
+        p.out = o0 + m0 * H_ * out.element_size();
+        p.m = static_cast<int>(rows);
+        atgq_moe_route<<<static_cast<unsigned>(E_), kAtgqThreads, 0, st>>>(p);
+        atgq_launched(who);
+        for (int stage = 0; stage < 2; ++stage)
         {
-            p.stage = stage;
-            atgq_moe_rowexp<<<dim3(static_cast<unsigned>(l.S), stage ? 1u : static_cast<unsigned>(R_ - 1)), kAtgqThreads, 0, st>>>(p);
-            atgq_launched(who);
+            if (h16)
+            {
+                p.stage = stage;
+                atgq_moe_rowexp<<<dim3(static_cast<unsigned>(S), stage ? 1u : static_cast<unsigned>(R_ - 1)), kAtgqThreads, 0, st>>>(p);
+                atgq_launched(who);
+            }
+            const MoeKernel role = stage ? (h16 ? atgq_moe_down_mma : atgq_moe_down) : (h16 ? atgq_moe_gu_mma : atgq_moe_gu);
+            for (p.chunk_base = 0; p.chunk_base < chunks; p.chunk_base += kAtgqGridY)   // grid.y parts (static count)
+            {
+                const dim3 grid(stage ? g_dn : g_gu, static_cast<unsigned>(chunks - p.chunk_base < kAtgqGridY ? chunks - p.chunk_base : kAtgqGridY));
+                role<<<grid, kAtgqThreads, 0, st>>>(p);
+                atgq_launched(who);
+            }
         }
-        using MoeKernel = void (*)(AtgqMoeParams);
-        const MoeKernel role = stage ? (h16 ? atgq_moe_down_mma : atgq_moe_down) : (h16 ? atgq_moe_gu_mma : atgq_moe_gu);
-        for (p.chunk_base = 0; p.chunk_base < l.chunks; p.chunk_base += kAtgqGridY)   // grid.y parts (static count)
-        {
-            const dim3 grid(stage ? g_dn : g_gu, static_cast<unsigned>(l.chunks - p.chunk_base < kAtgqGridY ? l.chunks - p.chunk_base : kAtgqGridY));
-            role<<<grid, kAtgqThreads, 0, st>>>(p);
-            atgq_launched(who);
-        }
+        const unsigned rblocks = static_cast<unsigned>(atgq_grid1d(atgq_cdiv(rows * H_, kAtgqThreads)));
+        atgq_moe_reduce<<<rblocks, kAtgqThreads, 0, st>>>(p);
+        atgq_launched(who);
     }
-    const unsigned rblocks = static_cast<unsigned>(atgq_grid1d(atgq_cdiv(M * H_, kAtgqThreads)));
-    atgq_moe_reduce<<<rblocks, kAtgqThreads, 0, st>>>(p);
-    atgq_launched(who);
 }
 
 std::vector<at::Tensor> Atgq1MoePlan::resident_tensors() const

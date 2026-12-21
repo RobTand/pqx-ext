@@ -1146,11 +1146,30 @@ def routes(rng, case, M, kind="uniform", ids_i64=False, wdt=torch.float32, inact
     return (torch.from_numpy(ids if ids_i64 else ids.astype(np.int32)).to(DEV), torch.from_numpy(w).to(DEV, wdt))
 
 
+PASS_ROWS = 512                                                       # token rows of one pass of Atgq1MoePlan
+
+
 def moe_run_check(case, rng, M, xdt, kind="uniform", x_scale=1.0, **kw):
+    """One call checked against the bounds. Above one pass (the workspace keeps the last pass only) every pass must equal
+    the standalone call of its rows bit for bit (the same mode, H16), and a first, a middle and the last pass are
+    checked against the bounds."""
     x = rand_x(rng, M, case.H, xdt, x_scale)
     ids, w = routes(rng, case, M, kind, **kw)
     out, work = case.run(x, ids, w)
-    r = case.check(x, ids, w, out, work)
+    if M <= PASS_ROWS:
+        r = case.check(x, ids, w, out, work)
+    else:
+        starts, r, same = list(range(0, M, PASS_ROWS)), None, True
+        for i, m0 in enumerate(starts):
+            m1 = min(M, m0 + PASS_ROWS)
+            xs, ii, ww = x[m0:m1].contiguous(), ids[m0:m1].contiguous(), w[m0:m1].contiguous()
+            o, wk = case.run(xs, ii, ww)
+            same = same and torch.equal(o.view(torch.int16), out[m0:m1].view(torch.int16))
+            if i in (0, len(starts) // 2, len(starts) - 1):
+                ri = case.check(xs, ii, ww, o, wk)
+                r = ri if r is None else {**r, **{k: max(r[k], ri[k]) for k in ("act", "y", "out")},
+                                          "pad_zero": r["pad_zero"] and ri["pad_zero"], "cast_class": r["cast_class"] and ri["cast_class"]}
+        r.update(passes=len(starts), passes_bitwise=bool(same), cast_class=r["cast_class"] and same)
     r["pass"] = r["act"] <= 1 and r["y"] <= 1 and r["out"] <= 1 and r["pad_zero"] and r["cast_class"]
     if kind == "remote":
         r["empty_rank_zero"] = bool((out == 0).all())
@@ -1237,7 +1256,7 @@ def v6l(ref, fixtures):
 @test("V6p")
 def v6p(ref, fixtures):
     """Prefill: the F32 / H16 boundary (M 8 / 9), LFM2.5-8B-A1B shapes (H 2048, I 1792, E 32, topk 4, silu) at M 1 .. 2048,
-    and the chunk grid across 65,535 rows (H16 chunks of 32 slots: 65,535 and 65,536 chunks)."""
+    and 2,097,088 .. 2,097,127 rows (4,096 passes; the old single-grid limit of 65,535 chunks of 32 slots)."""
     rng = np.random.default_rng(67)
     rows, ok = [], True
     lfm = MoeCase(ref, rng, E=32, Eg=32, H=2048, I=1792, topk=4, act="silu", limit=0.0, codecs=[1], rots=[0], k2s=[8, 9, 10], sdt=torch.bfloat16)
