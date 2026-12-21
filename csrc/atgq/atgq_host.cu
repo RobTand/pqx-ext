@@ -370,7 +370,7 @@ std::map<std::string, int64_t> Atgq1LinearPlan::info() const
         {"num_sms", num_sms_}, {"device", device_}, {"total_groups", total_groups_},
         {"slots_gemv_r1", slots_.gemv[0]}, {"slots_gemv_r8", slots_.gemv[3]}, {"slots_mma_c2", slots_.mma[1]}, {"slots_mma_c1", slots_.mma[2]}, {"sms", slots_.sms}};
     for (int i = 0; i < shape_.num_leaves; ++i) d["scale_bf16_" + std::to_string(i)] = leaf_[i].scale_bf16;
-    for (const int64_t m : {1, 2, 4, 8, 16, 64, 512})                   // the split factor of each route at sample row counts
+    for (const int64_t m : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512})     // the split factor of each route at sample row counts
     {
         AtgqLayout l;
         if (atgq_layout(shape_, m, slots_, l) == nullptr) d[(m <= kAtgqMGemv ? "ksplit_m" : "mma_ksplit_m") + std::to_string(m)] = l.ksplit;

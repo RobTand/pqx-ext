@@ -81,7 +81,9 @@ __device__ __forceinline__ void atgq_gemv_tile(const uint32_t* tile, const uint3
         #pragma unroll
         for (int r = 0; r < ROWS; ++r)
         {
-            const float q0 = q[r][2 * i], q1 = q[r][2 * i + 1], q8 = q[r][2 * i + 8], q9 = q[r][2 * i + 9];
+            const float2 qa = *reinterpret_cast<const float2*>(&q[r][2 * i]);        // 8 B shared loads: k rows 2i, 2i + 1
+            const float2 qb = *reinterpret_cast<const float2*>(&q[r][2 * i + 8]);    // and 2i + 8, 2i + 9
+            const float q0 = qa.x, q1 = qa.y, q8 = qb.x, q9 = qb.y;
             float a = acc[r][0], b = acc[r][1];
             a = fmaf(f[0], q0, a); a = fmaf(f[1], q1, a); a = fmaf(f[2], q8, a); a = fmaf(f[3], q9, a);
             b = fmaf(f[4], q0, b); b = fmaf(f[5], q1, b); b = fmaf(f[6], q8, b); b = fmaf(f[7], q9, b);
