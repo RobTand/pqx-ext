@@ -107,7 +107,7 @@ __device__ __forceinline__ int utq_moe_local(const UtqMoeParams& p, int64_t s)
     return (l < 0 || l >= p.e || utq_moe_weight(p, s) == 0.0f) ? -1 : static_cast<int>(l);
 }
 
-// Four blocks/SM cap (64 regs/thread) keeps sm_80 (2048 threads/SM) from squeezing into 32 regs and spilling 4 B.
+// Request minBlocksPerMultiprocessor=4 (budget <= 64 regs/thread on sm_80+) so ptxas does not chase 8 blocks/SM (32 regs) and spill 4 B on sm_80.
 __global__ __launch_bounds__(kUtqThreads, 4)
 void utq_moe_route(UtqMoeParams p)
 {
