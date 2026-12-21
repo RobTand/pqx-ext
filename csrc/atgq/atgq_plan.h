@@ -21,6 +21,8 @@ public:
                     const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2);
     int64_t workspace_bytes(int64_t rows, int64_t selected) const;
     void run_into(const at::Tensor& x, const at::Tensor& out, const at::Tensor& work, const c10::optional<at::Tensor>& bias) const;
+    void columns_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& out, const at::Tensor& work,
+                      const c10::optional<at::Tensor>& bias) const;
     void decode_tiles_into(const at::Tensor& tile_ids, const at::Tensor& out) const;
     std::vector<at::Tensor> resident_tensors() const;
     std::map<std::string, int64_t> info() const;

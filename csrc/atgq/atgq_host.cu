@@ -286,6 +286,28 @@ void Atgq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const
     atgq_launched(who);
 }
 
+void Atgq1LinearPlan::columns_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& out, const at::Tensor& work,
+                                   const c10::optional<at::Tensor>& bias) const
+{
+    const char* who = "Atgq1LinearPlan.columns_into";
+    TORCH_CHECK(shape_.num_leaves == 1, who, ": needs a single-leaf plan");
+    TORCH_CHECK(ids.defined() && (ids.dim() == 1 || ids.dim() == 2), who, ": ids must be I32 [S] or [M, S]");
+    const int64_t S = ids.size(-1);
+    Call c = prepare(x, out, bias, S, who);
+    check_tensor(ids, "ids", {at::kInt}, ids.dim() == 1 ? std::initializer_list<int64_t>{S} : std::initializer_list<int64_t>{c.M, S},
+                 device_, 4);
+    if (work.defined() && work.numel()) check_tensor(work, "work", {at::kByte}, {-1}, device_, kAtgqWorkAlign);
+    if (c.M == 0 || S == 0) return;
+    TORCH_CHECK(c.M * S <= kAtgqI32Max * static_cast<int64_t>(kAtgqWarps), who, ": M * S is too large for one launch");
+    c.read.push_back(span_of(ids, "ids"));
+    check_disjoint({span_of(out, "out")}, c.read, who);
+    AtgqColumnsParams q{c.p.leaf[0], c.p.x, ids.data_ptr<int32_t>(), c.p.bias, c.p.out, c.p.m, c.p.k, static_cast<int>(S),
+                        ids.dim() == 2, c.p.x_bf16, c.p.scale_bf16, c.p.out_fmt};
+    const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
+    atgq_columns<<<static_cast<unsigned>((c.M * S + kAtgqWarps - 1) / kAtgqWarps), kAtgqThreads, 0, atgq_stream(device_)>>>(q);
+    atgq_launched(who);
+}
+
 std::vector<at::Tensor> Atgq1LinearPlan::resident_tensors() const
 {
     std::vector<at::Tensor> r;

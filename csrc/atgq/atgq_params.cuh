@@ -28,6 +28,16 @@ struct AtgqLinearParams
     int m, k, num_leaves, num_su, ksplit, x_bf16, scale_bf16, out_fmt, n_total, total_groups;
 };
 
+struct AtgqColumnsParams
+{
+    AtgqLeaf leaf;
+    const uint16_t* x;              // [M, K]
+    const int32_t* ids;             // [S] (shared) or [M, S] (per row): local output columns
+    const void* bias;               // [N] in the output dtype, or null
+    void* out;                      // [M, S]
+    int m, k, s, ids_per_row, x_bf16, scale_bf16, out_fmt;
+};
+
 struct AtgqTilesParams
 {
     const uint32_t* trellis;        // [K / 16, N / 16, 4 * k2]
@@ -109,6 +119,13 @@ __device__ __forceinline__ uint16_t atgq_d2n(double x)
     uint32_t r = base + static_cast<uint32_t>(sig >> shift);
     r += (rem > half || (rem == half && (r & 1u))) ? 1u : 0u;        // a carry may reach the next binade or infinity
     return static_cast<uint16_t>(sign | r);
+}
+
+// Negative infinity in the output format (an invalid column id)
+__device__ __forceinline__ void atgq_store_ninf(void* out, int64_t i, int fmt)
+{
+    if (fmt == kAtgqOutF32) static_cast<uint32_t*>(out)[i] = 0xFF800000u;
+    else static_cast<uint16_t*>(out)[i] = fmt == kAtgqOutBF16 ? 0xFF80u : 0xFC00u;
 }
 
 // y (FP32) to the output format, then the bias rule; bias == null: no bias

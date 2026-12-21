@@ -426,16 +426,68 @@ def v6(ref, fixtures):
     return {"cases": res, "pass": all(res.values())}
 
 
+# ---------------------------------------------------------------- V3c: selective columns (mode F32), shared and per-row ids
+NINF = {"f16": 0xFC00, "bf16": 0xFF80}
+
+
+@test("V3c")
+def v3c(ref, fixtures):
+    rng = np.random.default_rng(31)
+    rows, ok = [], True
+    for K, N, k2, M, xdt, odt, per_row, use_bias in ((2048, 512, 4, 3, "f16", "f16", False, True),
+                                                    (1792, 2048, 13, 5, "bf16", "f32", True, False),
+                                                    (5120, 48, 16, 2, "bf16", "bf16", False, False),
+                                                    (1024, 4096, 7, 9, "f16", "f32", True, True)):
+        lin = Linear(ref, rng, K, [N], [k2])
+        x = rand_x(rng, M, K, xdt)
+        shape = (M, 37) if per_row else (37,)
+        ids = rng.integers(0, N, shape).astype(np.int32)
+        flat = ids.reshape(-1)
+        flat[::7] = -1
+        flat[3::11] = N
+        flat[5::13] = 1 << 30
+        flat[1] = flat[2] if flat[2] >= 0 else 0                        # a duplicate
+        idt = torch.from_numpy(ids).to(DEV)
+        bias = torch.from_numpy(rng.standard_normal(N).astype(np.float32)).to(DEV, TDT[odt]) if use_bias else None
+        out = torch.empty(M, 37, dtype=TDT[odt], device=DEV)
+        lin.plan.columns_into(x, idt, out, torch.empty(0, dtype=torch.uint8, device=DEV), bias)
+        torch.cuda.synchronize()
+        y64, S, sv, A = lin.reference(x)
+        full = np.broadcast_to(ids, (M, 37))
+        valid = (full >= 0) & (full < N)
+        sel = lambda a: np.take_along_axis(a, np.where(valid, full, 0), axis=1)
+        y = f64(out)
+        bsel = None
+        if bias is not None:
+            bsel = sel(np.broadcast_to(f64(bias)[None, :], (M, N)))
+        d = 2 * -(-(K // 16) // 4) + 5 + 1
+        b = sel(sv[None, :].repeat(M, 0)) * (d * U / (1 - d * U) + U) * sel(S)
+        want = sel(y64) + (bsel if bsel is not None else 0)
+        b = b + ulp(sel(y64), odt) / 2 + (ulp(sel(y64), "f32") / 2 if odt != "f32" else 0)
+        if bias is not None:
+            b = b + ulp(want, odt) / 2 + ulp(want, "f32") / 2
+        r = np.where(valid, np.abs(y - want) / np.maximum(b, 1e-300), 0)
+        inv_ok = bool(np.all(np.isneginf(y[~valid])))
+        if odt != "f32":
+            inv_ok = inv_ok and bool(np.all(bits16(out)[~valid] == NINF[odt]))
+        ok = ok and float(r.max()) <= 1.0 and inv_ok
+        rows.append({"K": K, "N": N, "k2": k2, "M": M, "per_row": per_row, "ratio_max": round(float(r.max()), 4),
+                     "invalid_ninf": inv_ok, "invalid": int((~valid).sum())})
+    return {"cases": rows, "pass": ok}
+
+
 # ---------------------------------------------------------------- V7b: run_into and columns_into refusals
 @test("V7b")
 def v7b(ref, fixtures):
     rng = np.random.default_rng(71)
     tr, su, sv = rand_leaf(rng, 5120, 48, 8)
     plan = plan_of(tr, su, sv, 8)
+    two = pqx_ext.Atgq1LinearPlan([tr, tr], [su, su], [sv, sv], [8, 8])
     x = rand_x(rng, 2, 5120, "bf16")
     out = torch.empty(2, 48, dtype=torch.bfloat16, device=DEV)
     need = plan.workspace_bytes(2, -1)
     work = torch.empty(max(need, 1) + 256, dtype=torch.uint8, device=DEV)
+    ids = torch.zeros(4, dtype=torch.int32, device=DEV)
     cases = {
         "workspace monotone": all(plan.workspace_bytes(r, -1) <= plan.workspace_bytes(r + 1, -1) for r in range(0, 70)),
         "run: work too small": (lambda: plan.run_into(x, out, work[:need - 1], None)) if need else True,
@@ -446,6 +498,10 @@ def v7b(ref, fixtures):
         "run: x on cpu": lambda: plan.run_into(x.cpu(), out, work, None),
         "run: out aliases x": lambda: plan.run_into(x, x.view(torch.bfloat16)[:, :48], work, None),
         "run: out shape": lambda: plan.run_into(x, torch.empty(2, 47, dtype=torch.bfloat16, device=DEV), work, None),
+        "columns: multi-leaf": lambda: two.columns_into(x, ids, torch.empty(2, 4, dtype=torch.bfloat16, device=DEV), work, None),
+        "columns: ids int64": lambda: plan.columns_into(x, ids.long(), torch.empty(2, 4, dtype=torch.bfloat16, device=DEV), work, None),
+        "columns: per-row ids rows": lambda: plan.columns_into(x, torch.zeros(3, 4, dtype=torch.int32, device=DEV),
+                                                               torch.empty(2, 4, dtype=torch.bfloat16, device=DEV), work, None),
     }
     res = {k: (v if isinstance(v, bool) else refused(v)) for k, v in cases.items()}
     return {"cases": res, "need_bytes_M2": need, "pass": all(res.values())}
@@ -490,6 +546,15 @@ def v8b(ref, fixtures):
             lin.plan.run_into(x, out, work, bias)
             return out
         res[name] = graph_case(fn, lambda x=x: x.copy_(rand_x(rng, x.shape[0], x.shape[1], "bf16")))
+    lin = Linear(ref, rng, 2048, [512], [10])
+    x = rand_x(rng, 4, 2048, "f16")
+    ids = torch.zeros(4, 16, dtype=torch.int32, device=DEV)
+    out = torch.empty(4, 16, dtype=torch.float16, device=DEV)
+
+    def cfn():
+        lin.plan.columns_into(x, ids, out, torch.empty(0, dtype=torch.uint8, device=DEV), None)
+        return out
+    res["columns per-row ids"] = graph_case(cfn, lambda: ids.copy_(torch.from_numpy(rng.integers(-2, 520, (4, 16)).astype(np.int32))))
     return {"cases": res, "pass": all(res.values())}
 
 
