@@ -1071,8 +1071,8 @@ class MoeCase:
         mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Atgq1MoePlan::moe_h16
         xs, ids_np, ws = f64(x), ids.cpu().numpy().astype(np.int64).reshape(-1), f64(w).reshape(-1)
         a_off, y_off = moe_layout(self.E, S, self.Ia)
-        act = work[a_off:a_off + S * self.Ia * 4].view(torch.float32).view(S, self.Ia).cpu().numpy().astype(np.float64)
-        ydev = work[y_off:y_off + S * self.H * 4].view(torch.float32).view(S, self.H).cpu().numpy().astype(np.float64)
+        act_f32 = work[a_off:a_off + S * self.Ia * 4].view(torch.float32).view(S, self.Ia).cpu().numpy()
+        ydev_f32 = work[y_off:y_off + S * self.H * 4].view(torch.float32).view(S, self.H).cpu().numpy()
         gid = ids_np
         loc = np.where((gid >= 0) & (gid < self.Eg), self.g2l[np.clip(gid, 0, self.Eg - 1)], -1)
         active = (loc >= 0) & (ws != 0)
@@ -1087,19 +1087,23 @@ class MoeCase:
                 lo, hi, ev = act_interval(self.act, self.limit, g, eg, u, eu)
             else:
                 lo, hi, ev = act_interval(self.act, self.limit, g, eg)
-            ra = interval_ratio(act[s, :self.I], lo, hi, ev)
+            act_s = act_f32[s].astype(np.float64)
+            ra = interval_ratio(act_s[:, :self.I], lo, hi, ev)
             r_act.append(ra.reshape(-1))
             i, n = np.unravel_index(int(np.argmax(ra)), ra.shape)
             if ra[i, n] > worst["r"]:                                   # the worst element, for the receipt
-                worst = {"r": float(ra[i, n]), "expert": int(l), "slot": int(s[i]), "col": int(n), "act": float(act[s[i], n]),
+                worst = {"r": float(ra[i, n]), "expert": int(l), "slot": int(s[i]), "col": int(n), "act": float(act_s[i, n]),
                          "g": float(g[i, n]), "eg": float(eg[i, n]), "lo": float(lo[i, n]), "hi": float(hi[i, n]), "ev": float(ev[i, n])}
                 if self.R == 3:
                     worst.update(u=float(u[i, n]), eu=float(eu[i, n]), silu_g_u=float(silu64(g[i, n]) * u[i, n]),
                                  silu_u_g=float(silu64(u[i, n]) * g[i, n]))
-            pad_ok = pad_ok and bool((act[s, self.I:] == 0).all())
-            y, ey = self.roles[l * self.R + self.R - 1].eval(act[s, :self.I], mode)
-            r_y.append(ratios(ydev[s], y, ey).reshape(-1) if classes_ok(ydev[s], y) else np.array([np.inf]))
-        wy = np.where(active[:, None], ws[:, None] * ydev, 0.0).reshape(M, self.topk, self.H)
+            pad_ok = pad_ok and bool((act_s[:, self.I:] == 0).all())
+            y, ey = self.roles[l * self.R + self.R - 1].eval(act_s[:, :self.I], mode)
+            ydev_s = ydev_f32[s].astype(np.float64)
+            r_y.append(ratios(ydev_s, y, ey).reshape(-1) if classes_ok(ydev_s, y) else np.array([np.inf]))
+        wy = np.zeros((S, self.H), dtype=np.float64)
+        wy[active] = ws[active, None] * ydev_f32[active].astype(np.float64)
+        wy = wy.reshape(M, self.topk, self.H)
         ref_out = wy.sum(1)
         b = gamma(2 * self.topk) * np.abs(wy).sum(1)
         xdt = "bf16" if x.dtype == torch.bfloat16 else "f16"
