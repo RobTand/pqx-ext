@@ -1,7 +1,7 @@
-"""Build pqx_ext._C, _optionb, _ext_rates, _atgq and _atgq_encode from the sources in manifest.json, on CUDA and on
-ROCm. The ATGQ modules (csrc/atgq*) build with -DPQX_NO_VENDOR, the csrc include directory only, no forced include,
+"""Build pqx_ext._C, _optionb, _ext_rates, _utq and _utq_encode from the sources in manifest.json, on CUDA and on
+ROCm. The UTQ modules (csrc/utq*) build with -DPQX_NO_VENDOR, the csrc include directory only, no forced include,
 and the resource reports (-Xptxas=-v; ROCm -Rpass-analysis=kernel-resource-usage) that tools gate. The encoder
-(_atgq_encode) builds without fast math and without contraction (-fmad=false; ROCm -ffp-contract=off, no denormal
+(_utq_encode) builds without fast math and without contraction (-fmad=false; ROCm -ffp-contract=off, no denormal
 flush), so CUDA and ROCm give the same codes.
 A command that builds an extension imports torch: build against the installed torch with
 `pip install --no-build-isolation .`. sdist, egg_info, dist_info, check, clean and the display options (--version,
@@ -17,7 +17,7 @@ PQX_FORCE_PORTABLE_BITOPS=1 (ROCm) selects the exact integer forms of csrc/pqx_c
 Host and device objects get -ffile-prefix-map for the source tree (/pqx-src) and the Python, torch and toolkit
 prefixes (/pqx-dep-N); the link drops run-time search paths into those prefixes (e.g. from the LDSHARED of a
 conda-built Python).
-PQX_EXT_MODULES: comma-separated subset of C,optionb,ext_rates,atgq,atgq_encode (default: all).
+PQX_EXT_MODULES: comma-separated subset of C,optionb,ext_rates,utq,utq_encode (default: all).
 PQX_EXT_COMPRESS=0 stores device code uncompressed."""
 import contextlib
 import importlib.util
@@ -35,7 +35,7 @@ from setuptools import setup
 
 ROOT = Path(__file__).resolve().parent
 M = json.loads((ROOT / "manifest.json").read_text())
-MODULES = ("C", "optionb", "ext_rates", "atgq", "atgq_encode")
+MODULES = ("C", "optionb", "ext_rates", "utq", "utq_encode")
 _META_CMDS = frozenset({"sdist", "egg_info", "dist_info", "check", "clean"})
 _SYSTEM = re.compile(r"/(usr|lib|lib64|etc|bin|sbin|opt/(rocm|cuda)[^/]*)(/.*)?|/(opt)?")
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.M)
@@ -293,17 +293,17 @@ def extensions(modules: list):
                         os.utime(p)
         own = ["-O3", "-DUSE_ROCM=1", "-DPQX_NO_VENDOR", "-Rpass-analysis=kernel-resource-usage"]
         own += fmap + (["--offload-compress"] if compress else [])
-        atgq = lambda m: m.startswith("atgq")
-        # No FP32 denormal flush in either ATGQ module: a BF16-scaled FP32 product can be subnormal and still be
+        utq = lambda m: m.startswith("utq")
+        # No FP32 denormal flush in either UTQ module: a BF16-scaled FP32 product can be subnormal and still be
         # restored by sv (R1 P0-1); the encoder also needs no contraction.
-        # The ATGQ code objects target gfx1201 alone (the serving target; an explicit --offload-arch also keeps
+        # The UTQ code objects target gfx1201 alone (the serving target; an explicit --offload-arch also keeps
         # cpp_extension from adding the wheel's arch list), so the HIP resource gate covers every shipped kernel.
-        own_of = lambda m: own + ["--offload-arch=gfx1201"] + (["-ffp-contract=off"] if m == "atgq_encode" else [])
+        own_of = lambda m: own + ["--offload-arch=gfx1201"] + (["-ffp-contract=off"] if m == "utq_encode" else [])
         built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]],
-                        include_dirs=[str(base / "csrc")] if atgq(m) else inc.copy(),
-                        extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if atgq(m) else force + fmap),
-                                            "nvcc": own_of(m) if atgq(m) else list(dev)},
-                        depends=(header_closure(srcs[m], base, ["csrc"]) if atgq(m) else header_closure(srcs[m], base, dirs, force_inc))
+                        include_dirs=[str(base / "csrc")] if utq(m) else inc.copy(),
+                        extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if utq(m) else force + fmap),
+                                            "nvcc": own_of(m) if utq(m) else list(dev)},
+                        depends=(header_closure(srcs[m], base, ["csrc"]) if utq(m) else header_closure(srcs[m], base, dirs, force_inc))
                         + ["setup.py"], libraries=["hipblas"] if m == "C" else []) for m in modules}
     else:
         nvcc = subprocess.run([os.path.join(cpp_extension.CUDA_HOME, "bin", "nvcc"), "--version"],
@@ -331,12 +331,12 @@ def extensions(modules: list):
         args = {"C": {"cxx": ["-O3"] + fmap, "nvcc": dev},
                 "optionb": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": optb},
                 "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl},
-                "atgq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,     # IEEE: no fast math, no FTZ
+                "utq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,     # IEEE: no fast math, no FTZ
                          "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + reglvl + ["-DPQX_NO_VENDOR"]},
-                "atgq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,
+                "utq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,
                                 "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"]}}
         srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}
-        built = {m: ext(f"pqx_ext._{m}", srcs[m], include_dirs=[str(ROOT / "csrc")] if m.startswith("atgq") else inc.copy(),
+        built = {m: ext(f"pqx_ext._{m}", srcs[m], include_dirs=[str(ROOT / "csrc")] if m.startswith("utq") else inc.copy(),
                         extra_compile_args=args[m], depends=["setup.py"]) for m in modules}
 
     class BuildExtension(cpp_extension.BuildExtension):

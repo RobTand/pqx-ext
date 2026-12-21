@@ -35,10 +35,10 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
                        bound from csrc/pqx_bf16_fused.cu, their torch-free guards and the split-K chooser.
   csrc/trellis_ring.cuh the lane constant and window extractor of a trellis tile (MIT; adapted from exllamav3 v1.7.4
                        exl3_dq.cuh), shared by csrc/ext_rates/ and the stacked BF16 kernels, for k2 3..14 and 16.
-  csrc/atgq/, csrc/atgq_encode/
-                       the ATGQ1 serving kernels (pqx_ext._atgq) and encoder (pqx_ext._atgq_encode): new MIT code. The
+  csrc/utq/, csrc/utq_encode/
+                       the UTQ1 serving kernels (pqx_ext._utq) and encoder (pqx_ext._utq_encode): new MIT code. The
                        encoder generalizes the FP16 path-metric search of the PrismaQuant research prototype to every
-                       ATGQ rate. Their source closure has no file of csrc/vendor/ (PQX_NO_VENDOR).
+                       UTQ rate. Their source closure has no file of csrc/vendor/ (PQX_NO_VENDOR).
   csrc/pqx_moe_bf16_swiglu.cuh, csrc/pqx_moe_bf16_swiglu.cu
                        the fused BF16 MoE activation and reduce of pqx_ext._C on CUDA and ROCm (MIT, new code on the
                        scalar math of pqx_bf16_math.cuh; the had128 lane order follows exllamav3 v1.7.4
@@ -50,21 +50,6 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
                        hipify cannot narrow it to int. The build stops if that text does not occur exactly once.
 
 sha256  path
-9689a556776429d47a678a4bd99daf9567f54477dba7c8c47bbe870b16298b66  csrc/atgq/atgq_bind.cpp
-1e83d38bb119b287a67d0ba4d8b14df7acc919b496ed6e8a24fed96bd194024a  csrc/atgq/atgq_codeword.cuh
-4f41c22a7dbcb828301c18034e37429091820690f8552259201beb8219d5ec86  csrc/atgq/atgq_columns.cuh
-9e12f6c9bac894b466c14bc32e010c3aab8a7413612a2a2ce0589479b3b85151  csrc/atgq/atgq_gemv.cuh
-bb2b54360886f257f2a5fe1477414f5bc2966c59b8411bfcf2fa4fabb34d279b  csrc/atgq/atgq_guards.h
-f3419d284ec52c1aa95a90b3b03b01dd705267c03076f11977471f87280cdd96  csrc/atgq/atgq_host.cu
-fe2eb09899db3118e77da57e1d6ef878c21aed2189a7d9858453e9d9d4f5f5d2  csrc/atgq/atgq_leaf.h
-6ea42a01d7f9473be77568851fec148fb6c1bc7ec43e3c36cba1c1c3cd7f1e39  csrc/atgq/atgq_mma.cuh
-eb1657788dbdd16ac835eb75fdb174dd940890594b9cf4a34b436d2e2c07ac9b  csrc/atgq/atgq_moe.cuh
-3a53d7d2eebc82c4fc1726e7eff6b87ed0ef60304729f8e5aa0f38850abfdeae  csrc/atgq/atgq_params.cuh
-b43d08b820603bf86f76b5c5cfc300ad1aac1b64cde22dc5dfce79e6e8555bd1  csrc/atgq/atgq_plan.h
-08ca78814f00dbce9341bc1d48257f37f9898d9d995cb6bb94dc904362a0543d  csrc/atgq_encode/atgq_encode_bind.cpp
-3ccd63e0efee80da8e73b958f0bc3a199feed394466249069948c1b2ce9c68d9  csrc/atgq_encode/atgq_encode_host.cu
-62f2c1511780336eed85e63ef4848a6c1c9f9bd9f7ab0d8c92163b90c0054db1  csrc/atgq_encode/atgq_encode_plan.h
-a1a86f6825328c303c5c9b1e820c4b415b71027c9a590ba14c83428df3200e9c  csrc/atgq_encode/atgq_viterbi.cuh
 da7ab3d8c4c1df6060da7c13e019571b32eb968dfd4cdc3903832363e37cf1a8  csrc/bindings.cpp
 7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646  csrc/ext_rates/ext_rates_bind.cpp
 1c9fb8e389c11edbd887579b69466e39cfd9e78da3008dcb548958b39edb57ea  csrc/ext_rates/ext_rates_dev.cuh
@@ -84,12 +69,27 @@ ead1cbd146d6da1cc87b929ff11390ed0296bc372605b291fe9f7d94cbd6599d  csrc/optionb/o
 4af859cb96af37762eecd9dde365f6bc8bd34ea19eeb38746ba2acba181a3398  csrc/pqx_bf16_fused.cu
 7b23cf861aa2def8f350fc511b80f887b538f6133e41bee30e3d208a4d158955  csrc/pqx_bf16_fused.cuh
 e0ba6c14301960ff7f85c903a3f3ea61db24ecc344283727798854260722045e  csrc/pqx_bf16_math.cuh
-3194658efd0d2307cfb0a413964a0f69197cdae3103af6b83f06ae2c82c50dee  csrc/pqx_compat.cuh
+696ac71033b933b36196d48992e5acae807c3b71d7c8c5ce178c195666cdafcb  csrc/pqx_compat.cuh
 a82b87c6c4ea28f3903445f164e420c1fcf821fc07941819edc4726e722641a3  csrc/pqx_gemv_bf16_epilogue.cu
 a0cfaf89a3b6466e00d29b53f744b124ad0949de4d01ad5a1ec360bbd1a3f857  csrc/pqx_gemv_bf16_epilogue.cuh
 797a3518730818ee18a06cbf56f1785f84991de6c7748cdd8a2ba2cb2742149d  csrc/pqx_moe_bf16_swiglu.cu
 cf7baac259363331eae10400077bc4d629f0a13ef2a704d3c14e49541689953f  csrc/pqx_moe_bf16_swiglu.cuh
-9e980e98e8a35a0c35ae40b9d6cf7a551cdf0476730edb1d019a9a8081179090  csrc/trellis_ring.cuh
+eaf496031d492ea8c3ff06c0b20ec1ded70889f9950db6925e085b758e7934fc  csrc/trellis_ring.cuh
+e025d7b3ac3e6a76b9b4bfd5add1bab84047ffadc8710e732d90b722bea8a875  csrc/utq/utq_bind.cpp
+8a4f6f45b394bc2f971f59874f4f0bfd1e7e4219601bc721678a6ab5631ae7e0  csrc/utq/utq_codeword.cuh
+a7931a2e0338383621aa00e3c33dcc36ccdc1438fc5940226689736c2f70b6dc  csrc/utq/utq_columns.cuh
+f447fe2ba3a558b905065b401f7d147340d6b0115a8b03f8b5294d894dca7b10  csrc/utq/utq_gemv.cuh
+289cb091c8460eaa8f33b75f354b7d33d1498e64f5dfcd022f66b1f02325af74  csrc/utq/utq_guards.h
+9ca2dfe85a399732242bd679cdcb2f62c300bef10b2030e7d0bae029efc955b8  csrc/utq/utq_host.cu
+c2328d3667083ff6bf064a1f8b54b1a22f5d04303d3dbefd236b9b60d2510a59  csrc/utq/utq_leaf.h
+4c0fe186d6929c400fe1b8c9e7409510677e534f98267e9a3f6df478f74fa1d6  csrc/utq/utq_mma.cuh
+742d06763c67b8e8c3379ad31749afb8f36fb4f678ae9e449957eddd83cd8f09  csrc/utq/utq_moe.cuh
+5ccc3ffd66d6172db41b9384e40b3d343f8dbba17b6cbff6c478e1516f41114a  csrc/utq/utq_params.cuh
+485d128077e4abd9164535704d5638e30fe490d1c9ca61ab9e00b8c5e155d275  csrc/utq/utq_plan.h
+23a647bde636dba2c2e6b288dd361c871cdb2578f3d552fb530964804b006782  csrc/utq_encode/utq_encode_bind.cpp
+28a85ff7fbd67eec6645c1a2144f14a00976a525d92194b62c2e46b8dbbaee2a  csrc/utq_encode/utq_encode_host.cu
+34eed41cb697ce3a7406a688e5035e6666069a0c556a04ac7b021e2733da8e1e  csrc/utq_encode/utq_encode_plan.h
+159ec5a663d4f9a6b8be43a275b4337f2a1d10aa3b847fb1af45a949258df6a0  csrc/utq_encode/utq_viterbi.cuh
 27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff  csrc/vendor/LICENSE
 02de42ead5036b863b088ff5eef1e2bc3ff00ef2a78c47b7e3c032641bb62b58  csrc/vendor/exllamav3_ext/arch.cuh
 dd6038fa6eb8b28df56b184e358e5633421af76eeb40bad4abc522ce6ba54f57  csrc/vendor/exllamav3_ext/compat.cuh

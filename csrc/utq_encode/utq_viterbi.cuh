@@ -1,7 +1,7 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// Kernel F of pqx_ext._atgq_encode: the canonical ATGQ trellis search, one 1024-thread block per 256-slot ring.
+// Kernel F of pqx_ext._utq_encode: the canonical UTQ trellis search, one 1024-thread block per 256-slot ring.
 // One metric arithmetic on CUDA and HIP, so both give the same codes: FP16 path metrics, for a candidate state s
 //   d = FMA16(C(s), gain, -target);  err = FMA16(d, d, metric[s >> width(slot)])
 // and for each destination (the low 16 - width(next slot) bits of s) the smallest (err bits << 16 | candidate) as an
@@ -19,20 +19,20 @@
 // Integrity (ABI Amendment B): a tile ORs into *status, with atomicOr and no host wait, 0x1 for a nonfinite x or
 // gain, 0x2 for a nonfinite FP16 target or selected end metric (overflow, or a boundary that no path reaches), 0x4
 // for a prev ring with a broken overlap or a traced ring that does not close (every overlap, the 255 -> 0 seam and
-// every cut boundary), and then writes NaN to all 256 values of the tile. atgq_pack_words ORs 0x8 for a window ring
+// every cut boundary), and then writes NaN to all 256 values of the tile. utq_pack_words ORs 0x8 for a window ring
 // with a broken overlap. 0x2 is exact for every candidate, as in the reference (numpy errstate over="raise"): the
 // tile fails when any score FMA16(d, d, a) with a finite a, or any d, rounds to infinity. Thread 0 first bounds the
 // finite metrics of each slot in FP16, m' = FMA16(dm, dm, m), dm the larger |FMA16(C, gain, -target)| of the two
 // codewords C(z = 0) and C(z = 1020) (C rises with z, so every codeword lies between them; FMA16 rises in |d| and
 // a); only a slot whose bound is not finite runs the exact scan of its 65,536 candidates before its step.
 
-#include "atgq/atgq_codeword.cuh"
+#include "utq/utq_codeword.cuh"
 
-constexpr int kAtgqVitThreads = 1024;
-constexpr int64_t kAtgqVitHistStep = 4096;          // bytes per slot
-constexpr uint32_t kAtgqHalfInf = 0x7C00u;
+constexpr int kUtqVitThreads = 1024;
+constexpr int64_t kUtqVitHistStep = 4096;          // bytes per slot
+constexpr uint32_t kUtqHalfInf = 0x7C00u;
 
-struct AtgqVitParams
+struct UtqVitParams
 {
     const float* x;                 // [T, 256] targets in stream order
     const uint16_t* gain;           // [T, 256] F16
@@ -45,22 +45,22 @@ struct AtgqVitParams
     int cut, affine;
 };
 
-constexpr uint32_t kAtgqEncNonfinite = 1u, kAtgqEncCost = 2u, kAtgqEncRing = 4u, kAtgqEncPack = 8u;
+constexpr uint32_t kUtqEncNonfinite = 1u, kUtqEncCost = 2u, kUtqEncRing = 4u, kUtqEncPack = 8u;
 
 // Slot r of a ring of k2 (A = floor(k2 / 2) bits at even slots, k2 - A at odd): its window overlaps the previous one
-__device__ __forceinline__ bool atgq_ring_link(uint32_t w, uint32_t w_prev, int width)
+__device__ __forceinline__ bool utq_ring_link(uint32_t w, uint32_t w_prev, int width)
 {
     return (w & 0xFFFFu) >> width == (w_prev & ((1u << (16 - width)) - 1u));
 }
 
-__device__ __forceinline__ bool atgq_half_nonfinite(uint16_t h) { return (h & 0x7C00u) == 0x7C00u; }
+__device__ __forceinline__ bool utq_half_nonfinite(uint16_t h) { return (h & 0x7C00u) == 0x7C00u; }
 
-__device__ __forceinline__ uint32_t atgq_brev5(uint32_t v) { return __brev(v) >> 27; }
+__device__ __forceinline__ uint32_t utq_brev5(uint32_t v) { return __brev(v) >> 27; }
 
-__device__ __forceinline__ uint32_t atgq_umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
+__device__ __forceinline__ uint32_t utq_umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
 template <int IN, int OUT>
-struct AtgqVitStep
+struct UtqVitStep
 {
     static constexpr int CLO = OUT <= 6 ? 6 - OUT : 0;          // destination bits that the thread holds in c
     static constexpr int ND = 1 << CLO;                         // destinations per thread
@@ -68,22 +68,22 @@ struct AtgqVitStep
 
 // One slot: in = width of the slot, out = width of the next slot. first: the metric starts here (from pre if pre >= 0).
 template <int IN, int OUT>
-__device__ __forceinline__ void atgq_vit_step(uint32_t g, int lane, bool first, int pre, __half target,
+__device__ __forceinline__ void utq_vit_step(uint32_t g, int lane, bool first, int pre, __half target,
                                               __half gain, __half* metric, uint32_t* hist_word, uint8_t* hist_byte, bool record)
 {
-    using S = AtgqVitStep<IN, OUT>;
+    using S = UtqVitStep<IN, OUT>;
     uint32_t key[S::ND];
     #pragma unroll
     for (int i = 0; i < S::ND; ++i) key[i] = 0xFFFFFFFFu;
     const __half2 gn = __half2half2(gain), nt = __half2half2(__hneg(target));
-    const __half zero = __ushort_as_half((unsigned short) 0u), inf = __ushort_as_half((unsigned short) kAtgqHalfInf);
+    const __half zero = __ushort_as_half((unsigned short) 0u), inf = __ushort_as_half((unsigned short) kUtqHalfInf);
     // The error pair of the states s0 = g | c0 << 10 and s1 = s0 | 1 << 10 (c0 even)
     const auto err = [&] (uint32_t c0, uint32_t& e0, uint32_t& e1) {
         const uint32_t s0 = g | (c0 << 10), s1 = s0 | (1u << 10);
         const uint32_t p0 = s0 >> IN, p1 = s1 >> IN;
         const __half a0 = first ? ((pre < 0 || static_cast<uint32_t>(pre) == p0) ? zero : inf) : metric[p0];
         const __half a1 = first ? ((pre < 0 || static_cast<uint32_t>(pre) == p1) ? zero : inf) : metric[p1];
-        const __half2 d = __hfma2(atgq_cw2(s0, s1), gn, nt);
+        const __half2 d = __hfma2(utq_cw2(s0, s1), gn, nt);
         const __half2 e = __hfma2(d, d, __halves2half2(a0, a1));
         e0 = __half_as_ushort(__low2half(e));
         e1 = __half_as_ushort(__high2half(e));
@@ -99,8 +99,8 @@ __device__ __forceinline__ void atgq_vit_step(uint32_t g, int lane, bool first, 
             {
                 uint32_t e0, e1;
                 err((ch << S::CLO) | static_cast<uint32_t>(dl), e0, e1);
-                key[dl] = atgq_umin(key[dl], (e0 << 16) | ch);
-                key[dl + 1] = atgq_umin(key[dl + 1], (e1 << 16) | ch);
+                key[dl] = utq_umin(key[dl], (e0 << 16) | ch);
+                key[dl + 1] = utq_umin(key[dl + 1], (e1 << 16) | ch);
             }
         }
     }
@@ -112,12 +112,12 @@ __device__ __forceinline__ void atgq_vit_step(uint32_t g, int lane, bool first, 
         {
             uint32_t e0, e1;
             err(c0, e0, e1);
-            key[0] = atgq_umin(key[0], (e0 << 16) | (c0 << (OUT - 6)) | lo);
-            key[0] = atgq_umin(key[0], (e1 << 16) | ((c0 + 1) << (OUT - 6)) | lo);
+            key[0] = utq_umin(key[0], (e0 << 16) | (c0 << (OUT - 6)) | lo);
+            key[0] = utq_umin(key[0], (e1 << 16) | ((c0 + 1) << (OUT - 6)) | lo);
         }
     }
-    if constexpr (OUT >= 7) key[0] = atgq_umin(key[0], pqx_shfl_xor(key[0], 2));
-    if constexpr (OUT == 8) key[0] = atgq_umin(key[0], pqx_shfl_xor(key[0], 1));
+    if constexpr (OUT >= 7) key[0] = utq_umin(key[0], pqx_shfl_xor(key[0], 2));
+    if constexpr (OUT == 8) key[0] = utq_umin(key[0], pqx_shfl_xor(key[0], 1));
     __syncthreads();                                            // every read of the metric precedes the writes
     if constexpr (OUT <= 5)
     {
@@ -143,10 +143,10 @@ __device__ __forceinline__ void atgq_vit_step(uint32_t g, int lane, bool first, 
     __syncthreads();
 }
 
-// Exact overflow scan of one slot (the states and predecessor metrics of atgq_vit_step): true when a d, or a score
+// Exact overflow scan of one slot (the states and predecessor metrics of utq_vit_step): true when a d, or a score
 // with a finite predecessor metric, rounds to FP16 infinity
 template <int IN>
-__device__ __forceinline__ bool atgq_vit_overflows(uint32_t g, bool first, int pre, __half target, __half gain,
+__device__ __forceinline__ bool utq_vit_overflows(uint32_t g, bool first, int pre, __half target, __half gain,
                                                    const __half* metric)
 {
     const __half2 gn = __half2half2(gain), nt = __half2half2(__hneg(target));
@@ -155,29 +155,29 @@ __device__ __forceinline__ bool atgq_vit_overflows(uint32_t g, bool first, int p
     for (uint32_t c0 = 0; c0 < 64; c0 += 2)
     {
         const uint32_t s0 = g | (c0 << 10), s1 = s0 | (1u << 10), p0 = s0 >> IN, p1 = s1 >> IN;
-        const uint16_t a0 = first ? ((pre < 0 || static_cast<uint32_t>(pre) == p0) ? 0u : kAtgqHalfInf) : __half_as_ushort(metric[p0]);
-        const uint16_t a1 = first ? ((pre < 0 || static_cast<uint32_t>(pre) == p1) ? 0u : kAtgqHalfInf) : __half_as_ushort(metric[p1]);
-        const __half2 d = __hfma2(atgq_cw2(s0, s1), gn, nt);
+        const uint16_t a0 = first ? ((pre < 0 || static_cast<uint32_t>(pre) == p0) ? 0u : kUtqHalfInf) : __half_as_ushort(metric[p0]);
+        const uint16_t a1 = first ? ((pre < 0 || static_cast<uint32_t>(pre) == p1) ? 0u : kUtqHalfInf) : __half_as_ushort(metric[p1]);
+        const __half2 d = __hfma2(utq_cw2(s0, s1), gn, nt);
         const __half2 e = __hfma2(d, d, __halves2half2(__ushort_as_half(a0), __ushort_as_half(a1)));
         const uint32_t d0 = __half_as_ushort(__low2half(d)) & 0x7FFFu, d1 = __half_as_ushort(__high2half(d)) & 0x7FFFu;
         const uint32_t e0 = __half_as_ushort(__low2half(e)), e1 = __half_as_ushort(__high2half(e));
-        ov = ov || d0 == kAtgqHalfInf || d1 == kAtgqHalfInf || (e0 == kAtgqHalfInf && a0 != kAtgqHalfInf) ||
-             (e1 == kAtgqHalfInf && a1 != kAtgqHalfInf);
+        ov = ov || d0 == kUtqHalfInf || d1 == kUtqHalfInf || (e0 == kUtqHalfInf && a0 != kUtqHalfInf) ||
+             (e1 == kUtqHalfInf && a1 != kUtqHalfInf);
     }
     return ov;
 }
 
 // The candidate of destination e at slot r (next width out) from the history
-__device__ __forceinline__ uint32_t atgq_vit_cand(const uint8_t* hist, int r, uint32_t e, int out)
+__device__ __forceinline__ uint32_t utq_vit_cand(const uint8_t* hist, int r, uint32_t e, int out)
 {
-    const uint8_t* h = hist + r * kAtgqVitHistStep;
+    const uint8_t* h = hist + r * kUtqVitHistStep;
     if (out >= 6) return h[e];
     const uint32_t g = e & 1023u, t = ((g & 255u) << 2) | (g >> 8);
     return (reinterpret_cast<const uint32_t*>(h)[t] >> ((e >> 10) * out)) & ((1u << out) - 1u);
 }
 
 template <int K2>
-__device__ __forceinline__ void atgq_vit_body(const AtgqVitParams& p)
+__device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
 {
     constexpr int A = K2 / 2, B = K2 - A, N = 1 << (16 - A);
     __shared__ __half metric[N];
@@ -200,19 +200,19 @@ __device__ __forceinline__ void atgq_vit_body(const AtgqVitParams& p)
         const uint16_t gb = p.gain[tile * 256 + t];
         gain[t] = __ushort_as_half(gb);
         data[t] = __float2half_rn(p.affine ? x : x * __half2float(__ushort_as_half(gb)));
-        if (!isfinite(x) || atgq_half_nonfinite(gb)) sh_bad[0] = 1;
-        else if (atgq_half_nonfinite(__half_as_ushort(data[t]))) sh_bad[1] = 1;
-        if (prev && !atgq_ring_link(static_cast<uint16_t>(prev[t]), static_cast<uint16_t>(prev[(t + 255) & 255]), width(t)))
+        if (!isfinite(x) || utq_half_nonfinite(gb)) sh_bad[0] = 1;
+        else if (utq_half_nonfinite(__half_as_ushort(data[t]))) sh_bad[1] = 1;
+        if (prev && !utq_ring_link(static_cast<uint16_t>(prev[t]), static_cast<uint16_t>(prev[(t + 255) & 255]), width(t)))
             sh_bad[2] = 1;
     }
     __syncthreads();
-    uint8_t* hist = p.hist + tile * 256 * kAtgqVitHistStep;
+    uint8_t* hist = p.hist + tile * 256 * kUtqVitHistStep;
     int pre = -1;
     for (int roll = p.cut ? 0 : 128; roll >= 0; roll -= 128)
     {
         if (t == 0)
         {
-            const __half2 ext = atgq_cw2_a(0x6400u, 0x6400u + 1020u);
+            const __half2 ext = utq_cw2_a(0x6400u, 0x6400u + 1020u);
             __half m = __ushort_as_half((unsigned short) 0u);
             for (int i = 0; i < 256; ++i)
             {
@@ -221,7 +221,7 @@ __device__ __forceinline__ void atgq_vit_body(const AtgqVitParams& p)
                 const __half2 d = __hfma2(ext, __half2half2(gain[r]), __half2half2(__hneg(data[r])));
                 const __half dm = __hmax(__habs(__low2half(d)), __habs(__high2half(d)));
                 m = __hfma(dm, dm, m);
-                risk[r] = (__half_as_ushort(m) & 0x7FFFu) >= kAtgqHalfInf;
+                risk[r] = (__half_as_ushort(m) & 0x7FFFu) >= kUtqHalfInf;
             }
         }
         __syncthreads();
@@ -233,40 +233,40 @@ __device__ __forceinline__ void atgq_vit_body(const AtgqVitParams& p)
             {
                 pre = static_cast<int>(boundary((i + 255) & 255));
                 // the segment that ends here ends in pre: its metric (read before this step rewrites it) is finite
-                if (i > 0 && t == 0 && __half_as_ushort(metric[pre]) >= kAtgqHalfInf) sh_bad[1] = 1;
+                if (i > 0 && t == 0 && __half_as_ushort(metric[pre]) >= kUtqHalfInf) sh_bad[1] = 1;
             }
             const bool rec = pre >= 0 || r < 128;
-            uint8_t* h0 = hist + r * kAtgqVitHistStep;
-            uint8_t* h1 = hist + ((r + 1) & 255) * kAtgqVitHistStep;
-            if (risk[r] && !sh_bad[1] && atgq_vit_overflows<A>(g, step == 0, pre, data[r], gain[r], metric)) sh_bad[1] = 1;
-            atgq_vit_step<A, B>(g, lane, step == 0, pre, data[r], gain[r], metric,
+            uint8_t* h0 = hist + r * kUtqVitHistStep;
+            uint8_t* h1 = hist + ((r + 1) & 255) * kUtqVitHistStep;
+            if (risk[r] && !sh_bad[1] && utq_vit_overflows<A>(g, step == 0, pre, data[r], gain[r], metric)) sh_bad[1] = 1;
+            utq_vit_step<A, B>(g, lane, step == 0, pre, data[r], gain[r], metric,
                                 reinterpret_cast<uint32_t*>(h0) + t, h0, rec);
-            if (risk[r + 1] && !sh_bad[1] && atgq_vit_overflows<B>(g, false, pre, data[r + 1], gain[r + 1], metric)) sh_bad[1] = 1;
-            atgq_vit_step<B, A>(g, lane, false, pre, data[r + 1], gain[r + 1], metric,
+            if (risk[r + 1] && !sh_bad[1] && utq_vit_overflows<B>(g, false, pre, data[r + 1], gain[r + 1], metric)) sh_bad[1] = 1;
+            utq_vit_step<B, A>(g, lane, false, pre, data[r + 1], gain[r + 1], metric,
                                 reinterpret_cast<uint32_t*>(h1) + t, h1, rec);
         }
         if (roll)
         {
             uint32_t best = 0xFFFFFFFFu;
-            for (int e = t; e < N; e += kAtgqVitThreads)
+            for (int e = t; e < N; e += kUtqVitThreads)
             {
                 const uint32_t vv = static_cast<uint32_t>(e) & 1023u;
-                const uint32_t rank = (atgq_brev5(vv >> 5) << 10) | (atgq_brev5(vv & 31u) << 5) | (static_cast<uint32_t>(e) >> 10);
-                best = atgq_umin(best, (static_cast<uint32_t>(__half_as_ushort(metric[e])) << 16) | rank);
+                const uint32_t rank = (utq_brev5(vv >> 5) << 10) | (utq_brev5(vv & 31u) << 5) | (static_cast<uint32_t>(e) >> 10);
+                best = utq_umin(best, (static_cast<uint32_t>(__half_as_ushort(metric[e])) << 16) | rank);
             }
             #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) best = atgq_umin(best, pqx_shfl_xor(best, o));
+            for (int o = 16; o > 0; o >>= 1) best = utq_umin(best, pqx_shfl_xor(best, o));
             if (lane == 0) red[t >> 5] = best;
             __syncthreads();
             if (t < 32)
             {
                 uint32_t b = red[t];
                 #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) b = atgq_umin(b, pqx_shfl_xor(b, o));
+                for (int o = 16; o > 0; o >>= 1) b = utq_umin(b, pqx_shfl_xor(b, o));
                 const uint32_t rank = b & 65535u;
-                const uint32_t vv = (atgq_brev5(rank >> 10) << 5) | atgq_brev5((rank >> 5) & 31u);
+                const uint32_t vv = (utq_brev5(rank >> 10) << 5) | utq_brev5((rank >> 5) & 31u);
                 if (t == 0) sh_pre = static_cast<int>(((rank & 31u) << 10) | vv);
-                if (t == 0 && (b >> 16) >= kAtgqHalfInf) sh_bad[1] = 1;
+                if (t == 0 && (b >> 16) >= kUtqHalfInf) sh_bad[1] = 1;
             }
             __syncthreads();
             pre = sh_pre;
@@ -275,13 +275,13 @@ __device__ __forceinline__ void atgq_vit_body(const AtgqVitParams& p)
         {
             uint32_t e = static_cast<uint32_t>(pre);
             // the end metric of the ring (cut 0) or of the last segment (it ends in the boundary of prev[255])
-            if (!roll && __half_as_ushort(metric[p.cut ? boundary(255) : e]) >= kAtgqHalfInf) sh_bad[1] = 1;
+            if (!roll && __half_as_ushort(metric[p.cut ? boundary(255) : e]) >= kUtqHalfInf) sh_bad[1] = 1;
             for (int i = 255; i >= roll; --i)
             {
                 const int r = (i + roll) & 255;
                 if (p.cut && (r + 1) % p.cut == 0) e = boundary(r);
                 const int out = (r & 1) ? A : B, in = (r & 1) ? B : A;
-                const uint32_t s = e | (atgq_vit_cand(hist, r, e, out) << (16 - out));
+                const uint32_t s = e | (utq_vit_cand(hist, r, e, out) << (16 - out));
                 e = s >> in;
                 if (!roll) ring[r] = static_cast<uint16_t>(s);
                 if (!roll && p.cut && r % p.cut == 0 && e != boundary((r + 255) & 255)) sh_bad[2] = 1;
@@ -298,12 +298,12 @@ __device__ __forceinline__ void atgq_vit_body(const AtgqVitParams& p)
     if (t < 256)
     {
         const uint32_t s = ring[t];
-        if (!atgq_ring_link(s, ring[(t + 255) & 255], width(t))) sh_bad[2] = 1;
-        v = __low2float(atgq_cw2(s, s));
+        if (!utq_ring_link(s, ring[(t + 255) & 255], width(t))) sh_bad[2] = 1;
+        v = __low2float(utq_cw2(s, s));
     }
     __syncthreads();
-    const uint32_t bad = (sh_bad[0] ? kAtgqEncNonfinite : 0u) | (sh_bad[1] ? kAtgqEncCost : 0u) |
-                         (sh_bad[2] ? kAtgqEncRing : 0u);
+    const uint32_t bad = (sh_bad[0] ? kUtqEncNonfinite : 0u) | (sh_bad[1] ? kUtqEncCost : 0u) |
+                         (sh_bad[2] ? kUtqEncRing : 0u);
     if (t < 256)
     {
         p.codes[tile * 256 + t] = static_cast<int16_t>(ring[t]);
@@ -312,21 +312,21 @@ __device__ __forceinline__ void atgq_vit_body(const AtgqVitParams& p)
     if (t == 0 && bad) atomicOr(p.status, bad);
 }
 
-#define ATGQ_VITERBI(K2) \
-    __global__ __launch_bounds__(kAtgqVitThreads, 1) void atgq_viterbi_k##K2(AtgqVitParams p) { atgq_vit_body<K2>(p); }
-ATGQ_VITERBI(4) ATGQ_VITERBI(5) ATGQ_VITERBI(6) ATGQ_VITERBI(7) ATGQ_VITERBI(8) ATGQ_VITERBI(9)
-ATGQ_VITERBI(10) ATGQ_VITERBI(11) ATGQ_VITERBI(12) ATGQ_VITERBI(13) ATGQ_VITERBI(14) ATGQ_VITERBI(16)
-#undef ATGQ_VITERBI
+#define UTQ_VITERBI(K2) \
+    __global__ __launch_bounds__(kUtqVitThreads, 1) void utq_viterbi_k##K2(UtqVitParams p) { utq_vit_body<K2>(p); }
+UTQ_VITERBI(4) UTQ_VITERBI(5) UTQ_VITERBI(6) UTQ_VITERBI(7) UTQ_VITERBI(8) UTQ_VITERBI(9)
+UTQ_VITERBI(10) UTQ_VITERBI(11) UTQ_VITERBI(12) UTQ_VITERBI(13) UTQ_VITERBI(14) UTQ_VITERBI(16)
+#undef UTQ_VITERBI
 
 // windows [T, 256] (U16 in I16) -> trellis [T, 8 k2] I16: one thread per uint32 word of the MSB-first ring. Stream
 // bit P belongs to slot i = ceil(2 (P + 1) / k2) - 1, whose window ends at E(i) = ((i + 1) k2) >> 1: bit E(i) - 1 - P.
 // Word j also checks the overlap of the slots from the slot of its first bit to the slot before that of word j + 1
 // (every slot has at least two bits, so the words cover slots 0 .. 255 once, the seam 255 -> 0 at slot 0); a broken
 // overlap ORs 0x8 into *status.
-__device__ __forceinline__ int atgq_pack_slot(int P, int k2) { return (2 * (P + 1) + k2 - 1) / k2 - 1; }
+__device__ __forceinline__ int utq_pack_slot(int P, int k2) { return (2 * (P + 1) + k2 - 1) / k2 - 1; }
 
 __global__ __launch_bounds__(256)
-void atgq_pack_words(const uint16_t* windows, uint32_t* out, uint32_t* status, int64_t w0, int64_t words, int k2)
+void utq_pack_words(const uint16_t* windows, uint32_t* out, uint32_t* status, int64_t w0, int64_t words, int k2)
 {
     const int64_t w = w0 + static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
     if (w >= words) return;
@@ -336,21 +336,21 @@ void atgq_pack_words(const uint16_t* windows, uint32_t* out, uint32_t* status, i
     uint32_t word = 0u;
     for (int b = 0; b < 32; ++b)
     {
-        const int P = 32 * j + b, i = atgq_pack_slot(P, k2), E = ((i + 1) * k2) >> 1;
+        const int P = 32 * j + b, i = utq_pack_slot(P, k2), E = ((i + 1) * k2) >> 1;
         word = (word << 1) | ((static_cast<uint32_t>(win[i]) >> (E - 1 - P)) & 1u);
     }
     out[w] = word;
-    const int i1 = j + 1 == 4 * k2 ? 256 : atgq_pack_slot(32 * (j + 1), k2);
+    const int i1 = j + 1 == 4 * k2 ? 256 : utq_pack_slot(32 * (j + 1), k2);
     bool ok = true;
-    for (int i = atgq_pack_slot(32 * j, k2); i < i1; ++i)
-        ok = ok && atgq_ring_link(win[i], win[(i + 255) & 255], (((i + 1) * k2) >> 1) - ((i * k2) >> 1));
-    if (!ok) atomicOr(status, kAtgqEncPack);
+    for (int i = utq_pack_slot(32 * j, k2); i < i1; ++i)
+        ok = ok && utq_ring_link(win[i], win[(i + 255) & 255], (((i + 1) * k2) >> 1) - ((i * k2) >> 1));
+    if (!ok) atomicOr(status, kUtqEncPack);
 }
 
 // out[z] = C for the byte sum z = 0 .. 1020 (the 1,021-entry book), the ALU-h2 path of the kernels
 __global__ __launch_bounds__(256)
-void atgq_codeword_book(uint16_t* out)
+void utq_codeword_book(uint16_t* out)
 {
     const uint32_t z = blockIdx.x * 256 + threadIdx.x;
-    if (z < 1021u) out[z] = __half_as_ushort(__low2half(atgq_cw2_a(0x6400u + z, 0x6400u + z)));
+    if (z < 1021u) out[z] = __half_as_ushort(__low2half(utq_cw2_a(0x6400u + z, 0x6400u + z)));
 }

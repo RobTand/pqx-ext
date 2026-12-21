@@ -1,5 +1,5 @@
-"""ATGQ oracle suite of pqx_ext (V0-V11 of the WS3 kernel spec and the R1 checks), on one GPU (sm_121a or gfx1201).
-Usage: python -I tests/atgq_oracle.py --reference ATGQ_REFERENCE_PY --fixtures FIXTURE_DIR --out RESULT.json [--only V1,V2]
+"""UTQ oracle suite of pqx_ext (V0-V11 of the WS3 kernel spec and the R1 checks), on one GPU (sm_121a or gfx1201).
+Usage: python -I tests/utq_oracle.py --reference UTQ_REFERENCE_PY --fixtures FIXTURE_DIR --out RESULT.json [--only V1,V2]
 The reference is the NumPy encoder-contract module (unpack, values, pack, decode, encode_ring); the fixture directory holds
 one K<rate>/ directory per rate (model.safetensors, expected.npz). Exit 0 when every selected test passes."""
 import argparse
@@ -64,7 +64,7 @@ def ref_tiles(ref, trellis: np.ndarray, k2: int) -> np.ndarray:
 
 
 def plan_of(trellis, su, sv, k2):
-    return pqx_ext.Atgq1LinearPlan([trellis], [su], [sv], [k2])
+    return pqx_ext.Utq1LinearPlan([trellis], [su], [sv], [k2])
 
 
 def rand_leaf(rng, K, N, k2, sdt=torch.float16):
@@ -130,7 +130,7 @@ def v0(ref, fixtures):
             tr, su, sv = ftz_leaf(K, 16, su0, sv0)
             if zeros:
                 sv[1], sv[2] = -0.0, 0.0
-            plan = pqx_ext.Atgq1LinearPlan([tr], [su], [sv], [4])
+            plan = pqx_ext.Utq1LinearPlan([tr], [su], [sv], [4])
             C = c_matrix(ref, tr, 4)
             for M in (1, 5, 9, 64):
                 xs = np.zeros((M, K), np.float32)
@@ -177,7 +177,7 @@ def v0(ref, fixtures):
 @test("V8s")
 def v8s(ref, fixtures):
     """An underfilled projection splits K: info() reports the factor, the workspace is nonzero, the replay of the captured
-    graph launches the route kernel and atgq_splitk_reduce, and replays equal eager runs bit for bit (one fixed reduction
+    graph launches the route kernel and utq_splitk_reduce, and replays equal eager runs bit for bit (one fixed reduction
     order). The wide control neither splits nor needs workspace nor launches the reducer."""
     rng = np.random.default_rng(88)
     res, ok = {}, True
@@ -215,8 +215,8 @@ def v8s(ref, fixtures):
             g.replay()
             torch.cuda.synchronize()
         names = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
-        reducer = sum("atgq_splitk_reduce" in n for n in names)
-        route = sum(("atgq_gemv_r" in n) or ("atgq_mma_" in n) for n in names)
+        reducer = sum("utq_splitk_reduce" in n for n in names)
+        route = sum(("utq_gemv_r" in n) or ("utq_mma_" in n) for n in names)
         y64, S, sv, A = lin.reference(x)
         mx = bound_check(f64(out), y64, S, sv, A, K, "bf16", "F32" if M <= 8 else "H16", depth_f32(K) if M <= 8 else K)[0]
         row = {"ksplit": ks, "workspace": need, "replay_reducer_launches": reducer, "replay_route_launches": route,
@@ -233,7 +233,7 @@ def v8s(ref, fixtures):
 @test("V1")
 def v1(ref, fixtures):
     out = torch.empty(65536, dtype=torch.float16, device=DEV)
-    pqx_ext._atgq._codeword_into(out)
+    pqx_ext._utq._codeword_into(out)
     torch.cuda.synchronize()
     dev = bits16(out)
     want = ref.values(np.arange(65536)).view(np.uint16)
@@ -271,7 +271,7 @@ def v2(ref, fixtures):
         zb = z.view(np.uint16)
         ok = (np.array_equal(o[0], zb[:, :16]) and np.array_equal(o[1], zb[:, 16:]) and np.array_equal(o[4], zb[:, 16:])
               and not o[2].any() and not o[3].any() and not o[5].any())
-        marker_ok = st["proj.atgq1"].tobytes() == b"ATG1"
+        marker_ok = st["proj.utq1"].tobytes() == b"UTQ1"
         rows[f"k2={k2}"] = {"bit_exact": bool(ok), "marker": marker_ok, "payload_bytes": int(sum(a.nbytes for a in st.values()))}
     return {"rates": rows, "pass": all(r["bit_exact"] and r["marker"] for r in rows.values())}
 
@@ -301,7 +301,7 @@ def v7(ref, fixtures):
     """Each refusal must name its rule (an aligned, contiguous, correctly shaped operand except for the one defect)."""
     rng = np.random.default_rng(7)
     tr, su, sv = rand_leaf(rng, 64, 48, 6)
-    P = pqx_ext.Atgq1LinearPlan
+    P = pqx_ext.Utq1LinearPlan
     wide = torch.from_numpy(rng.integers(-32768, 32768, (4, 3, 96), dtype=np.int16)).to(DEV)
     cases = {
         "k2 15": (lambda: P([tr], [su], [sv], [15]), "k2 must be in 4..14 or 16"),
@@ -340,8 +340,8 @@ def v7(ref, fixtures):
                    and all(f"ksplit_m{m}" in info for m in (1, 2, 4, 8)) and (mixed.info()["scale_bf16_0"], mixed.info()["scale_bf16_1"]) == (0, 1))
     res["per-leaf dtype: two su rows"] = mixed.info()["num_su"] == 2
     res["resident"] = [t.data_ptr() for t in plan.resident_tensors()] == [tr.data_ptr(), su.data_ptr(), sv.data_ptr()]
-    res["target"] = pqx_ext.atgq1_target(0) in ("sm_121a", "gfx1201") and pqx_ext.atgq1_target(99) == ""
-    res["abi_version"] = pqx_ext.ATGQ1_ABI_VERSION == 1
+    res["target"] = pqx_ext.utq1_target(0) in ("sm_121a", "gfx1201") and pqx_ext.utq1_target(99) == ""
+    res["abi_version"] = pqx_ext.UTQ1_ABI_VERSION == 1
     return {"cases": res, "pass": all(res.values())}
 
 
@@ -428,7 +428,7 @@ class Linear:
             sv = (sv.float() * sv_scale).to(sdt)
             self.leaves.append((tr, su, sv))
             self.C.append(c_matrix(ref, tr, k2))
-        self.plan = pqx_ext.Atgq1LinearPlan([l[0] for l in self.leaves], [l[1] for l in self.leaves],
+        self.plan = pqx_ext.Utq1LinearPlan([l[0] for l in self.leaves], [l[1] for l in self.leaves],
                                             [l[2] for l in self.leaves], list(k2s))
         self.K, self.N = K, sum(ns)
 
@@ -603,7 +603,7 @@ def v4k(ref, fixtures):
         sv = torch.ones(256, dtype=torch.float16, device=DEV)
         lin = Linear.__new__(Linear)
         lin.leaves, lin.C, lin.k2s, lin.K, lin.N = [(tr, su, sv)], [c_matrix(ref, tr, k2)], [k2], K, 256
-        lin.plan = pqx_ext.Atgq1LinearPlan([tr], [su], [sv], [k2])
+        lin.plan = pqx_ext.Utq1LinearPlan([tr], [su], [sv], [k2])
         xs = rng.integers(1, 960, (M, K)) / 64.0 * (sign if sign > 0 else rng.choice([-1, 1], (M, K)))
         xs[:, 0] = 15.0                                                  # A = 15 in every row: e = 3 - 13, operands exact
         x = torch.from_numpy(xs.astype(np.float32)).to(DEV, torch.float16)
@@ -652,7 +652,7 @@ def v6(ref, fixtures):
         su0, sv0 = su.clone(), sv.clone()
         su0[::3] = 0
         sv0[::5] = 0
-        p = pqx_ext.Atgq1LinearPlan([tr], [su0], [sv0], [6])
+        p = pqx_ext.Utq1LinearPlan([tr], [su0], [sv0], [6])
         out = torch.empty(M, 64, dtype=torch.float32, device=DEV)
         p.run_into(rand_x(rng, M, 512, "f16"), out, torch.empty(max(p.workspace_bytes(M, -1), 1), dtype=torch.uint8, device=DEV), None)
         res[f"zero sv -> 0 (M={M})"] = bool((out[:, ::5] == 0).all())
@@ -740,7 +740,7 @@ def v7b(ref, fixtures):
     rng = np.random.default_rng(71)
     tr, su, sv = rand_leaf(rng, 5120, 48, 8)
     plan = plan_of(tr, su, sv, 8)
-    two = pqx_ext.Atgq1LinearPlan([tr, tr], [su, su], [sv, sv], [8, 8])
+    two = pqx_ext.Utq1LinearPlan([tr, tr], [su, su], [sv, sv], [8, 8])
     x = rand_x(rng, 2, 5120, "bf16")
     out = torch.empty(2, 48, dtype=torch.bfloat16, device=DEV)
     need = plan.workspace_bytes(2, -1)
@@ -852,7 +852,7 @@ def v11b(ref, fixtures):
     return {"cases": res, "pass": all(res.values())}
 
 
-# ---------------------------------------------------------------- V6m / V8m: routed experts (Atgq1MoePlan)
+# ---------------------------------------------------------------- V6m / V8m: routed experts (Utq1MoePlan)
 # The FP64 reference emulates every rounding the routed kernels make that the bound would otherwise have to cover
 # (the FP32 input products, the FP32 input had128, the FP16 operands of mode H16 and the RN16 legacy weights), then
 # checks the three intermediates the kernels store, each against its own sound bound: act (the activation of gate and
@@ -866,7 +866,7 @@ def hadamard128() -> np.ndarray:
 
 
 def unpack_any(tr: np.ndarray, k2: int) -> np.ndarray:
-    """The 256 ring windows of every tile for any k2 2..16 (the reference unpack, without its ATGQ rate list)."""
+    """The 256 ring windows of every tile for any k2 2..16 (the reference unpack, without its UTQ rate list)."""
     end = np.arange(1, 257) * k2 // 2
     words = np.ascontiguousarray(tr).view("<u4").astype(np.uint64)
     pairs = (np.roll(words, 1, axis=-1) << np.uint64(32)) | words
@@ -1028,7 +1028,7 @@ def interval_ratio(v, lo, hi, ev):
 
 
 def moe_layout(E, S, Ia):
-    """Byte offsets of act [S, Ia] and y [S, H] in the workspace (Atgq1MoePlan::layout, 256 B parts)."""
+    """Byte offsets of act [S, Ia] and y [S, H] in the workspace (Utq1MoePlan::layout, 256 B parts)."""
     al = lambda b: -(-b // 256) * 256
     act = al((E + 1) * 4) + al(S * 4) + al(S * 8)
     return act, act + al(S * Ia * 4)
@@ -1055,7 +1055,7 @@ class MoeCase:
             g2l[rng.permutation(Eg)[:E]] = np.arange(E)
         self.g2l = g2l
         self.planes = (tr_l, su_l, sv_l)
-        self.plan = pqx_ext.Atgq1MoePlan(tr_l, su_l, sv_l, cod, k2l, rotl, torch.from_numpy(g2l).to(DEV), H, I, topk, act, limit)
+        self.plan = pqx_ext.Utq1MoePlan(tr_l, su_l, sv_l, cod, k2l, rotl, torch.from_numpy(g2l).to(DEV), H, I, topk, act, limit)
 
     def run(self, x, ids, w):
         M = x.shape[0]
@@ -1068,7 +1068,7 @@ class MoeCase:
     def check(self, x, ids, w, out, work):
         """Ratios (each <= 1 to pass) of act, y and out against their bounds, and the cast class of out."""
         M, S = x.shape[0], x.shape[0] * self.topk
-        mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Atgq1MoePlan::moe_h16
+        mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Utq1MoePlan::moe_h16
         xs, ids_np, ws = f64(x), ids.cpu().numpy().astype(np.int64).reshape(-1), f64(w).reshape(-1)
         a_off, y_off = moe_layout(self.E, S, self.Ia)
         act_f32 = work[a_off:a_off + S * self.Ia * 4].view(torch.float32).view(S, self.Ia).cpu().numpy()
@@ -1154,7 +1154,7 @@ def routes(rng, case, M, kind="uniform", ids_i64=False, wdt=torch.float32, inact
     return (torch.from_numpy(ids if ids_i64 else ids.astype(np.int32)).to(DEV), torch.from_numpy(w).to(DEV, wdt))
 
 
-PASS_ROWS = 512                                                       # token rows of one pass of Atgq1MoePlan
+PASS_ROWS = 512                                                       # token rows of one pass of Utq1MoePlan
 
 
 def moe_run_check(case, rng, M, xdt, kind="uniform", x_scale=1.0, **kw):
@@ -1190,8 +1190,8 @@ def v6m(ref, fixtures):
     rng = np.random.default_rng(61)
     rows, ok = [], True
     specs = [
-        ("uniform atgq silu L=7", dict(E=6, Eg=9, H=256, I=384, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[6, 9, 12]), (5, 40), "bf16", {}),
-        ("mixed atgq/mul1 silu, rotated down", dict(E=8, Eg=12, H=256, I=400, topk=4, act="silu", limit=0.0, codecs=[1, 0, 0, 1, 0, 0],
+        ("uniform utq silu L=7", dict(E=6, Eg=9, H=256, I=384, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[6, 9, 12]), (5, 40), "bf16", {}),
+        ("mixed utq/mul1 silu, rotated down", dict(E=8, Eg=12, H=256, I=400, topk=4, act="silu", limit=0.0, codecs=[1, 0, 0, 1, 0, 0],
                                                     rots=[0, 3, 3, 0, 1, 2], k2s=[4, 8, 13, 9, 16, 5]), (6, 33), "f16", {}),
         ("mixed gelu_tanh", dict(E=4, Eg=4, H=384, I=256, topk=2, act="gelu_tanh", limit=0.0, codecs=[0, 1, 0], rots=[3, 0, 3], k2s=[6, 14, 7]), (3, 17), "bf16", {}),
         ("relu2_no_mul mixed", dict(E=5, Eg=7, H=128, I=512, topk=3, act="relu2_no_mul", limit=0.0, codecs=[1, 0], rots=[0, 3], k2s=[10, 4]), (2, 9), "f16", {}),
@@ -1225,16 +1225,16 @@ def v6m(ref, fixtures):
         rows.append({"case": "saturation (f16 out)", "M": M, **r})
     table = MoeCase(ref, rng, E=32, Eg=32, H=128, I=128, topk=4, act="silu", limit=0.0, codecs=[1], rots=[0], k2s=[8]).exact_table_bytes()
     table2 = MoeCase(ref, rng, E=3, Eg=5, H=128, I=128, topk=1, act="relu2_no_mul", limit=0.0, codecs=[1], rots=[0], k2s=[6]).exact_table_bytes()
-    bad = {"rotation on atgq1": (lambda: pqx_ext.Atgq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [1] * 3,
+    bad = {"rotation on utq1": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [1] * 3,
                                                               torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 1, "silu", 0.0),
-                                  "atgq1 needs k2 in 4..14, 16 and rotation 0"),
-           "limit with relu2": (lambda: pqx_ext.Atgq1MoePlan(*([[t] * 2 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 2, [8] * 2, [0] * 2,
+                                  "utq1 needs k2 in 4..14, 16 and rotation 0"),
+           "limit with relu2": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 2 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 2, [8] * 2, [0] * 2,
                                                              torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 1, "relu2_no_mul", 1.0), "limit must be 0"),
-           "topk 33": (lambda: pqx_ext.Atgq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
+           "topk 33": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
                                                     torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 33, "silu", 0.0), "topk must be in [1, 32]"),
-           "g2l repeats a local expert": (lambda: pqx_ext.Atgq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
+           "g2l repeats a local expert": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
                                                                        torch.zeros(2, dtype=torch.int64, device=DEV), 128, 128, 1, "silu", 0.0), "appears twice in g2l"),
-           "g2l out of range": (lambda: pqx_ext.Atgq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
+           "g2l out of range": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
                                                              torch.tensor([1], dtype=torch.int64, device=DEV), 128, 128, 1, "silu", 0.0), "is not -1 or a local expert id")}
     refusals = {k: refused(fn, m) for k, (fn, m) in bad.items()}
     ok = ok and table["pass"] and table2["pass"] and all(refusals.values())
@@ -1319,7 +1319,7 @@ def encode(x: np.ndarray, gain: np.ndarray, k2: int, prev=None, cut=0, affine=Fa
     T = x.shape[0]
     codes = np.empty((T, 256), dtype=np.uint16)
     vals = np.empty((T, 256), dtype=np.float32)
-    work = torch.empty(E.atgq_trellis_search_workspace_bytes(min(T, chunk), k2), dtype=torch.uint8, device=DEV)
+    work = torch.empty(E.utq_trellis_search_workspace_bytes(min(T, chunk), k2), dtype=torch.uint8, device=DEV)
     bits = 0
     for a in range(0, T, chunk):
         b = min(T, a + chunk)
@@ -1329,7 +1329,7 @@ def encode(x: np.ndarray, gain: np.ndarray, k2: int, prev=None, cut=0, affine=Fa
         vo = torch.empty(b - a, 256, dtype=torch.float32, device=DEV)
         pv = torch.from_numpy(prev[a:b].view(np.int16).copy()).to(DEV) if prev is not None else None
         st = torch.zeros(1, dtype=torch.int32, device=DEV) if status else None
-        E.atgq_trellis_search(xt, gt, k2, co, vo, work[:E.atgq_trellis_search_workspace_bytes(b - a, k2)], prev=pv, cut=cut,
+        E.utq_trellis_search(xt, gt, k2, co, vo, work[:E.utq_trellis_search_workspace_bytes(b - a, k2)], prev=pv, cut=cut,
                               affine=affine, status=st)
         codes[a:b] = co.cpu().numpy().view(np.uint16)
         vals[a:b] = vo.cpu().numpy()
@@ -1341,7 +1341,7 @@ def pack(codes: np.ndarray, k2: int, status=False):
     from pqx_ext import encode as E
     out = torch.empty(codes.shape[0], 8 * k2, dtype=torch.int16, device=DEV)
     st = torch.zeros(1, dtype=torch.int32, device=DEV) if status else None
-    E.atgq_pack(torch.from_numpy(codes.view(np.int16).copy()).to(DEV), k2, out, status=st)
+    E.utq_pack(torch.from_numpy(codes.view(np.int16).copy()).to(DEV), k2, out, status=st)
     return (out.cpu().numpy(), int(st.item())) if status else out.cpu().numpy()
 
 
@@ -1370,7 +1370,7 @@ def ring_ok(codes: np.ndarray, k2: int) -> bool:
 def v9(ref, fixtures):
     from pqx_ext import encode as E
     res, ok = {}, True
-    book = bits16(E.atgq_codeword_table(0))
+    book = bits16(E.utq_codeword_table(0))
     g, b = np.array([0x16EE, 0xC131], dtype="<u2").view("<f2").astype(np.float64)
     t = ((1024 + np.arange(1021, dtype=np.float64)) * g + b).astype("<f2").astype(np.float64)
     want = (t * (1 + t * t).astype("<f2")).astype("<f2")
@@ -1412,12 +1412,12 @@ def v9(ref, fixtures):
                    torch.empty(1, 256, device=DEV))
     E2 = {"k2 15": (lambda: encode(*v9_inputs(1, 4, 1), 15), "k2 must be in 4..14 or 16"),
           "cut 48": (lambda: encode(*v9_inputs(1, 8, 1), 8, prev=np.zeros((1, 256), np.uint16), cut=48), "cut must be 0, 32, 64, 128 or 256"),
-          "cut without prev": (lambda: E.atgq_trellis_search(*one()[:2], 8, *one()[2:], torch.empty(1 << 20, dtype=torch.uint8, device=DEV), cut=32),
+          "cut without prev": (lambda: E.utq_trellis_search(*one()[:2], 8, *one()[2:], torch.empty(1 << 20, dtype=torch.uint8, device=DEV), cut=32),
                                "prev is required with cut > 0"),
-          "work too small": (lambda: E.atgq_trellis_search(*one()[:2], 8, *one()[2:], torch.empty(1000, dtype=torch.uint8, device=DEV)),
+          "work too small": (lambda: E.utq_trellis_search(*one()[:2], 8, *one()[2:], torch.empty(1000, dtype=torch.uint8, device=DEV)),
                              "the search needs"),
-          "codeword table: device 99": (lambda: E.atgq_codeword_table(99), "is not one of the"),
-          "codeword table: device -1": (lambda: E.atgq_codeword_table(-1), "is not one of the")}
+          "codeword table: device 99": (lambda: E.utq_codeword_table(99), "is not one of the"),
+          "codeword table: device -1": (lambda: E.utq_codeword_table(-1), "is not one of the")}
     res["refusals"] = {k: refused(fn, m) for k, (fn, m) in E2.items()}
     ok = ok and res["book"] and all(tb.values()) and all(res["refusals"].values())
     return {**res, "pass": bool(ok)}
@@ -1498,28 +1498,28 @@ def v9s(ref, fixtures):
     x, gain = v9_inputs(2, 8, 21)
     xt, gt = torch.from_numpy(x).to(DEV), torch.from_numpy(gain).to(DEV)
     co, vo = torch.empty(2, 256, dtype=torch.int16, device=DEV), torch.empty(2, 256, device=DEV)
-    work = torch.empty(E.atgq_trellis_search_workspace_bytes(2, 8), dtype=torch.uint8, device=DEV)
+    work = torch.empty(E.utq_trellis_search_workspace_bytes(2, 8), dtype=torch.uint8, device=DEV)
     st = torch.zeros(1, dtype=torch.int32, device=DEV)
     torch.cuda.synchronize()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        E.atgq_trellis_search(xt, gt, 8, co, vo, work, status=st)
-        E.atgq_pack(co, 8, torch.empty(2, 64, dtype=torch.int16, device=DEV), status=st)
+        E.utq_trellis_search(xt, gt, 8, co, vo, work, status=st)
+        E.utq_pack(co, 8, torch.empty(2, 64, dtype=torch.int16, device=DEV), status=st)
         no_sync = True
     except RuntimeError:
         no_sync = False
-    sync_none = refused(lambda: E.atgq_trellis_search(xt, gt, 8, co, vo, work), "synchroniz")
+    sync_none = refused(lambda: E.utq_trellis_search(xt, gt, 8, co, vo, work), "synchroniz")
     torch.cuda.set_sync_debug_mode("default")
     res["status given: no host synchronization"] = no_sync and int(st.item()) == 0
     res["status=None: synchronizes"] = sync_none
     # T = 0: no launch and no allocation, with and without status
     z = lambda *s, dt=torch.float32: torch.empty(*s, dtype=dt, device=DEV)
-    res["T=0 search: no launch, no allocation"] = quiet_call(lambda: E.atgq_trellis_search(z(0, 256), z(0, 256, dt=torch.float16), 8,
+    res["T=0 search: no launch, no allocation"] = quiet_call(lambda: E.utq_trellis_search(z(0, 256), z(0, 256, dt=torch.float16), 8,
                                                                                           z(0, 256, dt=torch.int16), z(0, 256), z(0, dt=torch.uint8)))["quiet"]
-    res["T=0 pack: no launch, no allocation"] = quiet_call(lambda: E.atgq_pack(z(0, 256, dt=torch.int16), 8, z(0, 64, dt=torch.int16)))["quiet"]
+    res["T=0 pack: no launch, no allocation"] = quiet_call(lambda: E.utq_pack(z(0, 256, dt=torch.int16), 8, z(0, 64, dt=torch.int16)))["quiet"]
     # spans (P0-2): one pool; every written span (codes, values, the active workspace, status) against every buffer
     T, k2 = 2, 8
-    wb = E.atgq_trellis_search_workspace_bytes(T, k2)
+    wb = E.utq_trellis_search_workspace_bytes(T, k2)
     pool = torch.zeros(wb + (1 << 16) + 4096, dtype=torch.uint8, device=DEV)
     sl = lambda off, n, dt: pool[off:off + n * torch.empty(0, dtype=dt).element_size()].view(dt)
     xs, gs = sl(wb + 8192, T * 256, torch.float32).view(T, 256), sl(wb + 12288, T * 256, torch.float16).view(T, 256)
@@ -1528,7 +1528,7 @@ def v9s(ref, fixtures):
     cs, vs = sl(wb + 16384, T * 256, torch.int16).view(T, 256), sl(wb + 20480, T * 256, torch.float32).view(T, 256)
     ss, ps = sl(wb + 24576, 1, torch.int32), sl(wb + 28672, T * 256, torch.int16).view(T, 256)
     ws = pool[:wb]
-    srch = lambda x=xs, g=gs, c=cs, v=vs, w=ws, prev=None, cut=0, s=ss: E.atgq_trellis_search(x, g, k2, c, v, w, prev=prev, cut=cut, status=s)
+    srch = lambda x=xs, g=gs, c=cs, v=vs, w=ws, prev=None, cut=0, s=ss: E.utq_trellis_search(x, g, k2, c, v, w, prev=prev, cut=cut, status=s)
     in_work = lambda off, n, dt, shape: sl(off, n, dt).view(*shape)
     cases = {
         "work at offset 1": (lambda: srch(w=pool[1:1 + wb]), "work must be 256 B aligned"),
@@ -1543,9 +1543,9 @@ def v9s(ref, fixtures):
         "status inside values": (lambda: srch(s=vs.view(-1)[:1].view(torch.int32)), "written buffers overlap"),
         "status inside x": (lambda: srch(s=xs.view(-1)[:1].view(torch.int32)), "a written buffer overlaps an input"),
         "status dtype I64": (lambda: srch(s=sl(wb + 24576, 1, torch.int64)), "status must be a 1-dim"),
-        "pack: out over windows": (lambda: E.atgq_pack(cs, k2, cs[:, :64]), "must be a contiguous plain tensor"),
-        "pack: out aliases windows": (lambda: E.atgq_pack(cs, k2, cs.view(-1)[:T * 64].view(T, 64)), "a written buffer overlaps an input"),
-        "pack: status inside windows": (lambda: E.atgq_pack(cs, k2, ps[:, :64].contiguous(), status=cs.view(-1)[:2].view(torch.int32)),
+        "pack: out over windows": (lambda: E.utq_pack(cs, k2, cs[:, :64]), "must be a contiguous plain tensor"),
+        "pack: out aliases windows": (lambda: E.utq_pack(cs, k2, cs.view(-1)[:T * 64].view(T, 64)), "a written buffer overlaps an input"),
+        "pack: status inside windows": (lambda: E.utq_pack(cs, k2, ps[:, :64].contiguous(), status=cs.view(-1)[:2].view(torch.int32)),
                                     "a written buffer overlaps an input"),
     }
     res["span refusals"] = {k: refused(fn, m) for k, (fn, m) in cases.items()}
@@ -1561,10 +1561,10 @@ def v9s(ref, fixtures):
 @test("V9l")
 def v9l(ref, fixtures):
     """The serving import never loads the encoder: a fresh process imports pqx_ext, then pqx_ext.encode, without
-    _atgq_encode; the first attribute access loads it (R1 P1-6)."""
+    _utq_encode; the first attribute access loads it (R1 P1-6)."""
     import subprocess
-    code = ("import sys, pqx_ext\na = 'pqx_ext._atgq_encode' in sys.modules\nfrom pqx_ext import encode\n"
-            "b = 'pqx_ext._atgq_encode' in sys.modules\nencode.atgq_pack\nc = 'pqx_ext._atgq_encode' in sys.modules\nprint(a, b, c)")
+    code = ("import sys, pqx_ext\na = 'pqx_ext._utq_encode' in sys.modules\nfrom pqx_ext import encode\n"
+            "b = 'pqx_ext._utq_encode' in sys.modules\nencode.utq_pack\nc = 'pqx_ext._utq_encode' in sys.modules\nprint(a, b, c)")
     cp = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
     return {"stdout": cp.stdout.strip(), "rc": cp.returncode, "stderr": cp.stderr[-500:], "pass": cp.returncode == 0 and cp.stdout.split() == ["False", "False", "True"]}
 
@@ -1572,7 +1572,7 @@ def v9l(ref, fixtures):
 @test("V9x")
 def v9x(ref, fixtures, out_dir=None):
     """(a) the cross-silicon dataset: 4096 seeded rings per rate and a cut-64 refinement of 512, every search with status
-    0 and a valid ring; tests/atgq_v9_compare.py compares the files of the two targets."""
+    0 and a valid ring; tests/utq_v9_compare.py compares the files of the two targets."""
     arrays, digests, ok = {}, {}, True
     for k in RATES:
         k2 = int(2 * k)
@@ -1583,7 +1583,7 @@ def v9x(ref, fixtures, out_dir=None):
         ok = ok and st == 0 and st64 == 0 and ring_ok(c, k2) and ring_ok(c64, k2) and c.shape == (4096, 256) and c64.shape == (512, 256)
         arrays[f"k2_{k2}"] = c
         arrays[f"k2_{k2}_cut64"] = c64
-    target = pqx_ext.atgq1_target(0) or "unknown"
+    target = pqx_ext.utq1_target(0) or "unknown"
     path = Path(V9X_DIR or ".") / f"v9_codes_{target}.npz"
     np.savez_compressed(path, **arrays)
     return {"file": str(path), "target": target, "inputs_sha256": digests,
@@ -1639,7 +1639,7 @@ def main() -> int:
     V9X_DIR = a.v9x_dir
     ref = type("Ref", (), runpy.run_path(a.reference))
     only = [t for t in a.only.split(",") if t] or list(TESTS)
-    result = {"device": torch.cuda.get_device_name(0), "target": pqx_ext.atgq1_target(0), "torch": torch.__version__,
+    result = {"device": torch.cuda.get_device_name(0), "target": pqx_ext.utq1_target(0), "torch": torch.__version__,
               "reference_sha256": hashlib.sha256(Path(a.reference).read_bytes()).hexdigest(), "tests": {}}
     for name in only:
         t0 = time.time()
@@ -1654,7 +1654,7 @@ def main() -> int:
             print(r["error"], flush=True)
     result["all_pass"] = all(r["pass"] for r in result["tests"].values())
     Path(a.out).write_text(json.dumps(result, indent=1))
-    print("ATGQ_ORACLE_PASS" if result["all_pass"] else "ATGQ_ORACLE_FAIL")
+    print("UTQ_ORACLE_PASS" if result["all_pass"] else "UTQ_ORACLE_FAIL")
     return 0 if result["all_pass"] else 1
 
 

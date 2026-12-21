@@ -6,7 +6,7 @@ Run from anywhere with `python -I -B tools/audit_repo.py [options]`:
   --check-workflows             pinned actions, minimal permissions, no expression inside a run: script
   --check-k-guard               compile and run the reconstruct_slice K guard of csrc/bindings.cpp (needs g++)
   --sdist PATH                  audit the sdist members against the tree
-  --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the gated .so files: _atgq and _atgq_encode
+  --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the gated .so files: _utq and _utq_encode
                                 always, _optionb and _ext_rates with both or neither)
 Exit 0 when every check passes, 1 when one fails."""
 import argparse
@@ -166,13 +166,13 @@ def _():
     assert M["version"] == VERSION and M["compat_header"] == "csrc/pqx_compat.cuh"
     assert M["files"] == CSRC, "manifest files map differs from csrc/"
     counts = {k: len(v) for k, v in M["sources"].items()}
-    assert counts == {"cuda": 128, "rocm": 107, "optionb": 6, "ext_rates": 2, "atgq": 2, "atgq_encode": 2}, counts
+    assert counts == {"cuda": 128, "rocm": 107, "optionb": 6, "ext_rates": 2, "utq": 2, "utq_encode": 2}, counts
     both = [s for s in ("csrc/pqx_bf16_fused.cu", "csrc/pqx_gemv_bf16_epilogue.cu", "csrc/pqx_moe_bf16_swiglu.cu")
             if s not in M["sources"]["cuda"] or s not in M["sources"]["rocm"]]
     assert not both, f"not in the CUDA and the ROCm _C sources: {both}"
     missing = [s for s in sum(M["sources"].values(), []) if s not in CSRC]
     assert not missing, missing
-    enc = [s for k, v in M["sources"].items() if k != "atgq_encode" for s in v if re.search(r"viterbi|quantize|encode", s, re.I)]
+    enc = [s for k, v in M["sources"].items() if k != "utq_encode" for s in v if re.search(r"viterbi|quantize|encode", s, re.I)]
     assert not enc, enc
     return {"csrc_files": len(CSRC), "sources": counts}
 
@@ -202,7 +202,7 @@ def _():
                     missing.append(f"{f.relative_to(ROOT)} -> {inc}")
     missing = sorted({m for m in missing if "/vendor/" not in m.split(" -> ")[0]})   # upstream's own platform guards
     assert not missing, missing
-    for m in ("atgq", "atgq_encode"):   # the ATGQ modules: no file of csrc/vendor/ (pqx_compat.cuh skips ptx.cuh under PQX_NO_VENDOR)
+    for m in ("utq", "utq_encode"):   # the UTQ modules: no file of csrc/vendor/ (pqx_compat.cuh skips ptx.cuh under PQX_NO_VENDOR)
         todo, seen = [ROOT / s for s in M["sources"][m]], set()
         while todo:
             f = todo.pop()
@@ -217,7 +217,7 @@ def _():
                     assert (f.name, inc) == ("pqx_compat.cuh", "exllamav3_ext/ptx.cuh"), f"{m}: {f.name} -> {inc} unresolved"
         bad = [str(f.relative_to(ROOT)) for f in seen if "vendor" in f.relative_to(ROOT).parts]
         assert not bad, f"{m} includes vendored files: {bad}"
-    return "no missing local include from bindings.cpp, csrc/optionb, csrc/ext_rates; csrc/atgq includes no vendored file"
+    return "no missing local include from bindings.cpp, csrc/optionb, csrc/ext_rates; csrc/utq includes no vendored file"
 
 
 def own_csrc() -> list:
@@ -403,7 +403,7 @@ FAKE_TORCH = r'''
 import sys, types, importlib.util, json
 pkg = sys.argv[1]; hip = sys.argv[2] == "1"
 torch = types.ModuleType("torch"); torch.version = types.SimpleNamespace(hip="7.1" if hip else None); sys.modules["torch"] = torch
-for m in ("_C", "_optionb", "_ext_rates", "_atgq"):
+for m in ("_C", "_optionb", "_ext_rates", "_utq"):
     mod = types.ModuleType("pqx_ext." + m); mod.info = (lambda m=m: {"module": m}); mod.sym = m; sys.modules["pqx_ext." + m] = mod
 spec = importlib.util.spec_from_file_location("pqx_ext", pkg + "/pqx_ext/__init__.py", submodule_search_locations=[pkg + "/pqx_ext"])
 p = importlib.util.module_from_spec(spec); sys.modules["pqx_ext"] = p; spec.loader.exec_module(p)
@@ -426,9 +426,9 @@ def _():
     assert (res["0"]["f"], res["0"]["t"]) == ("stock_coop", "optionb"), res["0"]
     assert (res["1"]["f"], res["1"]["t"]) == ("rdna_moe", "optionb"), res["1"]
     for r in res.values():
-        assert r["typeerror"] and r["v"] == VERSION and not r["has_flag"] and r["sym"] == "_atgq", r
+        assert r["typeerror"] and r["v"] == VERSION and not r["has_flag"] and r["sym"] == "_utq", r
         assert r["info"] == {"version": VERSION, "C": {"module": "_C"}, "optionb": {"module": "_optionb"},
-                             "ext_rates": {"module": "_ext_rates"}, "atgq": {"module": "_atgq"}}, r["info"]
+                             "ext_rates": {"module": "_ext_rates"}, "utq": {"module": "_utq"}}, r["info"]
     init = read("pqx_ext/__init__.py")
     assert "exllamav3" not in init and "HAS_OPTIONB_MOE" not in init
     return res
@@ -454,7 +454,7 @@ def _():
     ns = {}
     funcs = [ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("selected_modules", "rocm_arches")]
     assert len(funcs) == 2
-    exec("import re\nMODULES = (\"C\", \"optionb\", \"ext_rates\", \"atgq\", \"atgq_encode\")\n" + "\n\n".join(funcs), ns)
+    exec("import re\nMODULES = (\"C\", \"optionb\", \"ext_rates\", \"utq\", \"utq_encode\")\n" + "\n\n".join(funcs), ns)
     for v in ("unknown", "C,bogus", "", " , "):
         try:
             ns["selected_modules"](v)
@@ -800,7 +800,7 @@ def check_wheel(path: str, gated_so: str | None):
     def _():
         data = _read_wheel_checked(path)
         info = f"{DIST}.dist-info"
-        so = {m: [n for n in data if re.fullmatch(rf"pqx_ext/_{m}\.[^/]*\.so", n)] for m in ("C", "optionb", "ext_rates", "atgq", "atgq_encode")}
+        so = {m: [n for n in data if re.fullmatch(rf"pqx_ext/_{m}\.[^/]*\.so", n)] for m in ("C", "optionb", "ext_rates", "utq", "utq_encode")}
         assert all(len(v) == 1 for v in so.values()), so
         want = {"pqx_ext/__init__.py", "pqx_ext/encode.py", *(v[0] for v in so.values())} | {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD", "top_level.txt")}
         want |= {f"{info}/licenses/{n}" for n in LICENSE_FILES}
@@ -819,7 +819,7 @@ def check_wheel(path: str, gated_so: str | None):
             gated = {PurePosixPath(p.strip().lstrip("*")).name: h for h, p in lines}
             mods = sorted(m for m in so if any(re.fullmatch(rf"_{m}\.[^/]*\.so", n) for n in gated))
             assert len(gated) == len(lines) == len(mods), f"gated .so lines {sorted(gated)} name no module once each"
-            assert mods in (["atgq", "atgq_encode"], ["atgq", "atgq_encode", "ext_rates", "optionb"]), mods
+            assert mods in (["utq", "utq_encode"], ["ext_rates", "optionb", "utq", "utq_encode"]), mods
             for name, h in gated.items():
                 member = f"pqx_ext/{name}"
                 assert member in data and sha(data[member]) == h, f"gated .so {name} differs from the wheel"

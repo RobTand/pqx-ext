@@ -3,15 +3,15 @@
 pqx_ext._C          dense GEMM/GEMV, INT8 prefill, Hadamard, reconstruct, mul1_ring/ngram, uniform-K MoE
 pqx_ext._optionb    OptionBMoePlan (alias MixedRateMoEPlan): mixed-K MoE decode (dp4a + MMA; MMA emulated on ROCm)
 pqx_ext._ext_rates  ExtRatesPlan: extended half rates (gemv, reconstruct; mma on CUDA only)
-pqx_ext._atgq       ATGQ1 serving ABI v1: ATGQ1_ABI_VERSION, atgq1_target, Atgq1LinearPlan (sm_121a and gfx1201)
+pqx_ext._utq        UTQ1 serving ABI v1: UTQ1_ABI_VERSION, utq1_target, Utq1LinearPlan (sm_121a and gfx1201)
 The public names of the four modules are re-exported here."""
 import torch
 
-from . import _C, _atgq, _ext_rates, _optionb
+from . import _C, _utq, _ext_rates, _optionb
 
 __version__ = "0.3.0.dev0"
 
-for _m in (_C, _optionb, _ext_rates, _atgq):
+for _m in (_C, _optionb, _ext_rates, _utq):
     globals().update({k: v for k, v in vars(_m).items() if not k.startswith("_") and k != "info"})
 del _m
 
@@ -19,7 +19,7 @@ del _m
 def info() -> dict:
     """Build facts of the compiled modules: platform, MMA support and staging depth."""
     return {"version": __version__, "C": _C.info(), "optionb": _optionb.info(), "ext_rates": _ext_rates.info(),
-            "atgq": _atgq.info()}
+            "utq": _utq.info()}
 
 
 def recommend_moe_backend(is_mixed_k: bool) -> str:

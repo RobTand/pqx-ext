@@ -306,10 +306,10 @@ def test_gates_and_audits():
     """The tree, workflow, gate and wheel audits stay in every build job, the tree audit before the build. Each job gates
     its modules by the exact rosters of tools/kernel_rosters.json, hashes every gated .so into gated_so.sha256 for the
     wheel audit and requires every gate report: CUDA ptxas gates of all four kernel modules, ROCm HIP gates of the two
-    ATGQ modules on gfx1201."""
+    UTQ modules on gfx1201."""
     rosters = json.loads((ROOT / "tools/kernel_rosters.json").read_text(encoding="utf-8"))
-    want = {"cuda": ("ptxas_gate.py", ["optionb", "ext_rates", "atgq", "atgq_encode"], "_gate.json"),
-            "rocm": ("hip_resource_gate.py", ["atgq", "atgq_encode"], "_hip_gate.json")}
+    want = {"cuda": ("ptxas_gate.py", ["optionb", "ext_rates", "utq", "utq_encode"], "_gate.json"),
+            "rocm": ("hip_resource_gate.py", ["utq", "utq_encode"], "_hip_gate.json")}
     bad, kinds = [], []
     for j, job in build_jobs().items():
         rs = [s.get("run", "") for s in steps(job)]

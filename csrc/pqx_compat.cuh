@@ -15,7 +15,7 @@
 //   pqx_bytesum_add  dp4a.u32.u32 against 0x01010101 / v_dot4_u32_u8
 //   pqx_bytesum2     two byte sums in the 16-bit halves of one word: v_sad_u8 + v_sad_hi_u8 / two dp4a + prmt
 //   pqx_fshr         shf.r.wrap.b32 (__funnelshift_r) / v_alignbit_b32
-//   pqx_cp16z        cp.async.cg 16 B with zero fill, pqx_cp_commit / pqx_cp_wait<N> (CUDA only: the ATGQ MMA ring)
+//   pqx_cp16z        cp.async.cg 16 B with zero fill, pqx_cp_commit / pqx_cp_wait<N> (CUDA only: the UTQ MMA ring)
 //   pqx_ldcs         streaming global load (ld.global.cs / word-by-word nontemporal load)
 //   pqx_d2f_rn       cvt.rn.f32.f64 / integer IEEE-754 rounding (immune to -fgpu-flush-denormals-to-zero)
 //   PQX_TRAP         trap
@@ -124,7 +124,7 @@ PQX_REF_FN float pqx_d2f_rn_ref(double x)
 #if !defined(PQX_COMPAT_HOST_TEST)
 
 #include <cuda_fp16.h>
-#if !defined(PQX_NO_VENDOR)    // the ATGQ modules (csrc/atgq*) build without any file of csrc/vendor/
+#if !defined(PQX_NO_VENDOR)    // the UTQ modules (csrc/utq*) build without any file of csrc/vendor/
 #include "exllamav3_ext/ptx.cuh"
 #endif
 
@@ -324,7 +324,7 @@ __device__ __forceinline__ void xr_mma16816(uint32_t a0, uint32_t a1, uint32_t a
 
 }  // namespace ext_rates
 
-// Warp primitives and the gfx12 WMMA of the ATGQ kernels (csrc/atgq*), which include no vendored compat header.
+// Warp primitives and the gfx12 WMMA of the UTQ kernels (csrc/utq*), which include no vendored compat header.
 __device__ __forceinline__ void pqx_syncwarp()
 {
 #if PQX_HIP
@@ -360,7 +360,7 @@ __device__ __forceinline__ T pqx_shfl_up(T v, int delta)
 typedef _Float16 pqx_v8h __attribute__((ext_vector_type(8)));
 typedef float pqx_v8f __attribute__((ext_vector_type(8)));
 // d = a (16 x 16, lane l: row l % 16, k 8 (l / 16) .. + 7) * b (lane l: column l % 16, the same k) + c (lane l:
-// column l % 16, rows 8 (l / 16) .. + 7). gfx12 only; other targets trap (atgq1_target refuses them).
+// column l % 16, rows 8 (l / 16) .. + 7). gfx12 only; other targets trap (utq1_target refuses them).
 __device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v8h a, pqx_v8h b, pqx_v8f c)
 {
 #if defined(__GFX12__)
@@ -372,7 +372,7 @@ __device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v8h a, pqx_v8h b, pqx_v8f c)
 #endif
 }
 #else
-// 16 B global -> shared copy of the ATGQ MMA ring, asynchronous (cp.async.cg); valid == false writes 16 zero bytes and
+// 16 B global -> shared copy of the UTQ MMA ring, asynchronous (cp.async.cg); valid == false writes 16 zero bytes and
 // reads nothing. pqx_cp_commit closes a group of copies; pqx_cp_wait<N> returns when at most N groups are pending.
 __device__ __forceinline__ void pqx_cp16z(void* smem, const void* glob, bool valid)
 {

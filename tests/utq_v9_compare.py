@@ -1,5 +1,5 @@
-"""V9 (a): the ATGQ encoder codes of the two targets must be bit-identical.
-Usage: atgq_v9_compare.py CUDA_ORACLE.json CUDA.npz ROCM_ORACLE.json ROCM.npz OUT.json
+"""V9 (a): the UTQ encoder codes of the two targets must be bit-identical.
+Usage: utq_v9_compare.py CUDA_ORACLE.json CUDA.npz ROCM_ORACLE.json ROCM.npz OUT.json
 Each oracle JSON is the V9x result of one target (its target name, input digests and code digests). The comparison
 requires the two targets sm_121a and gfx1201, the 24 arrays (12 rates, each plain [4096, 256] and cut-64 [512, 256],
 uint16), equal input digests, code digests that match the arrays, and equal bytes per array."""

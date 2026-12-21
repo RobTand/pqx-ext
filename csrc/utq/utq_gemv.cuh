@@ -1,25 +1,25 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// Kernels A/B of pqx_ext._atgq: mode F32 GEMV for M = 1..8 rows over 1..4 stacked leaves of one input, with the
-// stateless two-pass split-K (partials + atgq_splitk_reduce) and the fused sv, cast and bias epilogue.
+// Kernels A/B of pqx_ext._utq: mode F32 GEMV for M = 1..8 rows over 1..4 stacked leaves of one input, with the
+// stateless two-pass split-K (partials + utq_splitk_reduce) and the fused sv, cast and bias epilogue.
 // A block serves one 64-column group (4 tiles) of one leaf, one k slice and ROWS rows; its 8 warps take every 8th
 // k tile. Lane l: tile l >> 3 of the group, columns c = l & 7 and c + 8, all 16 k rows (mma lanes 4c .. 4c + 3).
 // Per k tile a warp stages q = RN32(x * su) of its 16 k rows in shared memory and the 4 tiles' words (16 B loads,
 // the next tile prefetched in registers). The block sums its warps in a fixed order: no atomics.
 
-#include "atgq/atgq_columns.cuh"
+#include "utq/utq_columns.cuh"
 
 template <int ROWS>
-struct AtgqGemvSmem
+struct UtqGemvSmem
 {
-    uint4 tiles[kAtgqWarps][64];                    // 4 tiles of at most 16 uint4 (k2 <= 16)
-    float q[kAtgqWarps][ROWS][16];
-    float red[kAtgqWarps][ROWS][kAtgqGroupCols];
+    uint4 tiles[kUtqWarps][64];                    // 4 tiles of at most 16 uint4 (k2 <= 16)
+    float q[kUtqWarps][ROWS][16];
+    float red[kUtqWarps][ROWS][kUtqGroupCols];
 };
 
 // The k tiles [beg, end) of slice z of ksplit
-__device__ __forceinline__ void atgq_slice(int tiles_k, int z, int ksplit, int& beg, int& end)
+__device__ __forceinline__ void utq_slice(int tiles_k, int z, int ksplit, int& beg, int& end)
 {
     beg = static_cast<int>(static_cast<int64_t>(tiles_k) * z / ksplit);
     end = static_cast<int>(static_cast<int64_t>(tiles_k) * (z + 1) / ksplit);
@@ -27,17 +27,17 @@ __device__ __forceinline__ void atgq_slice(int tiles_k, int z, int ksplit, int& 
 
 // The inputs of q of one k tile that a lane stages (x and su bits of entries lane, lane + 32, ..), read a tile ahead
 template <int ROWS>
-struct AtgqQIn
+struct UtqQIn
 {
     static constexpr int kN = (ROWS * 16 + 31) / 32;
     uint32_t x[kN], s[kN];
 };
 
 template <int ROWS>
-__device__ __forceinline__ void atgq_load_q(const AtgqLinearParams& p, const AtgqLeaf& L, int row0, int kt, int lane, AtgqQIn<ROWS>& in)
+__device__ __forceinline__ void utq_load_q(const UtqLinearParams& p, const UtqLeaf& L, int row0, int kt, int lane, UtqQIn<ROWS>& in)
 {
     #pragma unroll
-    for (int j = 0; j < AtgqQIn<ROWS>::kN; ++j)
+    for (int j = 0; j < UtqQIn<ROWS>::kN; ++j)
     {
         const int i = lane + 32 * j, r = i >> 4, k = 16 * kt + (i & 15);
         if (i < ROWS * 16 && row0 + r < p.m)
@@ -50,22 +50,22 @@ __device__ __forceinline__ void atgq_load_q(const AtgqLinearParams& p, const Atg
 
 // q = RN32(x * su) of k tile kt for the rows of the block from the loaded bits (rows past M: 0)
 template <int ROWS>
-__device__ __forceinline__ void atgq_stage_q(const AtgqLinearParams& p, const AtgqLeaf& L, int row0, int lane, const AtgqQIn<ROWS>& in,
+__device__ __forceinline__ void utq_stage_q(const UtqLinearParams& p, const UtqLeaf& L, int row0, int lane, const UtqQIn<ROWS>& in,
                                              float (&q)[ROWS][16])
 {
     #pragma unroll
-    for (int j = 0; j < AtgqQIn<ROWS>::kN; ++j)
+    for (int j = 0; j < UtqQIn<ROWS>::kN; ++j)
     {
         const int i = lane + 32 * j, r = i >> 4;
         if (i < ROWS * 16)
-            q[r][i & 15] = row0 + r < p.m ? pqx_bf16_fmul_hw(atgq_h2f(static_cast<uint16_t>(in.x[j]), p.x_bf16),
-                                                             atgq_h2f(static_cast<uint16_t>(in.s[j]), L.scale_bf16)) : 0.0f;
+            q[r][i & 15] = row0 + r < p.m ? pqx_bf16_fmul_hw(utq_h2f(static_cast<uint16_t>(in.x[j]), p.x_bf16),
+                                                             utq_h2f(static_cast<uint16_t>(in.s[j]), L.scale_bf16)) : 0.0f;
     }
 }
 
 // One tile of one lane: acc[r][0] (column c) and acc[r][1] (column c + 8) over the 16 k rows
 template <int K2, int ROWS>
-__device__ __forceinline__ void atgq_gemv_tile(const uint32_t* tile, const uint32_t (&meta)[4], const uint32_t (&meta3)[4],
+__device__ __forceinline__ void utq_gemv_tile(const uint32_t* tile, const uint32_t (&meta)[4], const uint32_t (&meta3)[4],
                                                const float (&q)[ROWS][16], float (&acc)[ROWS][2])
 {
     #pragma unroll
@@ -77,7 +77,7 @@ __device__ __forceinline__ void atgq_gemv_tile(const uint32_t* tile, const uint3
         #pragma unroll
         for (int j = 0; j < 4; ++j)
         {
-            const __half2 h = atgq_cw2(w[2 * j], w[2 * j + 1]);
+            const __half2 h = utq_cw2(w[2 * j], w[2 * j + 1]);
             f[2 * j] = __low2float(h);
             f[2 * j + 1] = __high2float(h);
         }
@@ -96,8 +96,8 @@ __device__ __forceinline__ void atgq_gemv_tile(const uint32_t* tile, const uint3
 }
 
 template <int K2, int ROWS>
-__device__ __forceinline__ void atgq_gemv_range(const AtgqLinearParams& p, const AtgqLeaf& L, int row0, int tn0, int ntiles,
-                                                int kt0, int kt1, AtgqGemvSmem<ROWS>& sm, float (&acc)[ROWS][2])
+__device__ __forceinline__ void utq_gemv_range(const UtqLinearParams& p, const UtqLeaf& L, int row0, int tn0, int ntiles,
+                                                int kt0, int kt1, UtqGemvSmem<ROWS>& sm, float (&acc)[ROWS][2])
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 7, t = lane >> 3;
     uint32_t meta[4], meta3[4];
@@ -113,34 +113,34 @@ __device__ __forceinline__ void atgq_gemv_range(const AtgqLinearParams& p, const
     uint4* stage = sm.tiles[warp];
     int kt = kt0 + warp;
     uint4 pre0 = make_uint4(0, 0, 0, 0), pre1 = pre0;
-    AtgqQIn<ROWS> qin{};
+    UtqQIn<ROWS> qin{};
     if (kt < kt1)
     {
         if (lane < chunks) pre0 = src[kt * kstride + lane];
         if (lane + 32 < chunks) pre1 = src[kt * kstride + lane + 32];
-        atgq_load_q<ROWS>(p, L, row0, kt, lane, qin);
+        utq_load_q<ROWS>(p, L, row0, kt, lane, qin);
     }
-    for (; kt < kt1; kt += kAtgqWarps)
+    for (; kt < kt1; kt += kUtqWarps)
     {
         stage[lane] = pre0;
         stage[lane + 32] = pre1;
-        atgq_stage_q<ROWS>(p, L, row0, lane, qin, sm.q[warp]);
-        const int nk = kt + kAtgqWarps;
+        utq_stage_q<ROWS>(p, L, row0, lane, qin, sm.q[warp]);
+        const int nk = kt + kUtqWarps;
         if (nk < kt1)                                                 // the next k tile's words and q inputs in flight
         {
             if (lane < chunks) pre0 = src[nk * kstride + lane];
             if (lane + 32 < chunks) pre1 = src[nk * kstride + lane + 32];
-            atgq_load_q<ROWS>(p, L, row0, nk, lane, qin);
+            utq_load_q<ROWS>(p, L, row0, nk, lane, qin);
         }
         pqx_syncwarp();
-        if (t < ntiles) atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3, sm.q[warp], acc);
+        if (t < ntiles) utq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3, sm.q[warp], acc);
         pqx_syncwarp();
     }
 }
 
 // The fixed-order sum of the block's warps for (row r, column col of the group); every thread writes its two columns
 template <int ROWS>
-__device__ __forceinline__ void atgq_gemv_block_sum(AtgqGemvSmem<ROWS>& sm, const float (&acc)[ROWS][2])
+__device__ __forceinline__ void utq_gemv_block_sum(UtqGemvSmem<ROWS>& sm, const float (&acc)[ROWS][2])
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, col = 16 * (lane >> 3) + (lane & 7);
     #pragma unroll
@@ -153,53 +153,53 @@ __device__ __forceinline__ void atgq_gemv_block_sum(AtgqGemvSmem<ROWS>& sm, cons
 }
 
 template <int ROWS>
-__device__ __forceinline__ void atgq_gemv_body(const AtgqLinearParams& p)
+__device__ __forceinline__ void utq_gemv_body(const UtqLinearParams& p)
 {
-    __shared__ AtgqGemvSmem<ROWS> sm;
+    __shared__ UtqGemvSmem<ROWS> sm;
     const int g = blockIdx.x, row0 = blockIdx.y * ROWS, z = blockIdx.z;
-    const AtgqLeaf L = atgq_pick_leaf(p, atgq_leaf_of_group(p, g));
-    const int col0 = (g - L.group_begin) * kAtgqGroupCols;          // first column of the group in the leaf
+    const UtqLeaf L = utq_pick_leaf(p, utq_leaf_of_group(p, g));
+    const int col0 = (g - L.group_begin) * kUtqGroupCols;          // first column of the group in the leaf
     const int ntiles = (L.n - col0) / 16 < 4 ? (L.n - col0) / 16 : 4;
     int kt0, kt1;
-    atgq_slice(p.k / 16, z, p.ksplit, kt0, kt1);
+    utq_slice(p.k / 16, z, p.ksplit, kt0, kt1);
     float acc[ROWS][2];
     #pragma unroll
     for (int r = 0; r < ROWS; ++r) acc[r][0] = acc[r][1] = 0.0f;
-    ATGQ_K2_SWITCH(L.k2, atgq_gemv_range<K2, ROWS>(p, L, row0, col0 / 16, ntiles, kt0, kt1, sm, acc));
-    atgq_gemv_block_sum<ROWS>(sm, acc);
-    for (int i = threadIdx.x; i < ROWS * kAtgqGroupCols; i += kAtgqThreads)
+    UTQ_K2_SWITCH(L.k2, utq_gemv_range<K2, ROWS>(p, L, row0, col0 / 16, ntiles, kt0, kt1, sm, acc));
+    utq_gemv_block_sum<ROWS>(sm, acc);
+    for (int i = threadIdx.x; i < ROWS * kUtqGroupCols; i += kUtqThreads)
     {
-        const int r = i / kAtgqGroupCols, c = i % kAtgqGroupCols;
+        const int r = i / kUtqGroupCols, c = i % kUtqGroupCols;
         if (row0 + r >= p.m || c >= ntiles * 16) continue;
         float s = 0.0f;
         #pragma unroll
-        for (int w = 0; w < kAtgqWarps; ++w) s = pqx_bf16_fadd(s, sm.red[w][r][c]);
+        for (int w = 0; w < kUtqWarps; ++w) s = pqx_bf16_fadd(s, sm.red[w][r][c]);
         const int col = L.col_offset + col0 + c;                    // output column
         const int64_t o = static_cast<int64_t>(row0 + r) * p.n_total + col;
         if (p.ksplit > 1)
             p.partials[static_cast<int64_t>(z) * p.m * p.n_total + o] = s;
         else
-            atgq_store_f32(p.out, o, pqx_bf16_fmul(s, atgq_h2f(L.sv[col0 + c], L.scale_bf16)), p.bias, col, p.out_fmt);
+            utq_store_f32(p.out, o, pqx_bf16_fmul(s, utq_h2f(L.sv[col0 + c], L.scale_bf16)), p.bias, col, p.out_fmt);
     }
 }
 
 // Two blocks of 256 per SM / CU and no spills (ptxas and HIP gates). CUDA: up to four rows within 128 registers; eight
 // rows need more (no cap, 2 blocks still fit up to 128 registers per thread of 65,536). A cap of 96 registers would
 // not add a block on sm_121a.
-#define ATGQ_GEMV_BOUNDS __launch_bounds__(kAtgqThreads, 2)
+#define UTQ_GEMV_BOUNDS __launch_bounds__(kUtqThreads, 2)
 #if PQX_HIP
-#define ATGQ_GEMV_BOUNDS8 __launch_bounds__(kAtgqThreads, 2)
+#define UTQ_GEMV_BOUNDS8 __launch_bounds__(kUtqThreads, 2)
 #else
-#define ATGQ_GEMV_BOUNDS8 __launch_bounds__(kAtgqThreads)
+#define UTQ_GEMV_BOUNDS8 __launch_bounds__(kUtqThreads)
 #endif
-__global__ ATGQ_GEMV_BOUNDS void atgq_gemv_r1(AtgqLinearParams p) { atgq_gemv_body<1>(p); }
-__global__ ATGQ_GEMV_BOUNDS void atgq_gemv_r2(AtgqLinearParams p) { atgq_gemv_body<2>(p); }
-__global__ ATGQ_GEMV_BOUNDS void atgq_gemv_r4(AtgqLinearParams p) { atgq_gemv_body<4>(p); }
-__global__ ATGQ_GEMV_BOUNDS8 void atgq_gemv_r8(AtgqLinearParams p) { atgq_gemv_body<8>(p); }
+__global__ UTQ_GEMV_BOUNDS void utq_gemv_r1(UtqLinearParams p) { utq_gemv_body<1>(p); }
+__global__ UTQ_GEMV_BOUNDS void utq_gemv_r2(UtqLinearParams p) { utq_gemv_body<2>(p); }
+__global__ UTQ_GEMV_BOUNDS void utq_gemv_r4(UtqLinearParams p) { utq_gemv_body<4>(p); }
+__global__ UTQ_GEMV_BOUNDS8 void utq_gemv_r8(UtqLinearParams p) { utq_gemv_body<8>(p); }
 
 // Pass 2 of split-K (GEMV and MMA): the slices of (row, column) summed in slice order, then the epilogue of mode F32
 // (y = RN32(sum * sv)) or of mode H16 (y = ldexp(FP64(sum) * FP64(sv), e) with the row exponent of the leaf's su)
-__device__ __forceinline__ void atgq_splitk_one(const AtgqLinearParams& p, int64_t i, int64_t mn)
+__device__ __forceinline__ void utq_splitk_one(const UtqLinearParams& p, int64_t i, int64_t mn)
 {
     const int col = static_cast<int>(i % p.n_total);
     float s = 0.0f;
@@ -212,21 +212,21 @@ __device__ __forceinline__ void atgq_splitk_one(const AtgqLinearParams& p, int64
         for (int j = 0; j < 8; ++j)
             if (z0 + j < p.ksplit) s = pqx_bf16_fadd(s, v[j]);
     }
-    const AtgqLeaf L = atgq_pick_leaf(p, atgq_leaf_of_col(p, col));
-    const float sv = atgq_h2f(L.sv[col - L.col_offset], L.scale_bf16);
+    const UtqLeaf L = utq_pick_leaf(p, utq_leaf_of_col(p, col));
+    const float sv = utq_h2f(L.sv[col - L.col_offset], L.scale_bf16);
     if (p.h16)
     {
         const int e = p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + i / p.n_total];
-        atgq_store_f64(p.out, i, ldexp(static_cast<double>(s) * static_cast<double>(sv), e), p.bias, col, p.out_fmt);
+        utq_store_f64(p.out, i, ldexp(static_cast<double>(s) * static_cast<double>(sv), e), p.bias, col, p.out_fmt);
     }
     else
-        atgq_store_f32(p.out, i, pqx_bf16_fmul(s, sv), p.bias, col, p.out_fmt);
+        utq_store_f32(p.out, i, pqx_bf16_fmul(s, sv), p.bias, col, p.out_fmt);
 }
 
-__global__ __launch_bounds__(kAtgqThreads)
-void atgq_splitk_reduce(AtgqLinearParams p)
+__global__ __launch_bounds__(kUtqThreads)
+void utq_splitk_reduce(UtqLinearParams p)
 {
     const int64_t mn = static_cast<int64_t>(p.m) * p.n_total;
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kAtgqThreads + threadIdx.x; i < mn; i += static_cast<int64_t>(gridDim.x) * kAtgqThreads)
-        atgq_splitk_one(p, i, mn);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kUtqThreads + threadIdx.x; i < mn; i += static_cast<int64_t>(gridDim.x) * kUtqThreads)
+        utq_splitk_one(p, i, mn);
 }

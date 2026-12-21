@@ -201,8 +201,8 @@ def self_test() -> dict:
                        f"a.hip:1:0: remark:     VGPRs: 20 [-R]\na.hip:1:0: remark:     ScratchSize [bytes/lane]: {scratch} [-R]\n"
                        f"a.hip:1:0: remark:     VGPRs Spill: 0 [-R]\na.hip:1:0: remark:     SGPRs Spill: 0 [-R]\n" for n in names)
 
-    names = ["_Z10atgq_testv", "_Z11atgq_test2v"]
-    sub = [names[0], "_Z11atgq_otherv"]
+    names = ["_Z9utq_testv", "_Z10utq_test2v"]
+    sub = [names[0], "_Z10utq_otherv"]
 
     def run(m=names, d=None, r=names, spill="0", insn="v_add_f32 v0, v1, v2", empty=(), scratch="0"):
         return gate({"gfx1201": parse_metadata(meta(m, spill))},

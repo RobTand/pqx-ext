@@ -1,19 +1,19 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// Launch parameter blocks of the ATGQ kernels and the scalar epilogue math they share (device code).
+// Launch parameter blocks of the UTQ kernels and the scalar epilogue math they share (device code).
 //   Mode F32 (GEMV, columns, routed decode): q = RN32(x * su), FP32 sum of C * q, y = RN32(acc * sv), output cast, bias.
 //   Mode H16 (MMA/WMMA): a = RN16(q * 2^-e), FP32 MMA sum, y = ldexp(FP64(acc) * FP64(sv), e) rounded once to the output.
 //   Bias: out = RN_out(RN_out(y) + bias), each step one rounded operation, as vLLM adds the bias after the cast.
 
 #include "pqx_bf16_math.cuh"
-#include "atgq/atgq_guards.h"
-#include "atgq/atgq_leaf.h"
+#include "utq/utq_guards.h"
+#include "utq/utq_leaf.h"
 
 
-struct AtgqLinearParams
+struct UtqLinearParams
 {
-    AtgqLeaf leaf[kAtgqMaxLeaves];
+    UtqLeaf leaf[kUtqMaxLeaves];
     const uint16_t* x;              // [M, K] F16 or BF16
     const void* bias;               // [n_total] in the output dtype, or null
     void* out;                      // [M, n_total]
@@ -24,9 +24,9 @@ struct AtgqLinearParams
     int row_base, h16;              // first row of this launch (row-chunked MMA grids); h16: the reduce applies mode H16
 };
 
-struct AtgqColumnsParams
+struct UtqColumnsParams
 {
-    AtgqLeaf leaf;
+    UtqLeaf leaf;
     const uint16_t* x;              // [M, K]
     const int32_t* ids;             // [S] (shared) or [M, S] (per row): local output columns
     const void* bias;               // [N] in the output dtype, or null
@@ -35,7 +35,7 @@ struct AtgqColumnsParams
     int k, ids_per_row, x_bf16, out_fmt;
 };
 
-struct AtgqTilesParams
+struct UtqTilesParams
 {
     const uint32_t* trellis;        // [K / 16, N / 16, 4 * k2]
     const int32_t* ids;             // [G] output tile ids
@@ -44,17 +44,17 @@ struct AtgqTilesParams
     int tiles_k, tiles_n, k2;
 };
 
-// FP16 / BF16 bits to FP32, exact: _atgq builds without denormal flushing, so the hardware FP16 conversion (HADD2.F32 /
+// FP16 / BF16 bits to FP32, exact: _utq builds without denormal flushing, so the hardware FP16 conversion (HADD2.F32 /
 // v_cvt_f32_f16) keeps FP16 subnormals, as the decode's codeword conversion does (the portable pqx_f16_to_f32 cost about
 // 40 instructions per staged q in the GEMV loop: SASS of f9ex1fBxcWB)
-__device__ __forceinline__ float atgq_h2f(uint16_t v, int bf16) { return bf16 ? pqx_bf16_to_f32(v) : __half2float(__ushort_as_half(v)); }
+__device__ __forceinline__ float utq_h2f(uint16_t v, int bf16) { return bf16 ? pqx_bf16_to_f32(v) : __half2float(__ushort_as_half(v)); }
 
 // The pick of leaf li of p with constant indices (no dynamic index into the parameter space; no private copy)
-__device__ __forceinline__ AtgqLeaf atgq_pick_leaf(const AtgqLinearParams& p, int li)
+__device__ __forceinline__ UtqLeaf utq_pick_leaf(const UtqLinearParams& p, int li)
 {
-    AtgqLeaf l = p.leaf[0];
+    UtqLeaf l = p.leaf[0];
     #pragma unroll
-    for (int i = 1; i < kAtgqMaxLeaves; ++i)
+    for (int i = 1; i < kUtqMaxLeaves; ++i)
     {
         const bool s = i == li;
         l.trellis = s ? p.leaf[i].trellis : l.trellis;
@@ -71,21 +71,21 @@ __device__ __forceinline__ AtgqLeaf atgq_pick_leaf(const AtgqLinearParams& p, in
 }
 
 // The leaf of 64-column group g
-__device__ __forceinline__ int atgq_leaf_of_group(const AtgqLinearParams& p, int g)
+__device__ __forceinline__ int utq_leaf_of_group(const UtqLinearParams& p, int g)
 {
     int li = 0;
     #pragma unroll
-    for (int i = 1; i < kAtgqMaxLeaves; ++i)
+    for (int i = 1; i < kUtqMaxLeaves; ++i)
         li = (i < p.num_leaves && g >= p.leaf[i].group_begin) ? i : li;
     return li;
 }
 
 // The leaf of output column col
-__device__ __forceinline__ int atgq_leaf_of_col(const AtgqLinearParams& p, int col)
+__device__ __forceinline__ int utq_leaf_of_col(const UtqLinearParams& p, int col)
 {
     int li = 0;
     #pragma unroll
-    for (int i = 1; i < kAtgqMaxLeaves; ++i)
+    for (int i = 1; i < kUtqMaxLeaves; ++i)
         li = (i < p.num_leaves && col >= p.leaf[i].col_offset) ? i : li;
     return li;
 }
@@ -93,7 +93,7 @@ __device__ __forceinline__ int atgq_leaf_of_col(const AtgqLinearParams& p, int c
 // RNE of an FP64 value to a binary format with P fraction bits and exponent bias BIAS (FP16: 10, 15; BF16: 7, 127),
 // in integer operations: one rounding, subnormals kept, overflow to infinity, a NaN made quiet
 template <int P, int BIAS>
-__device__ __forceinline__ uint16_t atgq_d2n(double x)
+__device__ __forceinline__ uint16_t utq_d2n(double x)
 {
     constexpr int EB = 15 - P;                                       // exponent bits
     constexpr uint32_t EMAX = (1u << EB) - 1u;
@@ -123,44 +123,44 @@ __device__ __forceinline__ uint16_t atgq_d2n(double x)
 }
 
 // Negative infinity in the output format (an invalid column id)
-__device__ __forceinline__ void atgq_store_ninf(void* out, int64_t i, int fmt)
+__device__ __forceinline__ void utq_store_ninf(void* out, int64_t i, int fmt)
 {
-    if (fmt == kAtgqOutF32) static_cast<uint32_t*>(out)[i] = 0xFF800000u;
-    else static_cast<uint16_t*>(out)[i] = fmt == kAtgqOutBF16 ? 0xFF80u : 0xFC00u;
+    if (fmt == kUtqOutF32) static_cast<uint32_t*>(out)[i] = 0xFF800000u;
+    else static_cast<uint16_t*>(out)[i] = fmt == kUtqOutBF16 ? 0xFF80u : 0xFC00u;
 }
 
 // y (FP32) to the output format, then the bias rule; bias == null: no bias
-__device__ __forceinline__ void atgq_store_f32(void* out, int64_t i, float y, const void* bias, int64_t bi, int fmt)
+__device__ __forceinline__ void utq_store_f32(void* out, int64_t i, float y, const void* bias, int64_t bi, int fmt)
 {
-    if (fmt == kAtgqOutF32)
+    if (fmt == kUtqOutF32)
     {
         static_cast<float*>(out)[i] = bias ? pqx_bf16_fadd(y, static_cast<const float*>(bias)[bi]) : y;
         return;
     }
-    const bool bf = fmt == kAtgqOutBF16;
+    const bool bf = fmt == kUtqOutBF16;
     uint16_t v = bf ? pqx_f32_to_bf16(y) : pqx_f32_to_f16(y);
     if (bias)
     {
-        const float s = pqx_bf16_fadd(atgq_h2f(v, bf), atgq_h2f(static_cast<const uint16_t*>(bias)[bi], bf));
+        const float s = pqx_bf16_fadd(utq_h2f(v, bf), utq_h2f(static_cast<const uint16_t*>(bias)[bi], bf));
         v = bf ? pqx_f32_to_bf16(s) : pqx_f32_to_f16(s);
     }
     static_cast<uint16_t*>(out)[i] = v;
 }
 
 // y (exact FP64 value) to the output format with one rounding, then the bias rule
-__device__ __forceinline__ void atgq_store_f64(void* out, int64_t i, double y, const void* bias, int64_t bi, int fmt)
+__device__ __forceinline__ void utq_store_f64(void* out, int64_t i, double y, const void* bias, int64_t bi, int fmt)
 {
-    if (fmt == kAtgqOutF32)
+    if (fmt == kUtqOutF32)
     {
         const float v = pqx_d2f_rn(y);
         static_cast<float*>(out)[i] = bias ? pqx_bf16_fadd(v, static_cast<const float*>(bias)[bi]) : v;
         return;
     }
-    const bool bf = fmt == kAtgqOutBF16;
-    uint16_t v = bf ? atgq_d2n<7, 127>(y) : atgq_d2n<10, 15>(y);
+    const bool bf = fmt == kUtqOutBF16;
+    uint16_t v = bf ? utq_d2n<7, 127>(y) : utq_d2n<10, 15>(y);
     if (bias)
     {
-        const float s = pqx_bf16_fadd(atgq_h2f(v, bf), atgq_h2f(static_cast<const uint16_t*>(bias)[bi], bf));
+        const float s = pqx_bf16_fadd(utq_h2f(v, bf), utq_h2f(static_cast<const uint16_t*>(bias)[bi], bf));
         v = bf ? pqx_f32_to_bf16(s) : pqx_f32_to_f16(s);
     }
     static_cast<uint16_t*>(out)[i] = v;

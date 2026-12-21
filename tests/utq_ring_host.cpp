@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-// V2 (host build): every 16-bit window value s at every ring position p of every ATGQ rate, through the shared
+// V2 (host build): every 16-bit window value s at every ring position p of every UTQ rate, through the shared
 // extractor of csrc/trellis_ring.cuh (class A for k2 <= 13, class B for 14 and 16) and the pair extractor.
-// Build: g++ -O2 -std=c++17 -DPQX_COMPAT_HOST_TEST -I csrc tests/atgq_ring_host.cpp
+// Build: g++ -O2 -std=c++17 -DPQX_COMPAT_HOST_TEST -I csrc tests/utq_ring_host.cpp
 #include <cstdio>
 #include <cstdint>
 #include <random>
@@ -78,6 +78,6 @@ int main()
     fail += run_rate<7>(rng, checked);  fail += run_rate<8>(rng, checked);  fail += run_rate<9>(rng, checked);
     fail += run_rate<10>(rng, checked); fail += run_rate<11>(rng, checked); fail += run_rate<12>(rng, checked);
     fail += run_rate<13>(rng, checked); fail += run_rate<14>(rng, checked); fail += run_rate<16>(rng, checked);
-    std::printf("ATGQ_RING_HOST rates=12 windows_checked=%ld fail=%ld\n", checked, fail);
+    std::printf("UTQ_RING_HOST rates=12 windows_checked=%ld fail=%ld\n", checked, fail);
     return fail == 0 ? 0 : 1;
 }

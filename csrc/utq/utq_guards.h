@@ -1,0 +1,196 @@
+#pragma once
+
+// SPDX-License-Identifier: MIT
+// Torch-free host rules of the UTQ plans (csrc/utq/utq_host.cu): rates, shapes, the route threshold, the split-K
+// choice and the one checked workspace and launch layout that both workspace_bytes() and run_into() use. Every size is
+// computed in int64 and checked before any narrowing; a call that does not fit is refused before its first launch.
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include "pqx_gemv_bf16_epilogue.cuh"   // PqxEpiSpan, pqx_epi_span, pqx_epi_check_spans
+
+constexpr int64_t kUtq1AbiVersion = 1;
+constexpr int kUtqMaxLeaves = 4;
+constexpr int kUtqMGemv = 8;                       // rows served by the F32 GEMV (r1, r2, r4, r8); more rows use H16 MMA
+constexpr int kUtqGroupCols = 64;                  // output columns of one GEMV or MMA block (4 tiles)
+constexpr int kUtqMaxSplit = 64;                   // split-K slices of one call
+constexpr int kUtqSliceTilesGemv = 32;             // k tiles per GEMV slice at least (4 per warp; measured, see below)
+constexpr int kUtqSliceTilesSat = 256;            // k tiles per slice on a saturated grid, both routes (2 or more blocks per SM)
+constexpr int kUtqSliceTilesMma = 8;               // k tiles per MMA slice at least (two k steps of 64)
+constexpr int64_t kUtqWorkAlign = 256;
+constexpr int64_t kUtqI32Max = std::numeric_limits<int32_t>::max();
+// Blocks of one 1-D launch: grid x block threads stay below 2^32 (the HIP limit; CUDA allows more); grid-stride kernels
+// cover the rest of their range
+constexpr int64_t kUtqGrid1D = (int64_t(1) << 24) - 1;
+static inline int64_t utq_grid1d(int64_t blocks) { return blocks < kUtqGrid1D ? blocks : kUtqGrid1D; }
+constexpr int64_t kUtqGridY = 65535;               // CUDA and HIP grid.y and grid.z limit
+enum UtqOutFmt : int { kUtqOutF16 = 0, kUtqOutBF16 = 1, kUtqOutF32 = 2 };
+enum UtqTarget : int { kUtqTargetNone = 0, kUtqTargetSm121a = 1, kUtqTargetGfx1201 = 2 };
+
+// k2 = 2 * bits: 4..14 and 16 (2 to 8 bits; 7.5 is not a rate)
+static inline bool utq_valid_k2(int64_t k2) { return k2 >= 4 && k2 <= 16 && k2 != 15; }
+
+static inline int64_t utq_align(int64_t b) { return (b + kUtqWorkAlign - 1) / kUtqWorkAlign * kUtqWorkAlign; }
+static inline int64_t utq_cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
+
+// Row element offset inside the MMA FP16 operand buffer [num_su, M, K]: widen before multiplying so r * K cannot wrap
+// signed int32 (e.g. M = 9, K = 268,435,456, r = 8 -> 2^31 halves).
+#if defined(__CUDACC__) || defined(__HIP__) || defined(__HIPCC__)
+__host__ __device__ __forceinline__
+#else
+static inline
+#endif
+int64_t utq_a16_row_offset(int r, int k)
+{
+    return static_cast<int64_t>(r) * k;
+}
+
+struct UtqShape
+{
+    int64_t K = 0, n[kUtqMaxLeaves] = {}, k2[kUtqMaxLeaves] = {};
+    int num_leaves = 0, num_su = 1;
+};
+
+// One plan's shapes: 1..4 leaves, K and every N positive multiples of 16, valid rates; words, columns, groups in int32
+static inline const char* utq_check_shape(const UtqShape& s)
+{
+    if (s.num_leaves < 1 || s.num_leaves > kUtqMaxLeaves) return "give 1 to 4 leaves";
+    if (s.K <= 0 || s.K % 16 != 0 || s.K > kUtqI32Max - 15) return "K must be a positive multiple of 16 that fits int32";
+    if (s.num_su < 1 || s.num_su > s.num_leaves) return "num_su must be in [1, num_leaves]";
+    int64_t total = 0;
+    for (int i = 0; i < s.num_leaves; ++i)
+    {
+        if (!utq_valid_k2(s.k2[i])) return "k2 must be in 4..14 or 16 (2 to 8 bits; 7.5 is not a rate)";
+        if (s.n[i] <= 0 || s.n[i] % 16 != 0 || s.n[i] > kUtqI32Max - 15) return "every N must be a positive multiple of 16";
+        if (s.K / 16 > kUtqI32Max / (s.n[i] / 16) / (4 * s.k2[i])) return "a trellis word count must fit int32";
+        total += s.n[i];
+    }
+    if (total > kUtqI32Max - kUtqGroupCols) return "the sum of N must fit int32";
+    int64_t groups = 0;
+    for (int i = 0; i < s.num_leaves; ++i) groups += (s.n[i] + kUtqGroupCols - 1) / kUtqGroupCols;
+    return groups > kUtqGrid1D ? "the 64-column groups of N exceed one launch" : nullptr;
+}
+
+static inline int64_t utq_groups(const UtqShape& s)
+{
+    int64_t g = 0;
+    for (int i = 0; i < s.num_leaves; ++i) g += utq_cdiv(s.n[i], kUtqGroupCols);
+    return g;
+}
+
+static inline int64_t utq_total_n(const UtqShape& s)
+{
+    int64_t t = 0;
+    for (int i = 0; i < s.num_leaves; ++i) t += s.n[i];
+    return t;
+}
+
+// Concurrent blocks of each route on the device: SMs (CUs) times the occupancy of the kernel, queried by the plan
+struct UtqSlots
+{
+    int64_t gemv[4] = {1, 1, 1, 1};                 // r1, r2, r4, r8
+    int64_t mma[3] = {1, 1, 1};                     // BM 16, 64, 128
+    int64_t sms = 1;                                // SMs (CUs) of the device
+};
+
+static inline UtqSlots utq_slots_uniform(int64_t sms, int64_t per_sm)
+{
+    UtqSlots s;
+    for (int64_t& v : s.gemv) v = sms * per_sm;
+    for (int64_t& v : s.mma) v = sms * per_sm;
+    s.sms = sms;
+    return s;
+}
+
+// Split-K slices of a pass of `blocks` blocks over `slots` concurrent blocks. None at two or more waves. A saturated grid
+// (two or more blocks per SM) splits only a deep K, in slices of kUtqSliceTilesSat: split into short slices, 2560x9728
+// (152 groups, 160 k tiles) ran 0.69 to 0.79x in the MMA route (A/B f9bF1DdXScX) and 0.87x in the GEMV route (A/B
+// f9bm4dD4q4T), while the 70B down projection (128 groups over 1,792 k tiles: two waves of 96 slots, the second one third
+// full) ran 1.19x faster split in 3 (GEMV, M = 1, b17 against b23 receipts). Below, the
+// count with the fewest waves per unit of work, ceil(blocks * ks / slots) / ks (the smallest of equal ones), so an
+// underfilled grid fills the device and a wave tail is not left a quarter full. Each slice keeps at least `slice_tiles`
+// k tiles; at most kUtqMaxSplit slices. No byte floor (an underfilled narrow projection splits). GEMV slices of 8 to 13
+// k tiles ran 5 to 30 % slower than 1 or 2 slices on gfx1201, slices of 43 or more 8 to 32 % faster (A/B f9bF1DdXScX):
+// a GEMV slice keeps 32 k tiles.
+static inline int utq_choose_split(int64_t blocks, int64_t tiles_k, int64_t slots, int64_t slice_tiles)
+{
+    if (blocks <= 0 || slots <= 0 || blocks >= 2 * slots) return 1;
+    int64_t cap = tiles_k / slice_tiles;
+    cap = cap < kUtqMaxSplit ? cap : kUtqMaxSplit;
+    int64_t best = 1, best_w = utq_cdiv(blocks, slots);
+    for (int64_t ks = 2; ks <= cap; ++ks)
+    {
+        const int64_t w = utq_cdiv(blocks * ks, slots);
+        if (w * best < best_w * ks) { best = ks; best_w = w; }       // strictly fewer waves per unit of work
+    }
+    return static_cast<int>(best);
+}
+
+// The route, grid and workspace of one call with M rows. Workspace: [row exponents | FP32 partials], 256 B parts.
+struct UtqLayout
+{
+    int rows = 0;                   // GEMV rows per block (1, 2, 4, 8), or 0 for the MMA route
+    int bm = 0;                     // MMA rows per block (16, 64, 128)
+    int ksplit = 1;
+    int64_t row_blocks = 0, row_exp = 0, a16 = 0, partials = 0, total = 0;   // byte offsets and the total
+};
+
+static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlots& slots, UtqLayout& l)
+{
+    l = UtqLayout{};
+    if (M < 0 || M > kUtqI32Max) return "M must be in [0, 2^31)";
+    if (M == 0) return nullptr;
+    const int64_t groups = utq_groups(s), n_total = utq_total_n(s), tiles_k = s.K / 16;
+    if (M <= kUtqMGemv)
+    {
+        l.rows = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : 8;
+        l.row_blocks = 1;
+        l.ksplit = utq_choose_split(groups, tiles_k, slots.gemv[l.rows == 1 ? 0 : l.rows == 2 ? 1 : l.rows == 4 ? 2 : 3],
+                                     groups >= 2 * slots.sms ? kUtqSliceTilesSat : kUtqSliceTilesGemv);
+    }
+    else
+    {
+        if (s.num_su * M > kUtqI32Max) return "num_su * M must fit int32 (row exponent blocks)";
+        l.bm = M <= 16 ? 16 : M <= 256 ? 64 : 128;
+        l.row_blocks = utq_cdiv(M, l.bm);
+        if (groups > kUtqI32Max / l.row_blocks) return "the MMA grid does not fit int32 blocks";
+        const int64_t blocks = groups * l.row_blocks;
+        l.ksplit = utq_choose_split(blocks, tiles_k, slots.mma[l.bm == 16 ? 0 : l.bm == 64 ? 1 : 2],
+                                     blocks >= 2 * slots.sms ? kUtqSliceTilesSat : kUtqSliceTilesMma);
+        l.row_exp = 0;
+        l.total = utq_align(s.num_su * M * 4);                     // int32 exponent of each (distinct su, row)
+        if (M > std::numeric_limits<int64_t>::max() / 4 / s.num_su / s.K) return "the FP16 operands do not fit int64 bytes";
+        l.a16 = l.total;
+        l.total += utq_align(s.num_su * M * s.K * 2);              // FP16 operands of each (distinct su, row)
+    }
+    if (l.ksplit > 1)
+    {
+        if (M * n_total > std::numeric_limits<int64_t>::max() / 4 / l.ksplit) return "the split-K partials do not fit int64";
+        l.partials = l.total;
+        l.total += utq_align(static_cast<int64_t>(l.ksplit) * M * n_total * 4);
+    }
+    if (M * n_total > kUtqI32Max * static_cast<int64_t>(256)) return "M * N is too large for the reduce launch";
+    return nullptr;
+}
+
+// Worst case over every M <= rows (monotone in rows): every M up to the point where no larger M splits, then M = rows
+static inline int64_t utq_workspace_bytes(const UtqShape& s, int64_t rows, const UtqSlots& slots, const char** why)
+{
+    int64_t best = 0;
+    UtqLayout l;
+    *why = nullptr;
+    const int64_t most = slots.mma[2] > slots.mma[1] ? slots.mma[2] : slots.mma[1];
+    const int64_t stop = 256 + 128 * (utq_cdiv(2 * most, utq_groups(s)) + 1);   // beyond: BM 128, ksplit 1, grows with M
+    for (int64_t M = 1; M <= rows && M <= stop; ++M)
+    {
+        if ((*why = utq_layout(s, M, slots, l)) != nullptr) return -1;
+        best = l.total > best ? l.total : best;
+    }
+    if (rows > stop)
+    {
+        if ((*why = utq_layout(s, rows, slots, l)) != nullptr) return -1;
+        best = l.total > best ? l.total : best;
+    }
+    return best;
+}
