@@ -353,6 +353,14 @@ static void utq_blas_gemm_tn(int device, cudaStream_t st, void* blas_ws, size_t 
 }
 #endif
 
+#define PQX_UTQ_STR_IMPL(x) #x
+#define PQX_UTQ_STR(x) PQX_UTQ_STR_IMPL(x)
+#ifdef PQX_UTQ_CUBIN_LIST
+static constexpr const char* kUtqCompiledCubins = PQX_UTQ_STR(PQX_UTQ_CUBIN_LIST);
+#else
+static constexpr const char* kUtqCompiledCubins = "";
+#endif
+
 int utq_is_hip() { return PQX_HIP; }
 
 std::string utq1_target(int64_t device)
@@ -376,7 +384,7 @@ std::string utq1_target(int64_t device)
 #if PQX_HIP
     return std::string(prop.gcnArchName).rfind("gfx1201", 0) == 0 ? "gfx1201" : "";
 #else
-    return utq_cuda_target_name(prop.major, prop.minor, fa.binaryVersion);
+    return utq_cuda_target_name(prop.major, prop.minor, fa.binaryVersion, kUtqCompiledCubins);
 #endif
 }
 

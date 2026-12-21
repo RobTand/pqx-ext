@@ -45,23 +45,41 @@ enum UtqTarget : int
     kUtqTargetSm120 = 7,
 };
 
+static inline bool utq_csv_contains(const char* csv, const char* token)
+{
+    if (!csv || !token || !token[0]) return false;
+    const size_t n = std::strlen(token);
+    const char* p = csv;
+    while (*p)
+    {
+        const char* q = p;
+        while (*q && *q != ':' && *q != ',' && *q != ';') ++q;
+        if (static_cast<size_t>(q - p) == n && std::memcmp(p, token, n) == 0) return true;
+        p = *q ? q + 1 : q;
+    }
+    return false;
+}
+
 // Fail-closed CUDA target recognition: requires exact native cubin match (binary_version == major * 10 + minor)
-// for a supported sm_80+ architecture (cp.async.cg + m16n8k16 MMA).
-static inline const char* utq_cuda_target_name(int major, int minor, int binary_version)
+// AND exact compiled cubin inventory membership (distinguishing e.g. sm_121a vs plain sm_121, and rejecting PTX-JIT
+// fallback where the runtime reports binaryVersion == device CC without a compiled native cubin).
+static inline const char* utq_cuda_target_name(int major, int minor, int binary_version, const char* compiled_cubins)
 {
     if (major < 0 || minor < 0 || minor > 9) return "";
     const int cc = major * 10 + minor;
     if (binary_version != cc) return "";
+    const char* name = "";
     switch (cc)
     {
-        case 80:  return "sm_80";
-        case 86:  return "sm_86";
-        case 89:  return "sm_89";
-        case 90:  return "sm_90";
-        case 120: return "sm_120";
-        case 121: return "sm_121a";
+        case 80:  name = "sm_80";   break;
+        case 86:  name = "sm_86";   break;
+        case 89:  name = "sm_89";   break;
+        case 90:  name = "sm_90";   break;
+        case 120: name = "sm_120";  break;
+        case 121: name = "sm_121a"; break;
         default:  return "";
     }
+    return utq_csv_contains(compiled_cubins, name) ? name : "";
 }
 
 static inline int utq_target_code(const char* t)

@@ -328,11 +328,23 @@ def extensions(modules: list):
         reglvl = ["-Xptxas=--register-usage-level=10"] if v >= (12, 2) else []
         optb = dev + hidden + reglvl
         optb += ["-DOPTB_L2_EVICT_FIRST=1"] if os.environ.get("OPTB_L2_EVICT_FIRST") == "1" else []
+        # Record exact native cubin tokens (excluding any +PTX token and preserving 'a'/'f' suffixes) for utq1_target().
+        # Macro name intentionally avoids the substring "arch" so torch's _get_cuda_arch_flags() is unaffected.
+        utq_cubin_toks = []
+        for raw_tok in re.split(r"[;,\s]+", os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()):
+            if not raw_tok or raw_tok.endswith("+PTX"):
+                continue
+            if re.fullmatch(r"\d+\.\d+[af]?", raw_tok):
+                sm_tok = "sm_" + raw_tok.replace(".", "")
+                if sm_tok not in utq_cubin_toks:
+                    utq_cubin_toks.append(sm_tok)
+        # Use ':' delimiter: nvcc splits comma-separated -D arguments into multiple macro definitions.
+        utq_cubin_def = [f"-DPQX_UTQ_CUBIN_LIST={':'.join(utq_cubin_toks)}"] if utq_cubin_toks else []
         args = {"C": {"cxx": ["-O3"] + fmap, "nvcc": dev},
                 "optionb": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": optb},
                 "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl},
-                "utq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,     # IEEE: no fast math, no FTZ
-                         "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + reglvl + ["-DPQX_NO_VENDOR"]},
+                "utq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + utq_cubin_def + fmap,     # IEEE: no fast math, no FTZ
+                         "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + reglvl + ["-DPQX_NO_VENDOR"] + utq_cubin_def},
                 "utq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,
                                 "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"]}}
         srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}
