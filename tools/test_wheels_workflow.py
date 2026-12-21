@@ -303,10 +303,14 @@ def test_sha256sums_locale():
 
 
 def test_gates_and_audits():
-    """The tree, workflow, ptxas and wheel gates stay in every build job, the tree audit before the build."""
-    gate = (ROOT / "tools/ptxas_gate.py").read_text(encoding="utf-8")
-    xr = int(re.search(r"^EXPECTED_ENTRY_COUNT = (\d+)$", gate, re.M).group(1))
-    bad = []
+    """The tree, workflow, gate and wheel audits stay in every build job, the tree audit before the build. Each job gates
+    its modules by the exact rosters of tools/kernel_rosters.json, hashes every gated .so into gated_so.sha256 for the
+    wheel audit and requires every gate report: CUDA ptxas gates of all four kernel modules, ROCm HIP gates of the two
+    ATGQ modules on gfx1201."""
+    rosters = json.loads((ROOT / "tools/kernel_rosters.json").read_text(encoding="utf-8"))
+    want = {"cuda": ("ptxas_gate.py", ["optionb", "ext_rates", "atgq", "atgq_encode"], "_gate.json"),
+            "rocm": ("hip_resource_gate.py", ["atgq", "atgq_encode"], "_hip_gate.json")}
+    bad, kinds = [], []
     for j, job in build_jobs().items():
         rs = [s.get("run", "") for s in steps(job)]
         build = next(i for i, r in enumerate(rs) if BUILD.search(r))
@@ -315,13 +319,22 @@ def test_gates_and_audits():
             bad.append(f"{j}: no tree and workflow audit before the build")
         if "tools/test_wheels_workflow.py" not in pre:
             bad.append(f"{j}: tools/test_wheels_workflow.py does not run before the build")
-        if not re.search(r"tools/audit_repo\.py --wheel", post):
-            bad.append(f"{j}: the wheel is not audited")
-        if "nvidia/cuda" in (job.get("env") or {}).get("IMAGE", ""):
-            optb = re.search(r"ptxas_gate\.py [^\n]*optionb[^\n]*--expected-kernels (\d+) --entry-token optb_", post)
-            ext = re.search(r"ptxas_gate\.py [^\n]*ext_rates[^\n]*--expected-kernels (\d+)", post)
-            if not optb or int(optb.group(1)) != 14 or not ext or int(ext.group(1)) != xr or "--gated-so" not in post:
-                bad.append(f"{j}: ptxas gates of _optionb (14 kernels) and _ext_rates ({xr} kernels) or --gated-so missing")
+        kind = "cuda" if "nvidia/cuda" in (job.get("env") or {}).get("IMAGE", "") else "rocm"
+        kinds.append(kind)
+        tool, mods, suffix = want[kind]
+        loop = re.search(r"for m in ([a-z_ ]+); do[^\n]*\n\s*so=\$\(one build/lib\*/pqx_ext/_\$\{m\}\.\*so\)\n\s*python -I -B "
+                         rf"tools/{re.escape(tool)} [^\n]*--roster \"\$m\"[^\n]*--out \"/out/dist/\$\{{m\}}{re.escape(suffix)}\"\n"
+                         r"\s*sha256sum \"\$so\" >> /out/gated_so\.sha256\n\s*done", post)
+        if not loop or loop.group(1).split() != mods or not all(m in rosters for m in mods):
+            bad.append(f"{j}: no {tool} roster loop over {mods} that hashes each gated .so")
+        if kind == "rocm" and not re.search(r"hip_resource_gate\.py [^\n]*--expected-arch gfx1201 ", post):
+            bad.append(f"{j}: the HIP gate does not cover gfx1201")
+        if not re.search(r"tools/audit_repo\.py --wheel \"\$wheel\" --gated-so /out/gated_so\.sha256", post):
+            bad.append(f"{j}: the wheel is not audited against the gated .so digests")
+        need = re.search(r"for f in ([^;\n]+); do\s+test -s \"\$DIST_DIR/\$f\"", post)
+        if not need or set(need.group(1).split()) != {f"{m}{suffix}" for m in mods} | {"gated_so.sha256"}:
+            bad.append(f"{j}: the job does not require every gate report and gated_so.sha256")
+    assert sorted(set(kinds)) == ["cuda", "rocm"], kinds
     assert not bad, bad
 
 

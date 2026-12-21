@@ -123,20 +123,13 @@ jobs:
           done
           shopt -s nullglob
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
-          optb=$(one build/lib*/pqx_ext/_optionb*.so)
-          xr=$(one build/lib*/pqx_ext/_ext_rates*.so)
-          atgq=$(one build/lib*/pqx_ext/_atgq.*so)
-          atgq_enc=$(one build/lib*/pqx_ext/_atgq_encode*.so)
-          python -I -B tools/ptxas_gate.py --ptxas-log /out/optionb_ptxas.log --so "$optb" \
-            --expected-kernels 14 --entry-token optb_ --expected-arch "$ARCH_LIST" --out /out/dist/optionb_gate.json
-          python -I -B tools/ptxas_gate.py --ptxas-log /out/ext_rates_ptxas.log --so "$xr" \
-            --expected-kernels 17 --expected-arch "$ARCH_LIST" --out /out/dist/ext_rates_gate.json
-          python -I -B tools/ptxas_gate.py --ptxas-log /out/atgq_ptxas.log --so "$atgq" \
-            --expected-kernels 15 --entry-token atgq_ --expected-arch "$ARCH_LIST" --out /out/dist/atgq_gate.json
-          python -I -B tools/ptxas_gate.py --ptxas-log /out/atgq_encode_ptxas.log --so "$atgq_enc" \
-            --expected-kernels 14 --entry-token atgq_viterbi_ --entry-token atgq_pack --expected-arch "$ARCH_LIST" \
-            --out /out/dist/atgq_encode_gate.json
-          sha256sum "$optb" "$xr" > /out/gated_so.sha256
+          : > /out/gated_so.sha256
+          for m in optionb ext_rates atgq atgq_encode; do       # the exact rosters of tools/kernel_rosters.json
+            so=$(one build/lib*/pqx_ext/_${m}.*so)
+            python -I -B tools/ptxas_gate.py --ptxas-log "/out/${m}_ptxas.log" --so "$so" --roster "$m" \
+              --expected-arch "$ARCH_LIST" --out "/out/dist/${m}_gate.json"
+            sha256sum "$so" >> /out/gated_so.sha256
+          done
           python setup.py build_py
           python setup.py bdist_wheel --skip-build -d /out/dist
           wheel=$(one /out/dist/pqx_ext-*.whl)
@@ -147,7 +140,9 @@ jobs:
           shopt -s nullglob
           wheels=("$DIST_DIR"/pqx_ext-*.whl)
           (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
-          for f in optionb_gate.json ext_rates_gate.json gated_so.sha256; do test -s "$DIST_DIR/$f"; done
+          for f in optionb_gate.json ext_rates_gate.json atgq_gate.json atgq_encode_gate.json gated_so.sha256; do
+            test -s "$DIST_DIR/$f"
+          done
           (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -238,16 +233,30 @@ jobs:
           python -m pip install --no-cache-dir "setuptools>=77" wheel ninja
           python -c 'import torch; print("torch", torch.__version__)'
           export MAX_JOBS="$(nproc)"
-          python setup.py bdist_wheel -d /out/dist
+          for m in C optionb ext_rates atgq atgq_encode; do
+            PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
+            rm -rf build/temp*
+          done
           shopt -s nullglob
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
+          : > /out/gated_so.sha256
+          for m in atgq atgq_encode; do       # ATGQ code objects target gfx1201 only (setup.py), whatever the arch list
+            so=$(one build/lib*/pqx_ext/_${m}.*so)
+            python -I -B tools/hip_resource_gate.py --so "$so" --build-log "/out/${m}_build.log" --roster "$m" \
+              --expected-arch gfx1201 --out "/out/dist/${m}_hip_gate.json"
+            sha256sum "$so" >> /out/gated_so.sha256
+          done
+          python setup.py build_py
+          python setup.py bdist_wheel --skip-build -d /out/dist
           wheel=$(one /out/dist/pqx_ext-*.whl)
-          python -I -B tools/audit_repo.py --wheel "$wheel"
+          python -I -B tools/audit_repo.py --wheel "$wheel" --gated-so /out/gated_so.sha256
+          cp /out/gated_so.sha256 /out/dist/
           cd /out/dist && export LC_ALL=C && sha256sum -- * > SHA256SUMS
           EOF
           shopt -s nullglob
           wheels=("$DIST_DIR"/pqx_ext-*.whl)
           (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
+          for f in atgq_hip_gate.json atgq_encode_hip_gate.json gated_so.sha256; do test -s "$DIST_DIR/$f"; done
           (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

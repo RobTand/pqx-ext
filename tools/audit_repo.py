@@ -6,7 +6,8 @@ Run from anywhere with `python -I -B tools/audit_repo.py [options]`:
   --check-workflows             pinned actions, minimal permissions, no expression inside a run: script
   --check-k-guard               compile and run the reconstruct_slice K guard of csrc/bindings.cpp (needs g++)
   --sdist PATH                  audit the sdist members against the tree
-  --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the gated _optionb/_ext_rates .so files)
+  --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the gated .so files: _atgq and _atgq_encode
+                                always, _optionb and _ext_rates with both or neither)
 Exit 0 when every check passes, 1 when one fails."""
 import argparse
 import ast
@@ -805,7 +806,8 @@ def check_wheel(path: str, gated_so: str | None):
         want |= {f"{info}/licenses/{n}" for n in LICENSE_FILES}
         missing, extra = sorted(want - set(data)), sorted(set(data) - want)
         assert not missing and not extra, f"missing={missing} stray={extra}"
-        assert data["pqx_ext/__init__.py"] == (ROOT / "pqx_ext/__init__.py").read_bytes(), "pqx_ext/__init__.py differs from the tree"
+        for py in ("pqx_ext/__init__.py", "pqx_ext/encode.py"):
+            assert data[py] == (ROOT / py).read_bytes(), f"{py} differs from the tree"
         differ = [n for n in LICENSE_FILES if data[f"{info}/licenses/{n}"] != (ROOT / n).read_bytes()]
         assert not differ, f"license files differ: {differ}"
         meta = _license_metadata(data[f"{info}/METADATA"], "METADATA")
@@ -815,7 +817,9 @@ def check_wheel(path: str, gated_so: str | None):
         if gated_so:
             lines = [ln.split(None, 1) for ln in Path(gated_so).read_text().splitlines() if ln.strip()]
             gated = {PurePosixPath(p.strip().lstrip("*")).name: h for h, p in lines}
-            assert {m for m in ("optionb", "ext_rates") if any(n.startswith(f"_{m}.") for n in gated)} == {"optionb", "ext_rates"}, gated
+            mods = sorted(m for m in so if any(re.fullmatch(rf"_{m}\.[^/]*\.so", n) for n in gated))
+            assert len(gated) == len(lines) == len(mods), f"gated .so lines {sorted(gated)} name no module once each"
+            assert mods in (["atgq", "atgq_encode"], ["atgq", "atgq_encode", "ext_rates", "optionb"]), mods
             for name, h in gated.items():
                 member = f"pqx_ext/{name}"
                 assert member in data and sha(data[member]) == h, f"gated .so {name} differs from the wheel"

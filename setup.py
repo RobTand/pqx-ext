@@ -296,7 +296,9 @@ def extensions(modules: list):
         atgq = lambda m: m.startswith("atgq")
         # No FP32 denormal flush in either ATGQ module: a BF16-scaled FP32 product can be subnormal and still be
         # restored by sv (R1 P0-1); the encoder also needs no contraction.
-        own_of = lambda m: own + (["-ffp-contract=off"] if m == "atgq_encode" else [])
+        # The ATGQ code objects target gfx1201 alone (the serving target; an explicit --offload-arch also keeps
+        # cpp_extension from adding the wheel's arch list), so the HIP resource gate covers every shipped kernel.
+        own_of = lambda m: own + ["--offload-arch=gfx1201"] + (["-ffp-contract=off"] if m == "atgq_encode" else [])
         built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]],
                         include_dirs=[str(base / "csrc")] if atgq(m) else inc.copy(),
                         extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if atgq(m) else force + fmap),
