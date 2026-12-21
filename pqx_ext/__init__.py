@@ -9,7 +9,7 @@ import torch
 
 from . import _C, _atgq, _ext_rates, _optionb
 
-__version__ = "0.2.0"
+__version__ = "0.3.0.dev0"
 
 for _m in (_C, _optionb, _ext_rates, _atgq):
     globals().update({k: v for k, v in vars(_m).items() if not k.startswith("_") and k != "info"})

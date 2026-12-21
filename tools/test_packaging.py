@@ -149,9 +149,9 @@ def sdist_egg_info_and_version_never_import_torch():
                                 text=True, env={k: v for k, v in os.environ.items() if k not in ("CUDA_HOME", "ROCM_HOME")})
             assert cp.returncode == 0, (argv, cp.stderr[-1500:])
         (rel,) = S.hip_stage_patches()   # the sdist ships the vendored source unchanged; only ROCm staging rewrites it
-        with tarfile.open(out / "pqx_ext-0.2.0.tar.gz") as tf:
+        with tarfile.open(out / "pqx_ext-0.3.0.dev0.tar.gz") as tf:
             names = [m.name.split("/", 1)[1] for m in tf.getmembers() if m.isfile()]
-            assert tf.extractfile(f"pqx_ext-0.2.0/csrc/{rel.as_posix()}").read() == (ROOT / "csrc" / rel).read_bytes()
+            assert tf.extractfile(f"pqx_ext-0.3.0.dev0/csrc/{rel.as_posix()}").read() == (ROOT / "csrc" / rel).read_bytes()
         csrc = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "csrc").rglob("*") if p.is_file())
         assert sorted(n for n in names if n.startswith("csrc/")) == csrc, "sdist csrc/ differs from the tree"
         assert {"setup.py", "manifest.json", "pqx_ext/__init__.py", "LICENSE"} <= set(names)

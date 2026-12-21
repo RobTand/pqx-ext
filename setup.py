@@ -294,7 +294,9 @@ def extensions(modules: list):
         own = ["-O3", "-DUSE_ROCM=1", "-DPQX_NO_VENDOR", "-Rpass-analysis=kernel-resource-usage"]
         own += fmap + (["--offload-compress"] if compress else [])
         atgq = lambda m: m.startswith("atgq")
-        own_of = lambda m: own + (["-ffp-contract=off"] if m == "atgq_encode" else ["-fgpu-flush-denormals-to-zero"])
+        # No FP32 denormal flush in either ATGQ module: a BF16-scaled FP32 product can be subnormal and still be
+        # restored by sv (R1 P0-1); the encoder also needs no contraction.
+        own_of = lambda m: own + (["-ffp-contract=off"] if m == "atgq_encode" else [])
         built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]],
                         include_dirs=[str(base / "csrc")] if atgq(m) else inc.copy(),
                         extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if atgq(m) else force + fmap),
@@ -327,8 +329,8 @@ def extensions(modules: list):
         args = {"C": {"cxx": ["-O3"] + fmap, "nvcc": dev},
                 "optionb": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": optb},
                 "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl},
-                "atgq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,
-                         "nvcc": dev + hidden + reglvl + ["-DPQX_NO_VENDOR"]},
+                "atgq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,     # IEEE: no fast math, no FTZ
+                         "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + reglvl + ["-DPQX_NO_VENDOR"]},
                 "atgq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,
                                 "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"]}}
         srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}

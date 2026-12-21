@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pqx_ext"
-version = "0.2.0"
+version = "0.3.0.dev0"
 description = "Standalone EXL3 inference kernels (dense GEMM/GEMV, INT8 prefill, Hadamard, reconstruct, mul1_ring/ngram, uniform and mixed-K MoE, extended half rates) for CUDA and ROCm"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "PROVENANCE.txt", "csrc/vendor/LICENSE", "csrc/vendor/exllamav3_ext/rocm/vendor/rocm_wmma_gemm/LICENSE"]

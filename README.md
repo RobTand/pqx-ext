@@ -1,6 +1,6 @@
 # pqx-ext
 
-`pqx_ext` 0.2.0 is a standalone CUDA and ROCm native extension with EXL3 and
+`pqx_ext` 0.3.0.dev0 is a standalone CUDA and ROCm native extension with EXL3 and
 PQX inference kernels. It has no build or runtime dependency on `exllamav3`.
 The kernels it adapts from `exllamav3` are compiled from the copies in `csrc/`.
 
