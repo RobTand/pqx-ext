@@ -14,6 +14,7 @@
 // registers, one step ahead (CUDA 128 rows: two). The two k halves meet in shared memory.
 
 #include "utq/utq_gemv.cuh"
+#include "utq/utq_wmma_layout.h"
 
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ < 800
     #error "pqx_ext._utq requires CUDA sm_80 or newer (cp.async.cg and m16n8k16 MMA)"
@@ -237,14 +238,12 @@ __device__ __forceinline__ void utq_acc_pos(int lane, int j, int& r, int& c)
 {
 #if PQX_HIP
 #if defined(__GFX11__)
-    r = 2 * j + (lane >> 4);                        // gfx11 D: column lane % 16, interleaved rows 2 j + (lane / 16)
+    utq_acc_pos_arch<true, true>(lane, j, r, c);
 #else
-    r = 8 * (lane >> 4) + j;                        // gfx12 D: column lane % 16, rows 8 (lane / 16) .. + 7
+    utq_acc_pos_arch<true, false>(lane, j, r, c);
 #endif
-    c = lane & 15;
 #else
-    r = (lane >> 2) + ((j & 2) ? 8 : 0);            // m16n8k16 C of n8 half j >> 2: rows g, g + 8; columns 2 tig, + 1
-    c = 8 * (j >> 2) + 2 * (lane & 3) + (j & 1);
+    utq_acc_pos_arch<false, false>(lane, j, r, c);
 #endif
 }
 
@@ -264,13 +263,9 @@ struct UtqMmaMeta
     uint32_t m[4];
     __device__ __forceinline__ explicit UtqMmaMeta(int lane)
     {
-        const int n = lane & 15;
         #pragma unroll
         for (int j = 0; j < 4; ++j)
-        {
-            const int pi = 4 * (lane >> 4) + j;
-            m[j] = pqx_ring_pair_meta(K2, 32 * (n & 7) + 4 * (n >> 3) + 8 * (pi & 3) + 2 * (pi >> 2));
-        }
+            m[j] = pqx_ring_pair_meta(K2, utq_hip_wmma_b_stream_pos(lane, j));
     }
 };
 
@@ -393,23 +388,18 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
     // RDNA 3 / 3.5 (gfx11): each lane decodes half of K (k = 0..7 on lanes 0..15, k = 8..15 on lanes 16..31), then
     // exchanges with lane ^ 16 (same column lane & 15, warp-uniform active mask) to form the full half16 B operand.
     const pqx_v8h b8 = utq_mma_decode_b<K2>(w, mt);
-    uint32_t bh[4], b16[8];
+    uint32_t bh[4], peer[4], b16[8];
     __builtin_memcpy(bh, &b8, sizeof bh);
-    const bool hi = (lane & 16) != 0;
     #pragma unroll
-    for (int j = 0; j < 4; ++j)
-    {
-        const uint32_t o = pqx_shfl_xor(bh[j], 16);
-        b16[j] = hi ? o : bh[j];                    // k = 0..7
-        b16[j + 4] = hi ? bh[j] : o;                // k = 8..15
-    }
+    for (int j = 0; j < 4; ++j) peer[j] = pqx_shfl_xor(bh[j], 16);
+    utq_gfx11_combine_b16(lane, bh, peer, b16);
     pqx_v16h b;
     __builtin_memcpy(&b, b16, sizeof b);
     #pragma unroll
     for (int m = 0; m < MT; ++m)
     {
         // kUtqMmaLd = 72 halves (144 B): rows are 16 B aligned, not 32 B aligned. Load two 16 B aligned uint4s.
-        const uint4* ap = reinterpret_cast<const uint4*>(&abuf[16 * m + (lane & 15)][16 * ks]);
+        const uint4* ap = reinterpret_cast<const uint4*>(&abuf[utq_gfx11_a_row(m, lane)][utq_gfx11_a_col(ks)]);
         const uint4 a2[2] = { ap[0], ap[1] };
         pqx_v16h a;
         __builtin_memcpy(&a, a2, sizeof a);

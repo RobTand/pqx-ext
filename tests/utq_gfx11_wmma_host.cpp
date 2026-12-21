@@ -14,6 +14,7 @@
 #include <cstring>
 #include <vector>
 #include "trellis_ring.cuh"
+#include "utq/utq_wmma_layout.h"
 
 static int g_fails = 0;
 
@@ -98,12 +99,12 @@ static uint32_t utq_cw2_host(uint32_t s0, uint32_t s1)
     return static_cast<uint32_t>(utq_cw1_host(s0)) | (static_cast<uint32_t>(utq_cw1_host(s1)) << 16);
 }
 
-// Exact AMD RDNA 3 / 3.5 (gfx1100, gfx1151) wave32 WMMA instruction model:
+// Independent AMD RDNA 3 / 3.5 (gfx1100, gfx1151) wave32 WMMA instruction oracle derived directly from the
+// inverse AMD ISA §7.9 lane mapping (does NOT reuse production utq_acc_pos_arch):
 //   v_wmma_f32_16x16x16_f16 D, A, B, C
-// Contract (AMD RDNA3 ISA / LLVM __builtin_amdgcn_wmma_f32_16x16x16_f16_w32):
-//   - A (src0): 16x16 FP16, lane L holds row (L % 16), k = 0..15. Lanes L and L+16 MUST hold identical A vectors.
-//   - B (src1): 16x16 FP16, lane L holds col (L % 16), k = 0..15. Lanes L and L+16 MUST hold identical B vectors.
-//   - C / D:    16x16 FP32, lane L holds col (L % 16) and interleaved rows r = 2*j + (L >> 4) for j = 0..7.
+//   - A (src0): 16x16 FP16, lane L holds row (L % 16), k = 0..15; lanes L and L+16 MUST match.
+//   - B (src1): 16x16 FP16, lane L holds col (L % 16), k = 0..15; lanes L and L+16 MUST match.
+//   - C / D:    matrix entry (row, col) maps to inverse coordinates lane = col + 16 * (row & 1), j = row >> 1.
 // Returns false if the RDNA3 half-wave operand duplication invariant is violated.
 static bool sim_wmma_gfx11(const uint16_t A[32][16], const uint16_t B[32][16], float C[32][8])
 {
@@ -111,12 +112,12 @@ static bool sim_wmma_gfx11(const uint16_t A[32][16], const uint16_t B[32][16], f
         for (int k = 0; k < 16; ++k)
             if (A[i][k] != A[i + 16][k] || B[i][k] != B[i + 16][k])
                 return false;
-    for (int lane = 0; lane < 32; ++lane)
+    for (int row = 0; row < 16; ++row)
     {
-        const int col = lane & 15;
-        for (int j = 0; j < 8; ++j)
+        for (int col = 0; col < 16; ++col)
         {
-            const int row = 2 * j + (lane >> 4);
+            const int lane = col + 16 * (row & 1);
+            const int j = row >> 1;
             float sum = C[lane][j];
             for (int k = 0; k < 16; ++k)
                 sum += f16_to_f32(A[row][k]) * f16_to_f32(B[col][k]);
@@ -124,18 +125,6 @@ static bool sim_wmma_gfx11(const uint16_t A[32][16], const uint16_t B[32][16], f
         }
     }
     return true;
-}
-
-static inline void utq_acc_pos_gfx11(int lane, int j, int& r, int& c)
-{
-    r = 2 * j + (lane >> 4);
-    c = lane & 15;
-}
-
-static inline void utq_acc_pos_gfx12(int lane, int j, int& r, int& c)
-{
-    r = 8 * (lane >> 4) + j;
-    c = lane & 15;
 }
 
 // Build a deterministic valid packed trellis tile [4 * K2] words for rate K2
@@ -172,18 +161,16 @@ static void ref_decode_tile(const uint32_t* tile, float W[16][16])
     }
 }
 
-// Exact mirror of csrc/utq/utq_mma.cuh (__GFX11__) B-fragment decode + shfl_xor(16) exchange
+// Calls production utq_hip_wmma_b_stream_pos + utq_gfx11_combine_b16 from csrc/utq/utq_wmma_layout.h
 template <int K2>
 static void gfx11_decode_and_exchange_b(const uint32_t* tile, uint16_t B[32][16], bool do_shfl = true)
 {
     uint32_t bh[32][4];
     for (int lane = 0; lane < 32; ++lane)
     {
-        const int n = lane & 15;
         for (int j = 0; j < 4; ++j)
         {
-            const int pi = 4 * (lane >> 4) + j;
-            const uint32_t meta = pqx_ring_pair_meta(K2, 32 * (n & 7) + 4 * (n >> 3) + 8 * (pi & 3) + 2 * (pi >> 2));
+            const uint32_t meta = pqx_ring_pair_meta(K2, utq_hip_wmma_b_stream_pos(lane, j));
             const uint32_t u0 = tile[meta & 63u];
             const uint32_t u1 = tile[(meta >> 6) & 63u];
             uint32_t wa, wb;
@@ -193,25 +180,21 @@ static void gfx11_decode_and_exchange_b(const uint32_t* tile, uint16_t B[32][16]
     }
     for (int lane = 0; lane < 32; ++lane)
     {
-        const bool hi = (lane & 16) != 0;
-        uint32_t b16[8];
+        uint32_t peer[4], b16[8];
         for (int j = 0; j < 4; ++j)
-        {
-            const uint32_t o = do_shfl ? bh[lane ^ 16][j] : bh[lane][j];
-            b16[j] = hi ? o : bh[lane][j];
-            b16[j + 4] = hi ? bh[lane][j] : o;
-        }
+            peer[j] = do_shfl ? bh[lane ^ 16][j] : bh[lane][j];
+        utq_gfx11_combine_b16(lane, bh[lane], peer, b16);
         std::memcpy(B[lane], b16, sizeof(B[lane]));
     }
 }
 
-// Exact mirror of csrc/utq/utq_mma.cuh (__GFX11__) A load from abuf[BM][72] via two 16 B aligned uint4s
+// Calls production utq_gfx11_a_row + utq_gfx11_a_col from csrc/utq/utq_wmma_layout.h
 template <int BM>
 static bool gfx11_load_a_from_lds(const uint16_t abuf[BM][72], int m, int ks, uint16_t A[32][16])
 {
     for (int lane = 0; lane < 32; ++lane)
     {
-        const uint16_t* row_ptr = &abuf[16 * m + (lane & 15)][16 * ks];
+        const uint16_t* row_ptr = &abuf[utq_gfx11_a_row(m, lane)][utq_gfx11_a_col(ks)];
         if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) != 0u) return false;   // verify 16 B alignment!
         uint32_t a2[8];
         std::memcpy(a2, row_ptr, 32);
@@ -251,7 +234,7 @@ static void test_single_tile_and_negative_controls()
         for (int j = 0; j < 8; ++j)
         {
             int r, c;
-            utq_acc_pos_gfx11(lane, j, r, c);
+            utq_acc_pos_arch<true, true>(lane, j, r, c);
             out[r][c] = C_wave[lane][j];
         }
     float max_err = 0.0f;
@@ -266,7 +249,7 @@ static void test_single_tile_and_negative_controls()
         for (int j = 0; j < 8; ++j)
         {
             int r, c;
-            utq_acc_pos_gfx12(lane, j, r, c);
+            utq_acc_pos_arch<true, false>(lane, j, r, c);
             bad_out[r][c] = C_wave[lane][j];
         }
     float neg_err_pos = 0.0f;
@@ -283,7 +266,7 @@ static void test_single_tile_and_negative_controls()
         for (int j = 0; j < 8; ++j)
         {
             int r, c;
-            utq_acc_pos_gfx11(lane, j, r, c);
+            utq_acc_pos_arch<true, true>(lane, j, r, c);
             swap_out[r][c] = C_swap[lane][j];
         }
     float neg_err_swap = 0.0f;
@@ -370,7 +353,7 @@ static bool run_dense_block_rate()
                 for (int j = 0; j < 8; ++j)
                 {
                     int r, c;
-                    utq_acc_pos_gfx11(lane, j, r, c);
+                    utq_acc_pos_arch<true, true>(lane, j, r, c);
                     sm_red[16 * m + r][16 * wn + c] = acc[warp][lane][m][j];
                 }
     }
@@ -383,7 +366,7 @@ static bool run_dense_block_rate()
                 for (int j = 0; j < 8; ++j)
                 {
                     int r, c;
-                    utq_acc_pos_gfx11(lane, j, r, c);
+                    utq_acc_pos_arch<true, true>(lane, j, r, c);
                     const int rr = 16 * m + r, cc = 16 * wn + c;
                     out[rr][cc] = acc[warp][lane][m][j] + sm_red[rr][cc];
                 }
@@ -486,7 +469,7 @@ static bool run_moe_block_rate(bool rot_out_had128)
                     for (int i = 0; i < 8; ++i)
                     {
                         int r, c;
-                        utq_acc_pos_gfx11(lane, i, r, c);
+                        utq_acc_pos_arch<true, true>(lane, i, r, c);
                         sm_y[16 * m + r][16 * warp + c] = acc[warp][lane][m][i];
                     }
         for (int rr = 0; rr < ROWS; ++rr) ref_had128(sm_y[rr]);
@@ -496,7 +479,7 @@ static bool run_moe_block_rate(bool rot_out_had128)
                     for (int i = 0; i < 8; ++i)
                     {
                         int r, c;
-                        utq_acc_pos_gfx11(lane, i, r, c);
+                        utq_acc_pos_arch<true, true>(lane, i, r, c);
                         acc[warp][lane][m][i] = sm_y[16 * m + r][16 * warp + c];
                     }
     }
@@ -508,7 +491,7 @@ static bool run_moe_block_rate(bool rot_out_had128)
                 for (int i = 0; i < 8; ++i)
                 {
                     int r, c;
-                    utq_acc_pos_gfx11(lane, i, r, c);
+                    utq_acc_pos_arch<true, true>(lane, i, r, c);
                     out[16 * m + r][16 * warp + c] = acc[warp][lane][m][i];
                 }
 

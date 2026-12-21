@@ -739,13 +739,9 @@ template <int K2>
 __device__ __forceinline__ void utq_moe_frag_meta(int lane, uint32_t (&fm)[4])
 {
 #if PQX_HIP
-    const int n = lane & 15;
     #pragma unroll
     for (int j = 0; j < 4; ++j)
-    {
-        const int pi = 4 * (lane >> 4) + j;
-        fm[j] = pqx_ring_pair_meta(K2, 32 * (n & 7) + 4 * (n >> 3) + 8 * (pi & 3) + 2 * (pi >> 2));
-    }
+        fm[j] = pqx_ring_pair_meta(K2, utq_hip_wmma_b_stream_pos(lane, j));
 #else
     fm[0] = pqx_ring_lane_meta(K2, lane);
     fm[1] = K2 >= 14 ? pqx_ring_lane_meta(K2, lane, 3) : 0u;
@@ -790,22 +786,17 @@ __device__ __forceinline__ void utq_moe_mma2(const __half (&a)[kUtqMoeMmaRows][k
 #if defined(__GFX11__)
     // RDNA 3 / 3.5 (gfx11): lanes 0..15 hold k = 0..7 and lanes 16..31 hold k = 8..15 for column lane & 15.
     // Exchange across half-waves (warp-uniform active mask) to form the full half16 B operand.
-    const bool hi = (lane & 16) != 0;
-    uint32_t b16[8];
+    uint32_t peer[4], b16[8];
     #pragma unroll
-    for (int j = 0; j < 4; ++j)
-    {
-        const uint32_t o = pqx_shfl_xor(b[j], 16);
-        b16[j] = hi ? o : b[j];                     // k = 0..7
-        b16[j + 4] = hi ? b[j] : o;                 // k = 8..15
-    }
+    for (int j = 0; j < 4; ++j) peer[j] = pqx_shfl_xor(b[j], 16);
+    utq_gfx11_combine_b16(lane, b, peer, b16);
     pqx_v16h bv;
     __builtin_memcpy(&bv, b16, sizeof bv);
     #pragma unroll
     for (int m = 0; m < 2; ++m)
     {
         // kUtqMmaLd = 72 halves (144 B): load two 16 B aligned uint4s to avoid misaligned 32 B vector load.
-        const uint4* ap = reinterpret_cast<const uint4*>(&a[16 * m + (lane & 15)][16 * ks]);
+        const uint4* ap = reinterpret_cast<const uint4*>(&a[utq_gfx11_a_row(m, lane)][utq_gfx11_a_col(ks)]);
         const uint4 a2[2] = { ap[0], ap[1] };
         pqx_v16h av;
         __builtin_memcpy(&av, a2, sizeof av);
