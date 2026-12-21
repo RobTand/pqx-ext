@@ -3,6 +3,7 @@
 // Every call runs on the current stream of the plan device, allocates nothing and never synchronizes.
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <string>
 #include "utq/utq_plan.h"
@@ -11,9 +12,13 @@
 #include <cstring>
 #include <ATen/ops/empty.h>
 #include <array>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <tuple>
+#include <unordered_map>
 #include "utq/utq_mma.cuh"
+#include "utq/utq_prefill.cuh"
 #include "utq/utq_moe.cuh"
 
 #define UTQ_CUDA(call)                                                                          \
@@ -31,6 +36,109 @@ static void utq_launched(const char* who)
 using UtqKernel = void (*)(UtqLinearParams);
 
 static cudaStream_t utq_stream(int device) { return at::cuda::getCurrentCUDAStream(device).stream(); }
+
+// Dedicated per-device BLAS handle prepared once during Utq1LinearPlan construction (outside graph capture).
+// Using a plan-prepared handle with caller-owned workspace from work avoids PyTorch's per-stream CublasHandlePool
+// lazy allocations and stream-switch workspace resets, keeping run_into allocation-free and sync-free on every stream.
+struct UtqBlasSlot
+{
+    std::mutex mu;
+    cublasHandle_t h = nullptr;
+};
+
+static UtqBlasSlot& utq_blas_slot(int device)
+{
+    static std::mutex map_mu;
+    static std::unordered_map<int, std::unique_ptr<UtqBlasSlot>> slots;
+    std::lock_guard<std::mutex> lk(map_mu);
+    auto& ptr = slots[device];
+    if (!ptr) ptr = std::make_unique<UtqBlasSlot>();
+    return *ptr;
+}
+
+static void utq_blas_set_workspace(cublasHandle_t h, void* ws, size_t bytes)
+{
+#if PQX_HIP
+    TORCH_CUDABLAS_CHECK(hipblasSetWorkspace(h, ws, bytes));
+#else
+    TORCH_CUDABLAS_CHECK(cublasSetWorkspace(h, ws, bytes));
+#endif
+}
+
+static void utq_blas_prepare_device(int device)
+{
+    UtqBlasSlot& slot = utq_blas_slot(device);
+    std::lock_guard<std::mutex> lk(slot.mu);
+    if (slot.h) return;
+    struct WarmupGuard
+    {
+        cublasHandle_t h = nullptr;
+        cudaStream_t st = nullptr;
+        void* buf = nullptr;
+        bool committed = false;
+        ~WarmupGuard()
+        {
+            if (st)
+            {
+                (void) cudaStreamSynchronize(st);
+                if (h) (void) cublasSetStream(h, nullptr);
+                (void) cudaStreamDestroy(st);
+            }
+            if (buf) (void) cudaFree(buf);
+            if (!committed && h) (void) cublasDestroy(h);
+        }
+    } g;
+    TORCH_CUDABLAS_CHECK(cublasCreate(&g.h));
+    UTQ_CUDA(cudaStreamCreateWithFlags(&g.st, cudaStreamNonBlocking));
+    // Run one tiny 16x16x16 warmup GEMM on a temporary stream/buffer outside graph capture so BLAS kernel/heuristic
+    // library initialization happens once at plan construction rather than inside run_into.
+    const size_t mat_bytes = 512u;        // 16x16 FP16 (256-B aligned)
+    const size_t c_bytes = 1024u;         // 16x16 FP32 (256-B aligned)
+    const size_t ws_bytes = 1u << 20;     // 1 MiB temporary scratch
+    UTQ_CUDA(cudaMalloc(&g.buf, 2u * mat_bytes + c_bytes + ws_bytes));
+    UTQ_CUDA(cudaMemsetAsync(g.buf, 0, 2u * mat_bytes + c_bytes, g.st));
+    auto* base = static_cast<uint8_t*>(g.buf);
+    const auto* w16 = reinterpret_cast<const uint16_t*>(base);
+    const auto* a16 = reinterpret_cast<const uint16_t*>(base + mat_bytes);
+    auto* c32 = reinterpret_cast<float*>(base + 2u * mat_bytes);
+    void* ws = base + 2u * mat_bytes + c_bytes;
+    TORCH_CUDABLAS_CHECK(cublasSetStream(g.h, g.st));
+    utq_blas_set_workspace(g.h, ws, ws_bytes);
+    TORCH_CUDABLAS_CHECK(cublasSetPointerMode(g.h, CUBLAS_POINTER_MODE_HOST));
+    const float alpha = 1.0f, beta = 0.0f;
+    TORCH_CUDABLAS_CHECK(cublasGemmEx(
+        g.h, CUBLAS_OP_T, CUBLAS_OP_N,
+        16, 16, 16,
+        &alpha, w16, CUDA_R_16F, 16,
+                a16, CUDA_R_16F, 16,
+        &beta,  c32, CUDA_R_32F, 16,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    UTQ_CUDA(cudaStreamSynchronize(g.st));
+    slot.h = g.h;
+    g.committed = true;
+}
+
+static void utq_blas_gemm_tn(int device, cudaStream_t st, void* blas_ws, size_t blas_ws_bytes,
+                             int m_strip, int n_strip, int k,
+                             const uint16_t* a16, const uint16_t* w16, float* c32)
+{
+    UtqBlasSlot& slot = utq_blas_slot(device);
+    std::lock_guard<std::mutex> lk(slot.mu);
+    TORCH_CHECK(slot.h != nullptr, "Utq1LinearPlan.run_into: BLAS handle not prepared for cuda:", device);
+    TORCH_CUDABLAS_CHECK(cublasSetStream(slot.h, st));
+    utq_blas_set_workspace(slot.h, blas_ws, blas_ws_bytes);
+    TORCH_CUDABLAS_CHECK(cublasSetPointerMode(slot.h, CUBLAS_POINTER_MODE_HOST));
+    const float alpha = 1.0f, beta = 0.0f;
+    // Row-major C[m_strip, n_strip] = A[m_strip, k] @ W[n_strip, k]^T
+    // Col-major view: C_cm[n_strip, m_strip] = W_cm[k, n_strip]^T @ A_cm[k, m_strip]
+    TORCH_CUDABLAS_CHECK(cublasGemmEx(
+        slot.h, CUBLAS_OP_T, CUBLAS_OP_N,
+        n_strip, m_strip, k,
+        &alpha, w16, CUDA_R_16F, k,
+                a16, CUDA_R_16F, k,
+        &beta,  c32, CUDA_R_32F, n_strip,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
 
 int utq_is_hip() { return PQX_HIP; }
 
@@ -124,6 +232,7 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
     device_ = trellises[0].device().index();
     const at::cuda::CUDAGuard guard(trellises[0].device());
     refuse_capture(device_, who);
+    utq_blas_prepare_device(device_);                                 // prepare dedicated BLAS handle outside capture
     target_ = target_code(utq1_target(device_));
     TORCH_CHECK(target_ != kUtqTargetNone, who, ": this build has no native UTQ code for cuda:", device_, " (sm_121a or gfx1201)");
     UTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
@@ -299,19 +408,88 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
         p.row_exp = reinterpret_cast<int32_t*>(wb + l.row_exp);
         p.a16 = reinterpret_cast<uint16_t*>(wb + l.a16);
         p.h16 = 1;
-        const unsigned pairs = static_cast<unsigned>(utq_grid1d(c.M * p.num_su));
-        utq_row_exp<<<pairs, kUtqThreads, 0, st>>>(p);
+        const unsigned su_grid = (c.M < 128 && p.num_su > 1) ? static_cast<unsigned>(p.num_su) : 1u;
+        const dim3 re_grid(static_cast<unsigned>(utq_grid1d(c.M)), su_grid);
+        const bool re_smem = shape_.K > 4096 && shape_.K <= 16384 && ((su_grid == 1u && p.num_su > 1) || c.M >= 512);
+        const size_t row_exp_smem = re_smem ? static_cast<size_t>(utq_cdiv(shape_.K, 2048)) * 4096u : 0u;
+        utq_row_exp<<<re_grid, kUtqThreads, row_exp_smem, st>>>(p);
         utq_launched(who);
-        const UtqKernel mma = l.bm == 16 ? utq_mma_small : l.bm == 64 ? utq_mma_tiled_c2 : utq_mma_tiled_c1;
-        for (int64_t rb = 0; rb < l.row_blocks; rb += kUtqGridY)       // grid.y parts of at most 65535 row blocks
+        if (l.blas)
         {
-            p.row_base = static_cast<int>(rb * l.bm);
-            const int64_t n = l.row_blocks - rb < kUtqGridY ? l.row_blocks - rb : kUtqGridY;
-            mma<<<dim3(static_cast<unsigned>(p.total_groups), static_cast<unsigned>(n), static_cast<unsigned>(p.ksplit)),
-                  kUtqThreads, 0, st>>>(p);
-            utq_launched(who);
+            uint16_t* w16 = reinterpret_cast<uint16_t*>(wb + l.w16);
+            float* c32 = reinterpret_cast<float*>(wb + l.c32);
+            void* blas_ws = wb + l.blas_ws;
+            for (int li0 = 0; li0 < shape_.num_leaves; )
+            {
+                const int su_idx = leaf_[li0].su_idx;
+                int li1 = li0 + 1;
+                while (li1 < shape_.num_leaves && leaf_[li1].su_idx == su_idx) ++li1;
+                const int col_span_begin = leaf_[li0].col_offset;
+                const int n_span = (leaf_[li1 - 1].col_offset + leaf_[li1 - 1].n) - col_span_begin;
+                int64_t n_strip = 0, m_strip = 0;
+                utq_blas_strips(c.M, shape_.K, n_span, n_strip, m_strip);
+                TORCH_CHECK(l.w16 + utq_align(n_strip * shape_.K * 2) <= l.c32 &&
+                            l.c32 + utq_align(m_strip * n_strip * 4) <= l.blas_ws &&
+                            l.blas_ws + utq_align(kUtqBlasWsBytes) <= l.total,
+                            who, ": BLAS strip exceeds checked workspace layout");
+                const uint16_t* a16_s = p.a16 + static_cast<int64_t>(su_idx) * c.M * shape_.K;
+                const int32_t* re_s = p.row_exp + static_cast<int64_t>(su_idx) * c.M;
+                for (int64_t n0 = 0; n0 < n_span; n0 += n_strip)
+                {
+                    const int cur_n = static_cast<int>(n_span - n0 < n_strip ? n_span - n0 : n_strip);
+                    UtqPrefillDeqParams dp{};
+                    for (int i = 0; i < kUtqMaxLeaves; ++i) dp.leaf[i] = leaf_[i];
+                    dp.w16 = w16;
+                    dp.num_leaves = shape_.num_leaves;
+                    dp.k = static_cast<int>(shape_.K);
+                    dp.col_begin = col_span_begin + static_cast<int>(n0);
+                    dp.n_strip = cur_n;
+                    dp.tiles_k = static_cast<int>(shape_.K / 16);
+                    dp.kb_count = static_cast<int>(utq_cdiv(dp.tiles_k, 8));
+                    const unsigned deq_blocks = static_cast<unsigned>(utq_grid1d(static_cast<int64_t>(cur_n / 16) * dp.kb_count));
+                    utq_dequant_nk<<<deq_blocks, kUtqThreads, 0, st>>>(dp);
+                    utq_launched(who);
+                    for (int64_t m0 = 0; m0 < c.M; m0 += m_strip)
+                    {
+                        const int cur_m = static_cast<int>(c.M - m0 < m_strip ? c.M - m0 : m_strip);
+                        utq_blas_gemm_tn(device_, st, blas_ws, static_cast<size_t>(kUtqBlasWsBytes),
+                                         cur_m, cur_n, static_cast<int>(shape_.K),
+                                         a16_s + m0 * shape_.K, w16, c32);
+                        UtqPrefillEpiParams ep{};
+                        for (int i = 0; i < kUtqMaxLeaves; ++i) ep.leaf[i] = leaf_[i];
+                        ep.c32 = c32;
+                        ep.row_exp = re_s;
+                        ep.bias = p.bias;
+                        ep.out = p.out;
+                        ep.num_leaves = shape_.num_leaves;
+                        ep.m0 = static_cast<int>(m0);
+                        ep.m_strip = cur_m;
+                        ep.n_total = p.n_total;
+                        ep.col_begin = dp.col_begin;
+                        ep.n_strip = cur_n;
+                        ep.out_fmt = p.out_fmt;
+                        const int64_t vec8 = static_cast<int64_t>(cur_m) * (cur_n / 8);
+                        const unsigned epi_blocks = static_cast<unsigned>(utq_grid1d(utq_cdiv(vec8, kUtqThreads)));
+                        utq_h16_epilogue<<<epi_blocks, kUtqThreads, 0, st>>>(ep);
+                        utq_launched(who);
+                    }
+                }
+                li0 = li1;
+            }
         }
-        p.row_base = 0;
+        else
+        {
+            const UtqKernel mma = l.bm == 16 ? utq_mma_small : l.bm == 64 ? utq_mma_tiled_c2 : utq_mma_tiled_c1;
+            for (int64_t rb = 0; rb < l.row_blocks; rb += kUtqGridY)       // grid.y parts of at most 65535 row blocks
+            {
+                p.row_base = static_cast<int>(rb * l.bm);
+                const int64_t n = l.row_blocks - rb < kUtqGridY ? l.row_blocks - rb : kUtqGridY;
+                mma<<<dim3(static_cast<unsigned>(p.total_groups), static_cast<unsigned>(n), static_cast<unsigned>(p.ksplit)),
+                      kUtqThreads, 0, st>>>(p);
+                utq_launched(who);
+            }
+            p.row_base = 0;
+        }
     }
     if (p.ksplit > 1)
     {

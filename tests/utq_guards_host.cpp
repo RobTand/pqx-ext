@@ -103,6 +103,31 @@ int main()
         }
     }
     expect(mono, "workspace_bytes is monotone and bounds every layout up to its rows");
+    // R1 P0-1: BLAS workspace must bound every contiguous su_idx span even when n_total crosses kUtqBlasWCapBytes
+    {
+        UtqShape p01{};
+        p01.K = 4096;
+        p01.num_leaves = 2;
+        p01.num_su = 2;
+        p01.n[0] = 6144; p01.k2[0] = 8;
+        p01.n[1] = 16;   p01.k2[1] = 8;
+        bool p01_ok = utq_check_shape(p01) == nullptr;
+        for (int64_t M : {257, 512, 1024, 4096})
+        {
+            p01_ok = p01_ok && utq_layout(p01, M, s48, l) == nullptr && l.blas == 1;
+            const int64_t w_cap = l.c32 - l.w16;
+            const int64_t c_cap = l.blas_ws - l.c32;
+            const int64_t ws_cap = l.total - l.blas_ws;
+            p01_ok = p01_ok && ws_cap >= kUtqBlasWsBytes;
+            for (int64_t n_span : {16LL, 256LL, 3088LL, 6144LL, 6160LL})
+            {
+                int64_t ns = 0, ms = 0;
+                utq_blas_strips(M, p01.K, n_span, ns, ms);
+                p01_ok = p01_ok && utq_align(ns * p01.K * 2) <= w_cap && utq_align(ms * ns * 4) <= c_cap;
+            }
+        }
+        expect(p01_ok, "R1 P0-1: BLAS workspace bounds every su_idx span across the 48 MiB W16 cap");
+    }
     std::printf("%s\n", fails ? "UTQ_GUARDS_FAIL" : "UTQ_GUARDS_PASS");
     return fails ? 1 : 0;
 }

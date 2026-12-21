@@ -13,6 +13,12 @@
 constexpr int64_t kUtq1AbiVersion = 1;
 constexpr int kUtqMaxLeaves = 4;
 constexpr int kUtqMGemv = 8;                       // rows served by the F32 GEMV (r1, r2, r4, r8); more rows use H16 MMA
+constexpr int kUtqMBlas = 256;                     // rows > 256 use dequant-once + TN BLAS + exact Mode H16 epilogue
+constexpr int64_t kUtqBlasMaxK = 262144;           // synthetic huge-K guard; normal projections always stay well below
+constexpr int64_t kUtqBlasWCapBytes = 48LL << 20;  // 48 MiB cap on decoded W_f16 [N_strip, K]
+constexpr int64_t kUtqBlasCCapBytes = 80LL << 20;  // 80 MiB target cap on C_f32 [M_strip, N_strip] (keeps gate/up M=2048 & q_proj M=4096 single-shot)
+constexpr int64_t kUtqBlasMinMStrip = 256;         // keep BLAS M-strips large enough for TensorCore/WMMA wave occupancy
+constexpr int64_t kUtqBlasWsBytes = 32LL << 20;    // 32 MiB caller-owned BLAS scratch slice inside work
 constexpr int kUtqGroupCols = 64;                  // output columns of one GEMV or MMA block (4 tiles)
 constexpr int kUtqMaxSplit = 64;                   // split-K slices of one call
 constexpr int kUtqSliceTilesGemv = 32;             // k tiles per GEMV slice at least (4 per warp; measured, see below)
@@ -127,13 +133,65 @@ static inline int utq_choose_split(int64_t blocks, int64_t tiles_k, int64_t slot
     return static_cast<int>(best);
 }
 
-// The route, grid and workspace of one call with M rows. Workspace: [row exponents | FP32 partials], 256 B parts.
+// Maximum legal N-strip width across any contiguous su_idx span n_span <= n_total.
+// Balanced splitting decreases n_strip when n_span crosses max_n, so workspace sizing MUST use this upper bound
+// rather than utq_blas_strips(..., n_total).
+static inline int64_t utq_blas_max_n_strip(int64_t K, int64_t n_total)
+{
+    int64_t max_n = (kUtqBlasWCapBytes / (2 * K)) & ~15LL;
+    if (max_n < 16) max_n = 16;
+    return n_total < max_n ? n_total : max_n;
+}
+
+// Strip geometry for the high-M BLAS prefill path (M > kUtqMBlas, K <= kUtqBlasMaxK).
+// n_strip is a positive multiple of 16 bounding W_f16 [n_strip, K] to <= kUtqBlasWCapBytes (or 16 * K * 2 if K is huge).
+// m_strip balances M into equal strips so C_f32 [m_strip, n_strip] stays bounded while preserving BLAS occupancy.
+static inline void utq_blas_strips(int64_t M, int64_t K, int64_t n_span, int64_t& n_strip, int64_t& m_strip)
+{
+    int64_t max_n = (kUtqBlasWCapBytes / (2 * K)) & ~15LL;
+    if (max_n < 16) max_n = 16;
+    if (n_span <= max_n)
+    {
+        n_strip = n_span;
+    }
+    else
+    {
+        const int64_t num_n = utq_cdiv(n_span, max_n);
+        n_strip = utq_cdiv(utq_cdiv(n_span, num_n), 16) * 16;
+        if (n_strip > n_span) n_strip = n_span;
+    }
+    int64_t max_m = (kUtqBlasCCapBytes / (4 * n_strip)) & ~255LL;
+    if (max_m < kUtqBlasMinMStrip) max_m = kUtqBlasMinMStrip;
+    if (M <= max_m)
+    {
+        m_strip = M;
+    }
+    else
+    {
+        const int64_t num_m = utq_cdiv(M, max_m);
+        m_strip = utq_cdiv(utq_cdiv(M, num_m), 256) * 256;
+        if (m_strip > max_m) m_strip = max_m;
+        if (m_strip > M) m_strip = M;
+    }
+}
+
+// Monotone workspace byte bound for C_f32 across all contiguous leaf spans n_span <= n_total at row count M.
+static inline int64_t utq_blas_c32_bytes(int64_t M, int64_t n_strip_max)
+{
+    const int64_t full_c = M * n_strip_max * 4;
+    if (full_c <= kUtqBlasCCapBytes) return utq_align(full_c);
+    const int64_t floor_c = kUtqBlasMinMStrip * n_strip_max * 4;
+    return utq_align(floor_c > kUtqBlasCCapBytes ? floor_c : kUtqBlasCCapBytes);
+}
+
+// The route, grid and workspace of one call with M rows. Workspace: 256 B aligned parts.
 struct UtqLayout
 {
-    int rows = 0;                   // GEMV rows per block (1, 2, 4, 8), or 0 for the MMA route
+    int rows = 0;                   // GEMV rows per block (1, 2, 4, 8), or 0 for the H16 MMA / BLAS route
     int bm = 0;                     // MMA rows per block (16, 64, 128)
     int ksplit = 1;
-    int64_t row_blocks = 0, row_exp = 0, a16 = 0, partials = 0, total = 0;   // byte offsets and the total
+    int blas = 0;                   // 1: high-M dequant-once + TN BLAS + exact Mode H16 epilogue
+    int64_t row_blocks = 0, row_exp = 0, a16 = 0, partials = 0, w16 = 0, c32 = 0, blas_ws = 0, total = 0;   // byte offsets and total
 };
 
 static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlots& slots, UtqLayout& l)
@@ -155,14 +213,36 @@ static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlot
         l.bm = M <= 16 ? 16 : M <= 256 ? 64 : 128;
         l.row_blocks = utq_cdiv(M, l.bm);
         if (groups > kUtqI32Max / l.row_blocks) return "the MMA grid does not fit int32 blocks";
-        const int64_t blocks = groups * l.row_blocks;
-        l.ksplit = utq_choose_split(blocks, tiles_k, slots.mma[l.bm == 16 ? 0 : l.bm == 64 ? 1 : 2],
-                                     blocks >= 2 * slots.sms ? kUtqSliceTilesSat : kUtqSliceTilesMma);
         l.row_exp = 0;
         l.total = utq_align(s.num_su * M * 4);                     // int32 exponent of each (distinct su, row)
         if (M > std::numeric_limits<int64_t>::max() / 4 / s.num_su / s.K) return "the FP16 operands do not fit int64 bytes";
         l.a16 = l.total;
         l.total += utq_align(s.num_su * M * s.K * 2);              // FP16 operands of each (distinct su, row)
+        if (M > kUtqMBlas && s.K <= kUtqBlasMaxK)
+        {
+            l.blas = 1;
+            l.ksplit = 1;
+            const int64_t n_strip_max = utq_blas_max_n_strip(s.K, n_total);
+            const int64_t w_bytes = utq_align(n_strip_max * s.K * 2);
+            const int64_t c_bytes = utq_blas_c32_bytes(M, n_strip_max);
+            const int64_t ws_bytes = utq_align(kUtqBlasWsBytes);
+            if (l.total > std::numeric_limits<int64_t>::max() - w_bytes ||
+                l.total + w_bytes > std::numeric_limits<int64_t>::max() - c_bytes ||
+                l.total + w_bytes + c_bytes > std::numeric_limits<int64_t>::max() - ws_bytes)
+                return "the BLAS prefill workspace does not fit int64";
+            l.w16 = l.total;
+            l.total += w_bytes;
+            l.c32 = l.total;
+            l.total += c_bytes;
+            l.blas_ws = l.total;
+            l.total += ws_bytes;
+        }
+        else
+        {
+            const int64_t blocks = groups * l.row_blocks;
+            l.ksplit = utq_choose_split(blocks, tiles_k, slots.mma[l.bm == 16 ? 0 : l.bm == 64 ? 1 : 2],
+                                         blocks >= 2 * slots.sms ? kUtqSliceTilesSat : kUtqSliceTilesMma);
+        }
     }
     if (l.ksplit > 1)
     {
@@ -181,7 +261,9 @@ static inline int64_t utq_workspace_bytes(const UtqShape& s, int64_t rows, const
     UtqLayout l;
     *why = nullptr;
     const int64_t most = slots.mma[2] > slots.mma[1] ? slots.mma[2] : slots.mma[1];
-    const int64_t stop = 256 + 128 * (utq_cdiv(2 * most, utq_groups(s)) + 1);   // beyond: BM 128, ksplit 1, grows with M
+    const int64_t stop = s.K <= kUtqBlasMaxK
+                             ? static_cast<int64_t>(kUtqMBlas)
+                             : 256 + 128 * (utq_cdiv(2 * most, utq_groups(s)) + 1);
     for (int64_t M = 1; M <= rows && M <= stop; ++M)
     {
         if ((*why = utq_layout(s, M, slots, l)) != nullptr) return -1;

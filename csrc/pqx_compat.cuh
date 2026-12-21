@@ -218,6 +218,26 @@ __device__ __forceinline__ T pqx_ldcs(const T* p)
 }
 #endif
 
+#if !PQX_HIP
+__device__ __forceinline__ uint4 pqx_stream_load_u4(const void* p)
+{
+    return __ldcs(reinterpret_cast<const uint4*>(p));
+}
+__device__ __forceinline__ void pqx_stream_store_u4(void* p, uint4 v)
+{
+    __stcs(reinterpret_cast<uint4*>(p), v);
+}
+#else
+__device__ __forceinline__ uint4 pqx_stream_load_u4(const void* p)
+{
+    return *reinterpret_cast<const uint4*>(p);
+}
+__device__ __forceinline__ void pqx_stream_store_u4(void* p, uint4 v)
+{
+    *reinterpret_cast<uint4*>(p) = v;
+}
+#endif
+
 // Round double -> float (RN) without flushing representable FP32 subnormals under --use_fast_math (-ftz=true)
 // on CUDA, and under -fgpu-flush-denormals-to-zero on HIP, where v_cvt_f32_f64 follows the FP32 denorm mode.
 __device__ __forceinline__ float pqx_d2f_rn(double x)

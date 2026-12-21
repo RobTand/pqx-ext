@@ -304,7 +304,7 @@ def extensions(modules: list):
                         extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if utq(m) else force + fmap),
                                             "nvcc": own_of(m) if utq(m) else list(dev)},
                         depends=(header_closure(srcs[m], base, ["csrc"]) if utq(m) else header_closure(srcs[m], base, dirs, force_inc))
-                        + ["setup.py"], libraries=["hipblas"] if m == "C" else []) for m in modules}
+                        + ["setup.py"], libraries=["hipblas"] if m in ("C", "utq") else []) for m in modules}
     else:
         nvcc = subprocess.run([os.path.join(cpp_extension.CUDA_HOME, "bin", "nvcc"), "--version"],
                               capture_output=True, text=True, check=True).stdout
@@ -337,7 +337,8 @@ def extensions(modules: list):
                                 "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"]}}
         srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}
         built = {m: ext(f"pqx_ext._{m}", srcs[m], include_dirs=[str(ROOT / "csrc")] if m.startswith("utq") else inc.copy(),
-                        extra_compile_args=args[m], depends=["setup.py"]) for m in modules}
+                        extra_compile_args=args[m], depends=["setup.py"],
+                        libraries=["cublas"] if m == "utq" else []) for m in modules}
 
     class BuildExtension(cpp_extension.BuildExtension):
         def build_extensions(self):

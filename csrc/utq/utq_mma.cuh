@@ -29,84 +29,163 @@ __device__ __forceinline__ int utq_floor_log2(uint32_t bits)       // |A| bits, 
 
 __device__ __forceinline__ float utq_pow2(int e) { return pqx_bf16_ffrom(static_cast<uint32_t>(e + 127) << 23); }   // normal e
 
-// One (su row s, row m): the row exponent e, then the FP16 operands a = RN16(RN32(x * su) * 2^-e) of the whole row (the
-// scale as two normal powers of two, exact; one RN16 rounding), so the MMA loads A instead of converting it per strip
-__device__ __forceinline__ void utq_row_exp_one(const UtqLinearParams& p, int64_t pair, int lane, int warp,
-                                                 uint32_t (&s_max)[kUtqWarps], uint32_t (&s_bad)[kUtqWarps], int& s_e)
+// One row m across all distinct su rows s = 0 .. num_su - 1: the row exponent e, then the FP16 operands
+// a = RN16(RN32(x * su) * 2^-e) of the whole row (the scale as two normal powers of two, exact; one RN16 rounding),
+// so the MMA/BLAS loads A instead of converting it per strip.
+// Single-load-x staging: x[row] is read once from global memory and reused across all distinct su rows (saves 3x on QKV,
+// 2x on gate_up). K <= 4096 holds x in registers (0 smem), 4096 < K <= 16384 holds raw uint4 x in bank-conflict-free
+// dynamic smem (<= 32 KB: 20 KB for K=9728 -> 3-4 blocks/SM/CU), and K > 16384 falls back to the 2-pass global read.
+__device__ __forceinline__ uint4 utq_pack_q8(const float (&q)[8], float s1, float s2)
 {
-    const int s = static_cast<int>(pair / p.m);
-    const int64_t row = pair % p.m;
-    int li = 0;
+    uint32_t o[4];
     #pragma unroll
-    for (int i = kUtqMaxLeaves - 1; i >= 0; --i) li = (i < p.num_leaves && p.leaf[i].su_idx == s) ? i : li;
-    const UtqLeaf L = utq_pick_leaf(p, li);
-    const uint4* xr = reinterpret_cast<const uint4*>(p.x + row * p.k);
-    const uint4* sr = reinterpret_cast<const uint4*>(L.su);
-    uint32_t amax = 0u, bad = 0u;
-    for (int64_t v = threadIdx.x; v < p.k / 8; v += kUtqThreads)
+    for (int j = 0; j < 4; ++j)
     {
-        const uint4 xa = xr[v], sa = sr[v];
-        const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
-        #pragma unroll
-        for (int j = 0; j < 8; ++j)
-        {
-            const uint16_t xh = static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1))), sh = static_cast<uint16_t>(sw[j >> 1] >> (16 * (j & 1)));
-            const uint32_t b = pqx_bf16_fbits(pqx_bf16_fmul(utq_h2f(xh, p.x_bf16), utq_h2f(sh, L.scale_bf16))) & 0x7FFFFFFFu;
-            bad |= b >= 0x7F800000u;
-            amax = b > amax ? b : amax;
-        }
+        const uint32_t lo = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q[2 * j], s1), s2))));
+        const uint32_t hi = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q[2 * j + 1], s1), s2))));
+        o[j] = lo | (hi << 16);
     }
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1)
-    {
-        const uint32_t ob = pqx_shfl_xor(amax, o), obad = pqx_shfl_xor(bad, o);
-        amax = ob > amax ? ob : amax;
-        bad |= obad;
-    }
-    if (lane == 0) { s_max[warp] = amax; s_bad[warp] = bad; }
-    __syncthreads();
-    if (threadIdx.x == 0)
-    {
-        for (int w = 1; w < kUtqWarps; ++w) { amax = s_max[w] > amax ? s_max[w] : amax; bad |= s_bad[w]; }
-        s_e = (bad || amax == 0u) ? 0 : utq_floor_log2(amax) - 13;
-        p.row_exp[static_cast<int64_t>(s) * p.m + row] = s_e;
-    }
-    __syncthreads();
-    const int e = s_e, e1 = -e < 127 ? -e : 127;                        // -e >= -114: e1 normal, -e - e1 in 0..35
-    const float s1 = utq_pow2(e1), s2 = utq_pow2(-e - e1);
-    uint4* ar = reinterpret_cast<uint4*>(p.a16 + (static_cast<int64_t>(s) * p.m + row) * p.k);
-    for (int64_t v = threadIdx.x; v < p.k / 8; v += kUtqThreads)
-    {
-        const uint4 xa = xr[v], sa = sr[v];
-        const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
-        uint32_t o[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-        {
-            uint32_t pr = 0u;
-            #pragma unroll
-            for (int h = 0; h < 2; ++h)
-            {
-                const float q = pqx_bf16_fmul_hw(utq_h2f(static_cast<uint16_t>(xw[j] >> (16 * h)), p.x_bf16),
-                                                 utq_h2f(static_cast<uint16_t>(sw[j] >> (16 * h)), L.scale_bf16));
-                pr |= static_cast<uint32_t>(__half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q, s1), s2)))) << (16 * h);
-            }
-            o[j] = pr;
-        }
-        ar[v] = make_uint4(o[0], o[1], o[2], o[3]);
-    }
-    __syncthreads();                                                  // s_max, s_bad and s_e are reused by the next pair
+    return make_uint4(o[0], o[1], o[2], o[3]);
 }
 
-// Blocks over the (su row s, row m) pairs (grid-stride, one pair at a time): 16 B loads of x and su, the maximum |x * su| bits and a nonfinite flag over the block
+__device__ __forceinline__ void utq_eval_q8(uint4 xa, uint4 sa, int x_bf16, int s_bf16,
+                                             float (&q)[8], uint32_t& amax, uint32_t& bad)
+{
+    const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        const uint16_t xh = static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1)));
+        const uint16_t sh = static_cast<uint16_t>(sw[j >> 1] >> (16 * (j & 1)));
+        const float qv = pqx_bf16_fmul(utq_h2f(xh, x_bf16), utq_h2f(sh, s_bf16));
+        q[j] = qv;
+        const uint32_t b = pqx_bf16_fbits(qv) & 0x7FFFFFFFu;
+        bad |= b >= 0x7F800000u;
+        amax = b > amax ? b : amax;
+    }
+}
+
+__device__ __forceinline__ uint4 utq_pack_xs8(uint4 xa, uint4 sa, int x_bf16, int s_bf16, float s1, float s2, bool subnorm)
+{
+    const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
+    float qtmp[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j)
+    {
+        const uint16_t xh = static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1)));
+        const uint16_t sh = static_cast<uint16_t>(sw[j >> 1] >> (16 * (j & 1)));
+        const float xf = utq_h2f(xh, x_bf16), sf = utq_h2f(sh, s_bf16);
+        qtmp[j] = subnorm ? pqx_bf16_fmul(xf, sf) : pqx_bf16_fmul_hw(xf, sf);
+    }
+    return utq_pack_q8(qtmp, s1, s2);
+}
+
+__device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_t row, int s_beg, int s_end, bool use_smem,
+                                                 int lane, int warp,
+                                                 uint32_t (&s_max)[kUtqWarps], uint32_t (&s_bad)[kUtqWarps], int& s_e,
+                                                 uint4* s_x)
+{
+    const uint4* xr = reinterpret_cast<const uint4*>(p.x + row * p.k);
+    const int64_t nvec = p.k / 8;
+    const int64_t v0 = threadIdx.x;
+    const int64_t v1 = threadIdx.x + kUtqThreads;
+    uint4 x0 = make_uint4(0u, 0u, 0u, 0u), x1 = make_uint4(0u, 0u, 0u, 0u);
+    if (p.k <= 4096)
+    {
+        if (v0 < nvec) x0 = xr[v0];
+        if (v1 < nvec) x1 = xr[v1];
+    }
+    else if (use_smem)
+    {
+        int iter = 0;
+        for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
+            s_x[iter * kUtqThreads + threadIdx.x] = xr[v];
+    }
+    for (int s = s_beg; s < s_end; ++s)
+    {
+        int li = 0;
+        #pragma unroll
+        for (int i = kUtqMaxLeaves - 1; i >= 0; --i) li = (i < p.num_leaves && p.leaf[i].su_idx == s) ? i : li;
+        const UtqLeaf L = utq_pick_leaf(p, li);
+        const uint4* sr = reinterpret_cast<const uint4*>(L.su);
+        uint32_t amax = 0u, bad = 0u;
+        float q0[8], q1[8];
+        if (p.k <= 4096)
+        {
+            if (v0 < nvec) utq_eval_q8(x0, sr[v0], p.x_bf16, L.scale_bf16, q0, amax, bad);
+            if (v1 < nvec) utq_eval_q8(x1, sr[v1], p.x_bf16, L.scale_bf16, q1, amax, bad);
+        }
+        else if (use_smem)
+        {
+            int iter = 0;
+            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
+            {
+                float qtmp[8];
+                utq_eval_q8(s_x[iter * kUtqThreads + threadIdx.x], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
+            }
+        }
+        else
+        {
+            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
+            {
+                float qtmp[8];
+                utq_eval_q8(xr[v], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
+            }
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            const uint32_t ob = pqx_shfl_xor(amax, o), obad = pqx_shfl_xor(bad, o);
+            amax = ob > amax ? ob : amax;
+            bad |= obad;
+        }
+        if (lane == 0) { s_max[warp] = amax; s_bad[warp] = bad; }
+        __syncthreads();
+        if (threadIdx.x == 0)
+        {
+            for (int w = 1; w < kUtqWarps; ++w) { amax = s_max[w] > amax ? s_max[w] : amax; bad |= s_bad[w]; }
+            s_e = (bad || amax == 0u) ? 0 : utq_floor_log2(amax) - 13;
+            p.row_exp[static_cast<int64_t>(s) * p.m + row] = s_e;
+        }
+        __syncthreads();
+        const int e = s_e, e1 = -e < 127 ? -e : 127;                    // -e >= -114: e1 normal, -e - e1 in 0..35
+        const float s1 = utq_pow2(e1), s2 = utq_pow2(-e - e1);
+        const bool subnorm = e < -112;
+        uint4* ar = reinterpret_cast<uint4*>(p.a16 + (static_cast<int64_t>(s) * p.m + row) * p.k);
+        if (p.k <= 4096)
+        {
+            if (v0 < nvec) ar[v0] = utq_pack_q8(q0, s1, s2);
+            if (v1 < nvec) ar[v1] = utq_pack_q8(q1, s1, s2);
+        }
+        else if (use_smem)
+        {
+            int iter = 0;
+            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
+                ar[v] = utq_pack_xs8(s_x[iter * kUtqThreads + threadIdx.x], sr[v], p.x_bf16, L.scale_bf16, s1, s2, subnorm);
+        }
+        else
+        {
+            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
+                ar[v] = utq_pack_xs8(xr[v], sr[v], p.x_bf16, L.scale_bf16, s1, s2, subnorm);
+        }
+        __syncthreads();                                              // s_max, s_bad, s_e are reused by the next su/row
+    }
+}
+
+// Blocks over rows m (grid.x) and optionally distinct su (grid.y > 1 for small M < 128 so small batches keep full SM
+// parallelism; grid.y == 1 for large M >= 128 so x is read once across all distinct su)
 __global__ __launch_bounds__(kUtqThreads)
 void utq_row_exp(UtqLinearParams p)
 {
+    extern __shared__ uint4 s_x[];
     __shared__ uint32_t s_max[kUtqWarps], s_bad[kUtqWarps];
     __shared__ int s_e;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    for (int64_t pair = blockIdx.x; pair < static_cast<int64_t>(p.num_su) * p.m; pair += gridDim.x)   // grid-stride
-        utq_row_exp_one(p, pair, lane, warp, s_max, s_bad, s_e);
+    const int s_beg = gridDim.y > 1 ? static_cast<int>(blockIdx.y) : 0;
+    const int s_end = gridDim.y > 1 ? s_beg + 1 : p.num_su;
+    const bool use_smem = p.k > 4096 && p.k <= 16384 && ((gridDim.y == 1 && p.num_su > 1) || p.m >= 512);
+    for (int64_t row = blockIdx.x; row < p.m; row += gridDim.x)      // grid-stride
+        utq_row_exp_row(p, row, s_beg, s_end, use_smem, lane, warp, s_max, s_bad, s_e, s_x);
 }
 
 // CUDA at 16 and 64 rows: A and the trellis tiles of 3 k steps in a cp.async ring (utq_mma_kloop_ring); otherwise A
