@@ -536,7 +536,7 @@ __device__ __forceinline__ void atgq_moe_mma_role(const AtgqMoeParams& p, const 
     for (int64_t kb = 0; kb < (E.kp + 127) / 128; ++kb)
     {
         __syncthreads();
-        #pragma unroll 1
+        #pragma unroll 1                                              // unrolled: 88 VGPRs spilled on gfx1201
         for (int h = 0; h < 8; ++h)                                   // decode: warp w -> tiles w + 8 h of 64 (8 k x 8 n)
         {
             const int ti = warp + 8 * h, kk = ti >> 3, tn = ti & 7;
@@ -559,8 +559,10 @@ __device__ __forceinline__ void atgq_moe_mma_role(const AtgqMoeParams& p, const 
             uint32_t* b8 = reinterpret_cast<uint32_t*>(&sm.u.b[16 * tn + c + 8][16 * kk + r2]);
             b0[0] = v[0]; b0[4] = v[1]; b8[0] = v[2]; b8[4] = v[3];
         }
-        for (int rr = warp; rr < kAtgqMoeMmaRows; rr += kAtgqWarps)  // stage: warp per row, 4 inputs per lane, had128
+        #pragma unroll
+        for (int ri = 0; ri < kAtgqMoeMmaRows / kAtgqWarps; ++ri)    // stage: warp per row, 4 inputs per lane, had128
         {
+            const int rr = warp + kAtgqWarps * ri;
             const int64_t s = rr < cnt ? p.sorted[beg + rr] : -1;
             float v[4];
             #pragma unroll
