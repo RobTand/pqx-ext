@@ -15,6 +15,7 @@
 //   pqx_bytesum_add  dp4a.u32.u32 against 0x01010101 / v_dot4_u32_u8
 //   pqx_bytesum2     two byte sums in the 16-bit halves of one word: v_sad_u8 + v_sad_hi_u8 / two dp4a + prmt
 //   pqx_fshr         shf.r.wrap.b32 (__funnelshift_r) / v_alignbit_b32
+//   pqx_cp16z        cp.async.cg 16 B with zero fill, pqx_cp_commit / pqx_cp_wait<N> (CUDA only: the ATGQ MMA ring)
 //   pqx_ldcs         streaming global load (ld.global.cs / word-by-word nontemporal load)
 //   pqx_d2f_rn       cvt.rn.f32.f64 / integer IEEE-754 rounding (immune to -fgpu-flush-denormals-to-zero)
 //   PQX_TRAP         trap
@@ -368,6 +369,31 @@ __device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v8h a, pqx_v8h b, pqx_v8f c)
     (void) a; (void) b;
     __builtin_trap();
     return c;
+#endif
+}
+#else
+// 16 B global -> shared copy of the ATGQ MMA ring, asynchronous (cp.async.cg); valid == false writes 16 zero bytes and
+// reads nothing. pqx_cp_commit closes a group of copies; pqx_cp_wait<N> returns when at most N groups are pending.
+__device__ __forceinline__ void pqx_cp16z(void* smem, const void* glob, bool valid)
+{
+#if PQX_NATIVE_PTX
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(glob), "r"(valid ? 16u : 0u) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void pqx_cp_commit()
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void pqx_cp_wait()
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
 #endif
 }
 #endif
