@@ -13,6 +13,7 @@
 //                                                           (aliases OPTB_STAGE_BUFS, XR_STAGE_BUFS)
 //   pqx_dp4a_uu      dp4a.u32.u32 / v_dot4_u32_u8
 //   pqx_bytesum_add  dp4a.u32.u32 against 0x01010101 / v_dot4_u32_u8
+//   pqx_bytesum2     two byte sums in the 16-bit halves of one word: v_sad_u8 + v_sad_hi_u8 / two dp4a + prmt
 //   pqx_fshr         shf.r.wrap.b32 (__funnelshift_r) / v_alignbit_b32
 //   pqx_ldcs         streaming global load (ld.global.cs / word-by-word nontemporal load)
 //   pqx_d2f_rn       cvt.rn.f32.f64 / integer IEEE-754 rounding (immune to -fgpu-flush-denormals-to-zero)
@@ -169,6 +170,19 @@ __device__ __forceinline__ uint32_t pqx_bytesum_add(uint32_t a, uint32_t c)
     return pqx_bytesum_add_ref(a, c);
 #else
     return c + (a & 255u) + ((a >> 8) & 255u) + ((a >> 16) & 255u) + (a >> 24);
+#endif
+}
+
+// c + (byte sum of a0) + (byte sum of a1) << 16: two byte sums (each <= 1020) packed into the halves of c, which must
+// leave room for them (no carry between the halves). AMD: v_sad_u8 and v_sad_hi_u8 (full rate, no packing op).
+__device__ __forceinline__ uint32_t pqx_bytesum2(uint32_t a0, uint32_t a1, uint32_t c)
+{
+#if PQX_AMD_BUILTINS
+    return __builtin_amdgcn_sad_hi_u8(a1, 0u, __builtin_amdgcn_sad_u8(a0, 0u, c));
+#elif PQX_NATIVE_PTX
+    return __byte_perm(pqx_bytesum_add(a0, c & 0xFFFFu), pqx_bytesum_add(a1, c >> 16), 0x5410u);
+#else
+    return pqx_bytesum_add(a0, c & 0xFFFFu) | (pqx_bytesum_add(a1, c >> 16) << 16);
 #endif
 }
 

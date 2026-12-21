@@ -23,10 +23,11 @@ __device__ __forceinline__ uint32_t atgq_hash(uint32_t s)
 #endif
 }
 
-// C of the byte sums z0 (low half) and z1 (high half), given as a = 0x6400 + z
-__device__ __forceinline__ __half2 atgq_cw2_a(uint32_t a0, uint32_t a1)
+// C of the byte sums z0 (low half) and z1 (high half), given packed as the half2 bits (0x6400 + z0) | (0x6400 + z1) << 16
+__device__ __forceinline__ __half2 atgq_cw2_p(uint32_t bits)
 {
-    const __half2 a = __halves2half2(__ushort_as_half((unsigned short) a0), __ushort_as_half((unsigned short) a1));
+    __half2 a;
+    __builtin_memcpy(&a, &bits, sizeof a);
     const __half2 g = __half2half2(__ushort_as_half((unsigned short) 0x16EEu));
     const __half2 b = __half2half2(__ushort_as_half((unsigned short) 0xC131u));
     const __half2 one = __half2half2(__ushort_as_half((unsigned short) 0x3C00u));
@@ -34,10 +35,13 @@ __device__ __forceinline__ __half2 atgq_cw2_a(uint32_t a0, uint32_t a1)
     return __hmul2(t, __hfma2(t, t, one));
 }
 
-// C of the states s0 (low half) and s1 (high half)
+// C of the byte sums z0 (low half) and z1 (high half), given as a = 0x6400 + z
+__device__ __forceinline__ __half2 atgq_cw2_a(uint32_t a0, uint32_t a1) { return atgq_cw2_p((a0 & 0xFFFFu) | (a1 << 16)); }
+
+// C of the states s0 (low half) and s1 (high half): both byte sums land packed in one word (pqx_bytesum2)
 __device__ __forceinline__ __half2 atgq_cw2(uint32_t s0, uint32_t s1)
 {
-    return atgq_cw2_a(pqx_bytesum_add(atgq_hash(s0), 0x6400u), pqx_bytesum_add(atgq_hash(s1), 0x6400u));
+    return atgq_cw2_p(pqx_bytesum2(atgq_hash(s0), atgq_hash(s1), 0x64006400u));
 }
 
 __device__ __forceinline__ uint32_t atgq_h2bits(__half2 h)
