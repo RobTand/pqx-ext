@@ -44,7 +44,10 @@ struct AtgqTilesParams
     int tiles_k, tiles_n, k2;
 };
 
-__device__ __forceinline__ float atgq_h2f(uint16_t v, int bf16) { return bf16 ? pqx_bf16_to_f32(v) : pqx_f16_to_f32(v); }
+// FP16 / BF16 bits to FP32, exact: _atgq builds without denormal flushing, so the hardware FP16 conversion (HADD2.F32 /
+// v_cvt_f32_f16) keeps FP16 subnormals, as the decode's codeword conversion does (the portable pqx_f16_to_f32 cost about
+// 40 instructions per staged q in the GEMV loop: SASS of f9ex1fBxcWB)
+__device__ __forceinline__ float atgq_h2f(uint16_t v, int bf16) { return bf16 ? pqx_bf16_to_f32(v) : __half2float(__ushort_as_half(v)); }
 
 // The pick of leaf li of p with constant indices (no dynamic index into the parameter space; no private copy)
 __device__ __forceinline__ AtgqLeaf atgq_pick_leaf(const AtgqLinearParams& p, int li)
