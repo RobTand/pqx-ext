@@ -404,33 +404,51 @@ __device__ __forceinline__ void atgq_moe_staged_range(const AtgqMoeParams& p, co
     const int64_t kstride = static_cast<int64_t>(E.np / 16) * K2;    // uint4 per k row of tiles
     const uint4* src = reinterpret_cast<const uint4*>(E.trellis) + static_cast<int64_t>(tn0) * K2;
     uint4* stage = st.tiles[warp];
+    constexpr int NQ = (ROWS * 16 + 31) / 32;                         // q entries lane, lane + 32, .. of a k tile
+    uint32_t qin[NQ] = {}, sin[NQ] = {};                              // their input bits (x half or act float) and su
+    const auto load_q = [&](int kq)
+    {
+        #pragma unroll
+        for (int j = 0; j < NQ; ++j)
+        {
+            const int i = lane + 32 * j;
+            const int64_t k = 16 * static_cast<int64_t>(kq) + (i & 15);
+            const int32_t sr = i < ROWS * 16 ? atgq_moe_slot(slot, i >> 4) : -1;
+            if (sr >= 0)
+            {
+                qin[j] = GU ? static_cast<const uint16_t*>(p.x)[static_cast<int64_t>(sr / p.topk) * p.h + k]
+                            : __float_as_uint(p.act[static_cast<int64_t>(sr) * p.ia + k]);
+                sin[j] = E.su[k];
+            }
+        }
+    };
     int kt = warp;
     uint4 pre0 = make_uint4(0, 0, 0, 0), pre1 = pre0;
     if (kt < tiles_k)
     {
         if (lane < chunks) pre0 = src[kt * kstride + lane];
         if (lane + 32 < chunks) pre1 = src[kt * kstride + lane + 32];
+        load_q(kt);
     }
     for (; kt < tiles_k; kt += kAtgqWarps)
     {
         stage[lane] = pre0;
         stage[lane + 32] = pre1;
-        for (int i = lane; i < ROWS * 16; i += 32)
+        #pragma unroll
+        for (int j = 0; j < NQ; ++j)
         {
-            const int r = i >> 4;
-            const int64_t k = 16 * static_cast<int64_t>(kt) + (i & 15);
-            const int32_t sr = atgq_moe_slot(slot, r);
-            float in = 0.0f;
-            if (sr >= 0)
-                in = GU ? atgq_h2f(static_cast<const uint16_t*>(p.x)[static_cast<int64_t>(sr / p.topk) * p.h + k], p.x_bf16)
-                        : p.act[static_cast<int64_t>(sr) * p.ia + k];
-            st.q[warp][r][i & 15] = pqx_bf16_fmul(in, atgq_h2f(E.su[k], E.scale_bf16));
+            const int i = lane + 32 * j;
+            if (i >= ROWS * 16) continue;
+            const float in = atgq_moe_slot(slot, i >> 4) < 0 ? 0.0f
+                           : GU ? atgq_h2f(static_cast<uint16_t>(qin[j]), p.x_bf16) : __uint_as_float(qin[j]);
+            st.q[warp][i >> 4][i & 15] = pqx_bf16_fmul(in, atgq_h2f(static_cast<uint16_t>(sin[j]), E.scale_bf16));
         }
         const int nk = kt + kAtgqWarps;
-        if (nk < tiles_k)
+        if (nk < tiles_k)                                             // the next k tile's words and q inputs in flight
         {
             if (lane < chunks) pre0 = src[nk * kstride + lane];
             if (lane + 32 < chunks) pre1 = src[nk * kstride + lane + 32];
+            load_q(nk);
         }
         pqx_syncwarp();
         if (t < ntiles)

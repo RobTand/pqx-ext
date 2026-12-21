@@ -44,19 +44,41 @@ __device__ __forceinline__ void atgq_slice(int tiles_k, int z, int ksplit, int& 
     end = static_cast<int>(static_cast<int64_t>(tiles_k) * (z + 1) / ksplit);
 }
 
-// q of k tile kt for the rows of the block, one value per lane and row block of 32
+// The inputs of q of one k tile that a lane stages (x and su bits of entries lane, lane + 32, ..), read a tile ahead
 template <int ROWS>
-__device__ __forceinline__ void atgq_stage_q(const AtgqLinearParams& p, const AtgqLeaf& L, int row0, int kt, int lane,
+struct AtgqQIn
+{
+    static constexpr int kN = (ROWS * 16 + 31) / 32;
+    uint32_t x[kN], s[kN];
+};
+
+template <int ROWS>
+__device__ __forceinline__ void atgq_load_q(const AtgqLinearParams& p, const AtgqLeaf& L, int row0, int kt, int lane, AtgqQIn<ROWS>& in)
+{
+    #pragma unroll
+    for (int j = 0; j < AtgqQIn<ROWS>::kN; ++j)
+    {
+        const int i = lane + 32 * j, r = i >> 4, k = 16 * kt + (i & 15);
+        if (i < ROWS * 16 && row0 + r < p.m)
+        {
+            in.x[j] = p.x[static_cast<int64_t>(row0 + r) * p.k + k];
+            in.s[j] = L.su[k];
+        }
+    }
+}
+
+// q = RN32(x * su) of k tile kt for the rows of the block from the loaded bits (rows past M: 0)
+template <int ROWS>
+__device__ __forceinline__ void atgq_stage_q(const AtgqLinearParams& p, const AtgqLeaf& L, int row0, int lane, const AtgqQIn<ROWS>& in,
                                              float (&q)[ROWS][16])
 {
     #pragma unroll
-    for (int i = lane; i < ROWS * 16; i += 32)
+    for (int j = 0; j < AtgqQIn<ROWS>::kN; ++j)
     {
-        const int r = i >> 4, k = 16 * kt + (i & 15);
-        float v = 0.0f;
-        if (row0 + r < p.m)
-            v = pqx_bf16_fmul_hw(atgq_h2f(p.x[static_cast<int64_t>(row0 + r) * p.k + k], p.x_bf16), atgq_h2f(L.su[k], L.scale_bf16));
-        q[r][k & 15] = v;
+        const int i = lane + 32 * j, r = i >> 4;
+        if (i < ROWS * 16)
+            q[r][i & 15] = row0 + r < p.m ? pqx_bf16_fmul_hw(atgq_h2f(static_cast<uint16_t>(in.x[j]), p.x_bf16),
+                                                             atgq_h2f(static_cast<uint16_t>(in.s[j]), L.scale_bf16)) : 0.0f;
     }
 }
 
@@ -110,21 +132,24 @@ __device__ __forceinline__ void atgq_gemv_range(const AtgqLinearParams& p, const
     uint4* stage = sm.tiles[warp];
     int kt = kt0 + warp;
     uint4 pre0 = make_uint4(0, 0, 0, 0), pre1 = pre0;
+    AtgqQIn<ROWS> qin{};
     if (kt < kt1)
     {
         if (lane < chunks) pre0 = src[kt * kstride + lane];
         if (lane + 32 < chunks) pre1 = src[kt * kstride + lane + 32];
+        atgq_load_q<ROWS>(p, L, row0, kt, lane, qin);
     }
     for (; kt < kt1; kt += kAtgqWarps)
     {
         stage[lane] = pre0;
         stage[lane + 32] = pre1;
-        atgq_stage_q<ROWS>(p, L, row0, kt, lane, sm.q[warp]);
+        atgq_stage_q<ROWS>(p, L, row0, lane, qin, sm.q[warp]);
         const int nk = kt + kAtgqWarps;
-        if (nk < kt1)
+        if (nk < kt1)                                                 // the next k tile's words and q inputs in flight
         {
             if (lane < chunks) pre0 = src[nk * kstride + lane];
             if (lane + 32 < chunks) pre1 = src[nk * kstride + lane + 32];
+            atgq_load_q<ROWS>(p, L, row0, nk, lane, qin);
         }
         pqx_syncwarp();
         if (t < ntiles)
