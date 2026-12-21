@@ -287,6 +287,7 @@ void Atgq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const
     else
     {
         p.row_exp = reinterpret_cast<int32_t*>(wb + l.row_exp);
+        p.a16 = reinterpret_cast<uint16_t*>(wb + l.a16);
         p.h16 = 1;
         const unsigned pairs = static_cast<unsigned>(atgq_grid1d(c.M * p.num_su));
         atgq_row_exp<<<pairs, kAtgqThreads, 0, st>>>(p);

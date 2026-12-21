@@ -91,7 +91,7 @@ struct AtgqLayout
     int rows = 0;                   // GEMV rows per block (1, 2, 4, 8), or 0 for the MMA route
     int bm = 0;                     // MMA rows per block (16, 64, 128)
     int ksplit = 1;
-    int64_t row_blocks = 0, row_exp = 0, partials = 0, total = 0;   // byte offsets and the total
+    int64_t row_blocks = 0, row_exp = 0, a16 = 0, partials = 0, total = 0;   // byte offsets and the total
 };
 
 static inline const char* atgq_layout(const AtgqShape& s, int64_t M, int64_t num_sms, AtgqLayout& l)
@@ -116,6 +116,9 @@ static inline const char* atgq_layout(const AtgqShape& s, int64_t M, int64_t num
         l.ksplit = atgq_choose_split(groups * l.row_blocks, tiles_k, sms, kAtgqSliceTilesMma);
         l.row_exp = 0;
         l.total = atgq_align(s.num_su * M * 4);                     // int32 exponent of each (distinct su, row)
+        if (M > std::numeric_limits<int64_t>::max() / 4 / s.num_su / s.K) return "the FP16 operands do not fit int64 bytes";
+        l.a16 = l.total;
+        l.total += atgq_align(s.num_su * M * s.K * 2);              // FP16 operands of each (distinct su, row)
     }
     if (l.ksplit > 1)
     {

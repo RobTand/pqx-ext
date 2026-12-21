@@ -19,6 +19,7 @@ struct AtgqLinearParams
     void* out;                      // [M, n_total]
     float* partials;                // [ksplit, M, n_total] (ksplit > 1), else null
     int32_t* row_exp;               // [num_su, M] (MMA), else null
+    uint16_t* a16;                  // [num_su, M, K] FP16 operands RN16(RN32(x * su) * 2^-e) (MMA), else null
     int m, k, num_leaves, num_su, ksplit, x_bf16, out_fmt, n_total, total_groups;
     int row_base, h16;              // first row of this launch (row-chunked MMA grids); h16: the reduce applies mode H16
 };

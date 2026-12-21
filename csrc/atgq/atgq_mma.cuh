@@ -26,8 +26,12 @@ __device__ __forceinline__ int atgq_floor_log2(uint32_t bits)       // |A| bits,
     return -127 - lz;                               // m * 2^-149 with the top set bit of m at 22 - lz
 }
 
+__device__ __forceinline__ float atgq_pow2(int e) { return pqx_bf16_ffrom(static_cast<uint32_t>(e + 127) << 23); }   // normal e
+
+// One (su row s, row m): the row exponent e, then the FP16 operands a = RN16(RN32(x * su) * 2^-e) of the whole row (the
+// scale as two normal powers of two, exact; one RN16 rounding), so the MMA loads A instead of converting it per strip
 __device__ __forceinline__ void atgq_row_exp_one(const AtgqLinearParams& p, int64_t pair, int lane, int warp,
-                                                 uint32_t (&s_max)[kAtgqWarps], uint32_t (&s_bad)[kAtgqWarps])
+                                                 uint32_t (&s_max)[kAtgqWarps], uint32_t (&s_bad)[kAtgqWarps], int& s_e)
 {
     const int s = static_cast<int>(pair / p.m);
     const int64_t row = pair % p.m;
@@ -63,9 +67,34 @@ __device__ __forceinline__ void atgq_row_exp_one(const AtgqLinearParams& p, int6
     if (threadIdx.x == 0)
     {
         for (int w = 1; w < kAtgqWarps; ++w) { amax = s_max[w] > amax ? s_max[w] : amax; bad |= s_bad[w]; }
-        p.row_exp[static_cast<int64_t>(s) * p.m + row] = (bad || amax == 0u) ? 0 : atgq_floor_log2(amax) - 13;
+        s_e = (bad || amax == 0u) ? 0 : atgq_floor_log2(amax) - 13;
+        p.row_exp[static_cast<int64_t>(s) * p.m + row] = s_e;
     }
-    __syncthreads();                                                  // s_max / s_bad are reused by the next pair
+    __syncthreads();
+    const int e = s_e, e1 = -e < 127 ? -e : 127;                        // -e >= -114: e1 normal, -e - e1 in 0..35
+    const float s1 = atgq_pow2(e1), s2 = atgq_pow2(-e - e1);
+    uint4* ar = reinterpret_cast<uint4*>(p.a16 + (static_cast<int64_t>(s) * p.m + row) * p.k);
+    for (int64_t v = threadIdx.x; v < p.k / 8; v += kAtgqThreads)
+    {
+        const uint4 xa = xr[v], sa = sr[v];
+        const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
+        uint32_t o[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            uint32_t pr = 0u;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h)
+            {
+                const float q = pqx_bf16_fmul_hw(atgq_h2f(static_cast<uint16_t>(xw[j] >> (16 * h)), p.x_bf16),
+                                                 atgq_h2f(static_cast<uint16_t>(sw[j] >> (16 * h)), L.scale_bf16));
+                pr |= static_cast<uint32_t>(__half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q, s1), s2)))) << (16 * h);
+            }
+            o[j] = pr;
+        }
+        ar[v] = make_uint4(o[0], o[1], o[2], o[3]);
+    }
+    __syncthreads();                                                  // s_max, s_bad and s_e are reused by the next pair
 }
 
 // Blocks over the (su row s, row m) pairs (grid-stride, one pair at a time): 16 B loads of x and su, the maximum |x * su| bits and a nonfinite flag over the block
@@ -73,9 +102,10 @@ __global__ __launch_bounds__(kAtgqThreads)
 void atgq_row_exp(AtgqLinearParams p)
 {
     __shared__ uint32_t s_max[kAtgqWarps], s_bad[kAtgqWarps];
+    __shared__ int s_e;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     for (int64_t pair = blockIdx.x; pair < static_cast<int64_t>(p.num_su) * p.m; pair += gridDim.x)   // grid-stride
-        atgq_row_exp_one(p, pair, lane, warp, s_max, s_bad);
+        atgq_row_exp_one(p, pair, lane, warp, s_max, s_bad, s_e);
 }
 
 template <int BM>
@@ -84,7 +114,6 @@ struct AtgqMmaSmem
     __half a[BM][kAtgqMmaLd];                       // RN16(q * 2^-e), [row][k]
     __half b[kAtgqGroupCols][kAtgqMmaLd];           // codewords, [n][k]
     float red[BM == 16 ? 4 : 1][32][8];             // the k-warp partial sums of BM 16
-    float inv[BM][2];                               // 2^-e of each row as two normal powers of two
     int e[BM];
 };
 
@@ -127,8 +156,6 @@ __device__ __forceinline__ void atgq_mma_16(const AtgqMmaSmem<BM>& sm, int ra, i
 #endif
 }
 
-__device__ __forceinline__ float atgq_pow2(int e) { return pqx_bf16_ffrom(static_cast<uint32_t>(e + 127) << 23); }   // normal e
-
 // The K loop of one block for one rate: K2 is a template argument of the whole loop (one switch per block)
 template <int BM, int K2>
 __device__ __forceinline__ void atgq_mma_kloop(const AtgqLinearParams& p, const AtgqLeaf& L, AtgqMmaSmem<BM>& sm, int64_t row0,
@@ -159,32 +186,12 @@ __device__ __forceinline__ void atgq_mma_kloop(const AtgqLinearParams& p, const 
             bn0[0] = v[0]; bn0[4] = v[1]; bn8[0] = v[2]; bn8[4] = v[3];
         }
         const int64_t kbase = 16 * static_cast<int64_t>(kt0) + 8 * kk8;
-        uint4 sa = make_uint4(0, 0, 0, 0);
-        if (kbase < 16 * static_cast<int64_t>(kt_end)) sa = *reinterpret_cast<const uint4*>(L.su + kbase);
-        const uint32_t sw[4] = { sa.x, sa.y, sa.z, sa.w };
-        for (int r = threadIdx.x >> 3; r < BM; r += kAtgqThreads / 8)  // a = RN16(q * 2^-e), 8 inputs per thread and row
+        const uint16_t* arow = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.k + kbase;
+        for (int r = threadIdx.x >> 3; r < BM; r += kAtgqThreads / 8)  // the FP16 operands of atgq_row_exp, 16 B per load
         {
-            uint4 xa = make_uint4(0, 0, 0, 0);
-            if (row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end))
-                xa = *reinterpret_cast<const uint4*>(p.x + (row0 + r) * p.k + kbase);
-            const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w };
-            const float s1 = sm.inv[r][0], s2 = sm.inv[r][1];
-            uint32_t out[4];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j)
-            {
-                uint32_t pr = 0u;
-                #pragma unroll
-                for (int h = 0; h < 2; ++h)
-                {
-                    // IEEE products (the module builds without FTZ): exact scaling by powers of two, one RN16 rounding
-                    const float q = pqx_bf16_fmul_hw(atgq_h2f(static_cast<uint16_t>(xw[j] >> (16 * h)), p.x_bf16),
-                                                     atgq_h2f(static_cast<uint16_t>(sw[j] >> (16 * h)), L.scale_bf16));
-                    pr |= static_cast<uint32_t>(__half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q, s1), s2)))) << (16 * h);
-                }
-                out[j] = pr;
-            }
-            *reinterpret_cast<uint4*>(&sm.a[r][8 * kk8]) = make_uint4(out[0], out[1], out[2], out[3]);
+            uint4 a = make_uint4(0, 0, 0, 0);
+            if (row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end)) a = *reinterpret_cast<const uint4*>(arow + r * p.k);
+            *reinterpret_cast<uint4*>(&sm.a[r][8 * kk8]) = a;
         }
         __syncthreads();
         #pragma unroll
@@ -214,11 +221,7 @@ __device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
     atgq_slice(tiles_k, z, p.ksplit, kt_beg, kt_end);
     for (int r = threadIdx.x; r < BM; r += kAtgqThreads)
     {
-        const int e = row0 + r < p.m ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row0 + r] : 0;
-        const int e1 = -e < 127 ? -e : 127;                          // -e >= -114: e1 normal, e2 = -e - e1 in 0..35
-        sm.e[r] = e;
-        sm.inv[r][0] = atgq_pow2(e1);
-        sm.inv[r][1] = atgq_pow2(-e - e1);
+        sm.e[r] = row0 + r < p.m ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row0 + r] : 0;
     }
     float acc[MT][8];
     #pragma unroll
