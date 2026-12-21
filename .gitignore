@@ -14,3 +14,4 @@ SHA256SUMS
 *_hip.*
 *.hip
 hip_*
+!tools/hip_resource_gate.py

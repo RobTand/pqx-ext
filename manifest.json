@@ -1,6 +1,13 @@
 {
  "compat_header": "csrc/pqx_compat.cuh",
  "files": {
+  "csrc/atgq/atgq_bind.cpp": "711d0929393afd4d4c28e2c9f872969bc5ff659b82396f833cb76deccbb0598b",
+  "csrc/atgq/atgq_codeword.cuh": "1f8302cc6330bc70f35a53d43afa9377c85b329f2192b9d1e09ddc5deb70b07b",
+  "csrc/atgq/atgq_columns.cuh": "b59d42e0d4fd855bdc07ac5ff59b10a9c08dd17f101b106d3c1174721f92d7b7",
+  "csrc/atgq/atgq_guards.h": "068c4d4127f9f1182b48069298ea572fa3bf7a503db87e9675f4862fa1a05768",
+  "csrc/atgq/atgq_host.cu": "cf6c63da33a35b992aab1a00c488d76ddef002faced847facaa6829c05bdb44a",
+  "csrc/atgq/atgq_params.cuh": "869386e340a912bc1aed8dedfe59fb7b92d95db6ab01fd77f7b3d2f7d36ce7db",
+  "csrc/atgq/atgq_plan.h": "00287723c855aa59df6885c3f8f8aeb4bb72e0f96e6c26967c8197eb49f2b5d3",
   "csrc/bindings.cpp": "da7ab3d8c4c1df6060da7c13e019571b32eb968dfd4cdc3903832363e37cf1a8",
   "csrc/ext_rates/ext_rates_bind.cpp": "7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646",
   "csrc/ext_rates/ext_rates_dev.cuh": "1c9fb8e389c11edbd887579b69466e39cfd9e78da3008dcb548958b39edb57ea",
@@ -20,12 +27,12 @@
   "csrc/pqx_bf16_fused.cu": "4af859cb96af37762eecd9dde365f6bc8bd34ea19eeb38746ba2acba181a3398",
   "csrc/pqx_bf16_fused.cuh": "7b23cf861aa2def8f350fc511b80f887b538f6133e41bee30e3d208a4d158955",
   "csrc/pqx_bf16_math.cuh": "e0ba6c14301960ff7f85c903a3f3ea61db24ecc344283727798854260722045e",
-  "csrc/pqx_compat.cuh": "ef48ae11d93642430b59810ae2b845e6ef434614c11f29a0ec7b76c53ca7de49",
+  "csrc/pqx_compat.cuh": "37de85feb135b4d23dc3d52a7a32c077d39b1b597e52094fc2c0f3850e67c35d",
   "csrc/pqx_gemv_bf16_epilogue.cu": "a82b87c6c4ea28f3903445f164e420c1fcf821fc07941819edc4726e722641a3",
   "csrc/pqx_gemv_bf16_epilogue.cuh": "a0cfaf89a3b6466e00d29b53f744b124ad0949de4d01ad5a1ec360bbd1a3f857",
   "csrc/pqx_moe_bf16_swiglu.cu": "797a3518730818ee18a06cbf56f1785f84991de6c7748cdd8a2ba2cb2742149d",
   "csrc/pqx_moe_bf16_swiglu.cuh": "cf7baac259363331eae10400077bc4d629f0a13ef2a704d3c14e49541689953f",
-  "csrc/trellis_ring.cuh": "eb8c56bdde11577110a57f9f81c7038f2cb4b0a32b8ec05046d6e17ff322fb0f",
+  "csrc/trellis_ring.cuh": "4d9c7f0f9432db7318fe39729f0748a3725d7647959e4b84a233a29e33f67881",
   "csrc/vendor/LICENSE": "27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff",
   "csrc/vendor/exllamav3_ext/arch.cuh": "02de42ead5036b863b088ff5eef1e2bc3ff00ef2a78c47b7e3c032641bb62b58",
   "csrc/vendor/exllamav3_ext/compat.cuh": "dd6038fa6eb8b28df56b184e358e5633421af76eeb40bad4abc522ce6ba54f57",
@@ -494,6 +501,10 @@
    "csrc/vendor/exllamav3_ext/rocm/wmma_gemm_inst1.cu",
    "csrc/vendor/exllamav3_ext/rocm/wmma_gemm_inst2.cu",
    "csrc/vendor/exllamav3_ext/rocm/wmma_gemm_inst3.cu"
+  ],
+  "atgq": [
+   "csrc/atgq/atgq_bind.cpp",
+   "csrc/atgq/atgq_host.cu"
   ]
  },
  "stats": {

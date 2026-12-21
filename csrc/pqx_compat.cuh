@@ -122,7 +122,9 @@ PQX_REF_FN float pqx_d2f_rn_ref(double x)
 #if !defined(PQX_COMPAT_HOST_TEST)
 
 #include <cuda_fp16.h>
+#if !defined(PQX_NO_VENDOR)    // the ATGQ modules (csrc/atgq*) build without any file of csrc/vendor/
 #include "exllamav3_ext/ptx.cuh"
+#endif
 
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     #define PQX_NATIVE_PTX 1
@@ -182,6 +184,7 @@ __device__ __forceinline__ uint32_t pqx_fshr(uint32_t lo, uint32_t hi, uint32_t 
 #endif
 }
 
+#if !(PQX_HIP && defined(PQX_NO_VENDOR))    // HIP __ldcs comes from the vendored compat header
 // Streaming global load. HIP vector types are structs, and a nontemporal load takes a scalar pointer:
 // load word by word there.
 template <typename T>
@@ -198,6 +201,7 @@ __device__ __forceinline__ T pqx_ldcs(const T* p)
     return __ldcs(p);
 #endif
 }
+#endif
 
 // Round double -> float (RN) without flushing representable FP32 subnormals under --use_fast_math (-ftz=true)
 // on CUDA, and under -fgpu-flush-denormals-to-zero on HIP, where v_cvt_f32_f64 follows the FP32 denorm mode.
@@ -256,6 +260,7 @@ __device__ __forceinline__ uint32_t xr_fsr(uint32_t lo, uint32_t hi, uint32_t n)
 __device__ __forceinline__ uint32_t xr_bytesum_add(uint32_t a, uint32_t c) { return pqx_bytesum_add(a, c); }
 __device__ __forceinline__ float xr_d2f_rn(double x) { return pqx_d2f_rn(x); }
 
+#if !defined(PQX_NO_VENDOR)
 // 16 B global -> shared copy. Asynchronous on CUDA; a plain copy elsewhere, where commit and wait
 // are no-ops and the __syncwarp() that follows every wait gives the ordering.
 __device__ __forceinline__ void xr_cp16(void* smem, const void* glob)
@@ -281,6 +286,7 @@ __device__ __forceinline__ void xr_cp_wait()
     cp_async_wait<N>();
 #endif
 }
+#endif
 
 #if !PQX_HIP
 // One m16n8k16 step, c += A (16 x 16 fp16) * B (16 x 8 fp16). Every operand is a register: no
@@ -302,5 +308,44 @@ __device__ __forceinline__ void xr_mma16816(uint32_t a0, uint32_t a1, uint32_t a
 #endif
 
 }  // namespace ext_rates
+
+// Warp primitives and the gfx12 WMMA of the ATGQ kernels (csrc/atgq*), which include no vendored compat header.
+__device__ __forceinline__ void pqx_syncwarp()
+{
+#if PQX_HIP
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+#else
+    __syncwarp();
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T pqx_shfl_xor(T v, int mask)
+{
+#if PQX_HIP
+    return __shfl_xor(v, mask);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, mask);
+#endif
+}
+
+#if PQX_HIP
+typedef _Float16 pqx_v8h __attribute__((ext_vector_type(8)));
+typedef float pqx_v8f __attribute__((ext_vector_type(8)));
+// d = a (16 x 16, lane l: row l % 16, k 8 (l / 16) .. + 7) * b (lane l: column l % 16, the same k) + c (lane l:
+// column l % 16, rows 8 (l / 16) .. + 7). gfx12 only; other targets trap (atgq1_target refuses them).
+__device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v8h a, pqx_v8h b, pqx_v8f c)
+{
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+#endif
 
 #endif

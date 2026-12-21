@@ -88,3 +88,22 @@ PQX_RING_FN void pqx_ring_extract8(const uint32_t* tile, uint32_t meta, uint32_t
         pqx_ring_extract<K2, 4, 7>(tile, meta, w);
     }
 }
+
+// Pair constant of windows p and p + 1 for an even p (the gfx12 WMMA B fragment and the column route): idx_lo |
+// idx_hi << 6 | shift << 12 of the 2 words before the end of window p + 1
+PQX_RING_FN uint32_t pqx_ring_pair_meta(int k2, int p)
+{
+    const int words = 4 * k2, e = (((p + 2) * k2) >> 1) + 128 * k2;
+    const uint32_t hi = static_cast<uint32_t>(((e - 1) >> 5) - words);
+    const uint32_t lo = hi ? hi - 1u : static_cast<uint32_t>(words - 1);
+    return lo | (hi << 6) | (static_cast<uint32_t>((-e) & 31) << 12);
+}
+
+// Windows p (wa) and p + 1 (wb): window p ends ceil(k2 / 2) bits before window p + 1 (16 + 8 bits at most)
+template <int K2>
+PQX_RING_FN void pqx_ring_pair(const uint32_t* tile, uint32_t meta, uint32_t& wa, uint32_t& wb)
+{
+    const uint32_t v = pqx_ring_fshr(tile[(meta >> 6) & 63u], tile[meta & 63u], meta >> 12);
+    wb = v & 0xFFFFu;
+    wa = (v >> ((K2 + 1) >> 1)) & 0xFFFFu;
+}

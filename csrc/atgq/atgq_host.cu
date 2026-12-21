@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT
+// Atgq1LinearPlan: validation, workspace layout and launch policy of the ATGQ serving kernels (pqx_ext._atgq).
+// Every call runs on the current stream of the plan device, allocates nothing and never synchronizes.
+
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <string>
+#include "atgq/atgq_plan.h"
+#include "atgq/atgq_columns.cuh"
+
+#define ATGQ_CUDA(call)                                                                          \
+    do {                                                                                         \
+        const cudaError_t e_ = (call);                                                           \
+        TORCH_CHECK(e_ == cudaSuccess, "pqx_ext._atgq: ", #call, ": ", cudaGetErrorString(e_));  \
+    } while (0)
+
+static void atgq_launched(const char* who)
+{
+    const cudaError_t e = cudaPeekAtLastError();
+    TORCH_CHECK(e == cudaSuccess, who, ": launch failed: ", cudaGetErrorString(e));
+}
+
+static cudaStream_t atgq_stream(int device) { return at::cuda::getCurrentCUDAStream(device).stream(); }
+
+int atgq_is_hip() { return PQX_HIP; }
+
+std::string atgq1_target(int64_t device)
+{
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || device < 0 || device >= count)
+    {
+        (void) cudaGetLastError();
+        return "";
+    }
+    const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
+    cudaDeviceProp prop;
+    cudaFuncAttributes fa;
+    if (cudaGetDeviceProperties(&prop, static_cast<int>(device)) != cudaSuccess ||
+        cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(&atgq_codeword)) != cudaSuccess)
+    {
+        (void) cudaGetLastError();
+        return "";
+    }
+    if (prop.warpSize != 32) return "";
+#if PQX_HIP
+    return std::string(prop.gcnArchName).rfind("gfx1201", 0) == 0 ? "gfx1201" : "";
+#else
+    return prop.major == 12 && prop.minor == 1 && fa.binaryVersion == 121 ? "sm_121a" : "";
+#endif
+}
+
+static int target_code(const std::string& t) { return t == "sm_121a" ? kAtgqTargetSm121a : t == "gfx1201" ? kAtgqTargetGfx1201 : kAtgqTargetNone; }
+
+// A dense, contiguous, plain tensor of one of two dtypes on device, with the given sizes (-1: any)
+static void check_tensor(const at::Tensor& t, const char* name, std::initializer_list<at::ScalarType> dtypes,
+                         std::initializer_list<int64_t> sizes, int device, int64_t align)
+{
+    TORCH_CHECK(t.defined() && t.is_cuda() && t.device().index() == device, "Atgq1: ", name, " must be on cuda:", device);
+    bool ok_dtype = false;
+    for (const auto d : dtypes) ok_dtype = ok_dtype || t.scalar_type() == d;
+    TORCH_CHECK(ok_dtype, "Atgq1: ", name, " has dtype ", t.scalar_type());
+    TORCH_CHECK(t.dim() == static_cast<int64_t>(sizes.size()), "Atgq1: ", name, " must have ", sizes.size(), " dims");
+    int i = 0;
+    for (const auto s : sizes)
+    {
+        TORCH_CHECK(s < 0 || t.size(i) == s, "Atgq1: ", name, " dim ", i, " is ", t.size(i), ", want ", s);
+        ++i;
+    }
+    TORCH_CHECK(t.is_contiguous() && !t.is_neg() && !t.is_conj() && t.has_storage() && t.storage_offset() >= 0,
+                "Atgq1: ", name, " must be a contiguous plain tensor");
+    TORCH_CHECK(t.numel() == 0 || reinterpret_cast<uintptr_t>(t.data_ptr()) % align == 0, "Atgq1: ", name,
+                " must be ", align, " B aligned");
+    TORCH_CHECK((t.storage_offset() + t.numel()) * t.element_size() <= static_cast<int64_t>(t.storage().nbytes()),
+                "Atgq1: ", name, " exceeds its storage");
+}
+
+static PqxEpiSpan span_of(const at::Tensor& t, const char* name)
+{
+    return pqx_epi_span(t.defined() ? t.data_ptr() : nullptr, t.defined() ? t.numel() * t.element_size() : 0, 1, name);
+}
+
+static void check_disjoint(std::initializer_list<PqxEpiSpan> written, const std::vector<PqxEpiSpan>& read, const char* who)
+{
+    std::vector<PqxEpiSpan> w(written);
+    const char* why = pqx_epi_check_spans(w.data(), static_cast<int>(w.size()), read.data(), static_cast<int>(read.size()));
+    TORCH_CHECK(why == nullptr, who, ": ", why);
+}
+
+static void refuse_capture(int device, const char* who)
+{
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    ATGQ_CUDA(cudaStreamIsCapturing(atgq_stream(device), &st));
+    TORCH_CHECK(st == cudaStreamCaptureStatusNone, who, ": construct the plan outside graph capture");
+}
+
+void atgq_codeword_into(const at::Tensor& out)
+{
+    TORCH_CHECK(out.defined() && out.is_cuda(), "atgq_codeword_into: out must be a device tensor");
+    const int device = out.device().index();
+    check_tensor(out, "out", {at::kHalf}, {65536}, device, 4);
+    const at::cuda::CUDAGuard guard(out.device());
+    atgq_codeword<<<128, kAtgqThreads, 0, atgq_stream(device)>>>(reinterpret_cast<uint32_t*>(out.data_ptr()));
+    atgq_launched("atgq_codeword_into");
+}
+
+Atgq1LinearPlan::Atgq1LinearPlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su,
+                                 const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2)
+{
+    const size_t J = trellises.size();
+    TORCH_CHECK(J >= 1 && J <= kAtgqMaxLeaves && su.size() == J && sv.size() == J && k2.size() == J,
+                "Atgq1LinearPlan: give 1 to 4 (trellis, su, sv, k2) leaves");
+    TORCH_CHECK(trellises[0].defined() && trellises[0].is_cuda(), "Atgq1LinearPlan: trellis must be a device tensor");
+    device_ = trellises[0].device().index();
+    const at::cuda::CUDAGuard guard(trellises[0].device());
+    refuse_capture(device_, "Atgq1LinearPlan");
+    target_ = target_code(atgq1_target(device_));
+    TORCH_CHECK(target_ != kAtgqTargetNone, "Atgq1LinearPlan: this build has no native ATGQ code for cuda:", device_,
+                " (sm_121a or gfx1201)");
+    ATGQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
+    shape_.num_leaves = static_cast<int>(J);
+    shape_.K = su[0].defined() ? su[0].numel() : 0;
+    for (size_t i = 0; i < J; ++i)
+    {
+        shape_.k2[i] = k2[i];
+        shape_.n[i] = sv[i].defined() ? sv[i].numel() : 0;
+    }
+    const char* why = atgq_check_shape(shape_);
+    TORCH_CHECK(why == nullptr, "Atgq1LinearPlan: ", why);
+    const auto sdt = su[0].scalar_type();
+    TORCH_CHECK(sdt == at::kHalf || sdt == at::kBFloat16, "Atgq1LinearPlan: su and sv must be F16 or BF16");
+    scale_bf16_ = sdt == at::kBFloat16;
+    for (size_t i = 0; i < J; ++i)
+    {
+        const int64_t K = shape_.K, N = shape_.n[i];
+        check_tensor(trellises[i], "trellis", {at::kShort}, {K / 16, N / 16, 8 * k2[i]}, device_, 16);
+        check_tensor(su[i], "su", {sdt}, {K}, device_, 2);
+        check_tensor(sv[i], "sv", {sdt}, {N}, device_, 2);
+        su_idx_[i] = static_cast<int>(i);
+        for (size_t j = 0; j < i; ++j)
+            if (su_idx_[j] == static_cast<int>(j) && su[j].view(at::kShort).equal(su[i].view(at::kShort)))
+            {
+                su_idx_[i] = su_idx_[j];
+                break;
+            }
+    }
+    int row[kAtgqMaxLeaves] = {}, distinct = 0;          // the exponent row of each first leaf of an su, in leaf order
+    for (size_t i = 0; i < J; ++i)
+        if (su_idx_[i] == static_cast<int>(i)) row[i] = distinct++;
+    for (size_t i = 0; i < J; ++i) su_idx_[i] = row[su_idx_[i]];
+    shape_.num_su = distinct;
+    trellises_ = trellises;
+    su_ = su;
+    sv_ = sv;
+}
+
+int64_t Atgq1LinearPlan::workspace_bytes(int64_t rows, int64_t selected) const
+{
+    TORCH_CHECK(rows >= 0 && rows <= kAtgqI32Max, "Atgq1LinearPlan.workspace_bytes: rows must be in [0, 2^31)");
+    TORCH_CHECK(selected >= -1, "Atgq1LinearPlan.workspace_bytes: selected must be -1 (full plan) or >= 0");
+    if (selected >= 0)
+    {
+        TORCH_CHECK(shape_.num_leaves == 1, "Atgq1LinearPlan.workspace_bytes: selected columns need a single-leaf plan");
+        return 0;                                   // the column route keeps every partial sum in registers
+    }
+    return atgq_workspace_bytes(shape_, rows, num_sms_);
+}
+
+void Atgq1LinearPlan::decode_tiles_into(const at::Tensor& tile_ids, const at::Tensor& out) const
+{
+    const char* who = "Atgq1LinearPlan.decode_tiles_into";
+    TORCH_CHECK(shape_.num_leaves == 1, who, ": needs a single-leaf plan");
+    check_tensor(tile_ids, "tile_ids", {at::kInt}, {-1}, device_, 4);
+    const int64_t G = tile_ids.size(0), K = shape_.K;
+    check_tensor(out, "out", {at::kHalf}, {G, K, 16}, device_, 4);
+    if (G == 0) return;
+    check_disjoint({span_of(out, "out")}, {span_of(tile_ids, "tile_ids"), span_of(trellises_[0], "trellis"),
+                                           span_of(su_[0], "su"), span_of(sv_[0], "sv")}, who);
+    const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
+    const int64_t tiles_k = K / 16, per = (kAtgqI32Max / tiles_k) * kAtgqWarps;   // ids per launch: grid.x fits int32
+    for (int64_t g0 = 0; g0 < G; g0 += per)
+    {
+        AtgqTilesParams p;
+        p.trellis = reinterpret_cast<const uint32_t*>(trellises_[0].data_ptr());
+        p.ids = tile_ids.data_ptr<int32_t>() + g0;
+        p.out = reinterpret_cast<uint16_t*>(out.data_ptr()) + g0 * K * 16;
+        p.g = G - g0 < per ? G - g0 : per;
+        p.tiles_k = static_cast<int>(tiles_k);
+        p.tiles_n = static_cast<int>(shape_.n[0] / 16);
+        p.k2 = static_cast<int>(shape_.k2[0]);
+        const int64_t blocks = (p.g * tiles_k + kAtgqWarps - 1) / kAtgqWarps;
+        atgq_decode_tiles<<<static_cast<unsigned>(blocks), kAtgqThreads, 0, atgq_stream(device_)>>>(p);
+        atgq_launched(who);
+    }
+}
+
+std::vector<at::Tensor> Atgq1LinearPlan::resident_tensors() const
+{
+    std::vector<at::Tensor> r;
+    for (int i = 0; i < shape_.num_leaves; ++i)
+    {
+        r.push_back(trellises_[i]);
+        r.push_back(su_[i]);
+        r.push_back(sv_[i]);
+    }
+    return r;
+}
+
+std::map<std::string, int64_t> Atgq1LinearPlan::info() const
+{
+    return {{"abi", kAtgq1AbiVersion}, {"target", target_}, {"m_gemv", kAtgqMGemv}, {"lut", 0},
+            {"group_cols", kAtgqGroupCols}, {"num_leaves", shape_.num_leaves}, {"k", shape_.K},
+            {"n_total", atgq_total_n(shape_)}, {"num_su", shape_.num_su}, {"num_sms", num_sms_},
+            {"scale_bf16", scale_bf16_}, {"device", device_}};
+}

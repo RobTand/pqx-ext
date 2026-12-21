@@ -280,9 +280,12 @@ def rocm_extensions_depend_on_headers_and_recompile_includers():
         T = load_setup(tree)
         with env(ROCM_HOME=td, PQX_EXT_COMPRESS=None), fake_torch(hip=True):
             exts = {e.name: e for e in T.extensions(list(T.MODULES))[0]}
-        assert sorted(exts) == ["pqx_ext._C", "pqx_ext._ext_rates", "pqx_ext._optionb"]
+        assert sorted(exts) == ["pqx_ext._C", "pqx_ext._atgq", "pqx_ext._ext_rates", "pqx_ext._optionb"]
         for e in exts.values():
-            assert "build/hip_src/" + T.M["rocm_force_include"] in e.depends, e.name
+            if e.name.startswith("pqx_ext._atgq"):   # the ATGQ modules: no forced include and no vendored header
+                assert not any("/vendor/" in d for d in e.depends), e.name
+            else:
+                assert "build/hip_src/" + T.M["rocm_force_include"] in e.depends, e.name
             assert "setup.py" in e.depends, e.name
             assert "build/hip_src/csrc/pqx_compat.cuh" in e.depends or e.name == "pqx_ext._C", e.name
             assert not (set(e.depends) & set(e.sources)), e.name

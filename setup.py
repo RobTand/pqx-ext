@@ -1,4 +1,6 @@
-"""Build pqx_ext._C, pqx_ext._optionb and pqx_ext._ext_rates from the sources in manifest.json, on CUDA and on ROCm.
+"""Build pqx_ext._C, pqx_ext._optionb, pqx_ext._ext_rates and pqx_ext._atgq from the sources in manifest.json, on CUDA and
+on ROCm. The ATGQ modules (csrc/atgq*) build with -DPQX_NO_VENDOR, the csrc include directory only, no forced include,
+and the resource reports (-Xptxas=-v; ROCm -Rpass-analysis=kernel-resource-usage) that tools gate.
 A command that builds an extension imports torch: build against the installed torch with
 `pip install --no-build-isolation .`. sdist, egg_info, dist_info, check, clean and the display options (--version,
 --help, ...) import no torch and run no nvcc.
@@ -13,7 +15,7 @@ PQX_FORCE_PORTABLE_BITOPS=1 (ROCm) selects the exact integer forms of csrc/pqx_c
 Host and device objects get -ffile-prefix-map for the source tree (/pqx-src) and the Python, torch and toolkit
 prefixes (/pqx-dep-N); the link drops run-time search paths into those prefixes (e.g. from the LDSHARED of a
 conda-built Python).
-PQX_EXT_MODULES: comma-separated subset of C,optionb,ext_rates (default: all three).
+PQX_EXT_MODULES: comma-separated subset of C,optionb,ext_rates,atgq (default: all).
 PQX_EXT_COMPRESS=0 stores device code uncompressed."""
 import contextlib
 import importlib.util
@@ -31,7 +33,7 @@ from setuptools import setup
 
 ROOT = Path(__file__).resolve().parent
 M = json.loads((ROOT / "manifest.json").read_text())
-MODULES = ("C", "optionb", "ext_rates")
+MODULES = ("C", "optionb", "ext_rates", "atgq")
 _META_CMDS = frozenset({"sdist", "egg_info", "dist_info", "check", "clean"})
 _SYSTEM = re.compile(r"/(usr|lib|lib64|etc|bin|sbin|opt/(rocm|cuda)[^/]*)(/.*)?|/(opt)?")
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.M)
@@ -281,16 +283,21 @@ def extensions(modules: list):
         if any("gpu-rdc" in f for f in fmap):
             dev += ["-fno-gpu-rdc"]
         inc = [str(base / d) for d in M["include_dirs"]]
-        srcs = {"C": M["sources"]["rocm"], "optionb": M["sources"]["optionb"], "ext_rates": M["sources"]["ext_rates"]}
+        srcs = {"C": M["sources"]["rocm"], **{m: M["sources"][m] for m in MODULES[1:]}}
         for s in sorted({s for v in srcs.values() for s in v}) if changed else ():   # every module: staging is shared
             if deleted_input or changed & {(base / s).resolve(), *((ROOT / h).resolve() for h in header_closure([s], base, dirs, force_inc))}:
                 for p in (base / s, base / hip_name(Path(s))):     # Ninja has no ROCm depfile: make it recompile s
                     if p.is_file():
                         os.utime(p)
-        built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]], include_dirs=inc.copy(),
-                        extra_compile_args={"cxx": ["-O3"] + force + fmap, "nvcc": list(dev)},
-                        depends=header_closure(srcs[m], base, dirs, force_inc) + ["setup.py"],
-                        libraries=["hipblas"] if m == "C" else []) for m in modules}
+        own = ["-O3", "-DUSE_ROCM=1", "-DPQX_NO_VENDOR", "-fgpu-flush-denormals-to-zero", "-Rpass-analysis=kernel-resource-usage"]
+        own += fmap + (["--offload-compress"] if compress else [])
+        atgq = lambda m: m.startswith("atgq")
+        built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]],
+                        include_dirs=[str(base / "csrc")] if atgq(m) else inc.copy(),
+                        extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if atgq(m) else force + fmap),
+                                            "nvcc": list(own if atgq(m) else dev)},
+                        depends=(header_closure(srcs[m], base, ["csrc"]) if atgq(m) else header_closure(srcs[m], base, dirs, force_inc))
+                        + ["setup.py"], libraries=["hipblas"] if m == "C" else []) for m in modules}
     else:
         nvcc = subprocess.run([os.path.join(cpp_extension.CUDA_HOME, "bin", "nvcc"), "--version"],
                               capture_output=True, text=True, check=True).stdout
@@ -316,10 +323,12 @@ def extensions(modules: list):
         optb += ["-DOPTB_L2_EVICT_FIRST=1"] if os.environ.get("OPTB_L2_EVICT_FIRST") == "1" else []
         args = {"C": {"cxx": ["-O3"] + fmap, "nvcc": dev},
                 "optionb": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": optb},
-                "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl}}
-        srcs = {"C": M["sources"]["cuda"], "optionb": M["sources"]["optionb"], "ext_rates": M["sources"]["ext_rates"]}
-        built = {m: ext(f"pqx_ext._{m}", srcs[m], include_dirs=inc.copy(), extra_compile_args=args[m],
-                        depends=["setup.py"]) for m in modules}
+                "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl},
+                "atgq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,
+                         "nvcc": dev + hidden + reglvl + ["-DPQX_NO_VENDOR"]}}
+        srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}
+        built = {m: ext(f"pqx_ext._{m}", srcs[m], include_dirs=[str(ROOT / "csrc")] if m.startswith("atgq") else inc.copy(),
+                        extra_compile_args=args[m], depends=["setup.py"]) for m in modules}
 
     class BuildExtension(cpp_extension.BuildExtension):
         def build_extensions(self):
