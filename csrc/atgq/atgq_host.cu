@@ -6,7 +6,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <string>
 #include "atgq/atgq_plan.h"
-#include "atgq/atgq_gemv.cuh"
+#include "atgq/atgq_mma.cuh"
 
 #define ATGQ_CUDA(call)                                                                          \
     do {                                                                                         \
@@ -274,7 +274,16 @@ void Atgq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const
         }
         return;
     }
-    TORCH_CHECK(false, who, ": M > ", kAtgqMGemv, " needs the MMA route");
+    p.row_exp = reinterpret_cast<int32_t*>(work.data_ptr());
+    atgq_row_exp<<<static_cast<unsigned>((c.M * p.num_su + kAtgqWarps - 1) / kAtgqWarps), kAtgqThreads, 0, st>>>(p);
+    atgq_launched(who);
+    const int bm = c.M <= 16 ? 16 : c.M <= 256 ? 64 : 128;
+    const int64_t row_blocks = (c.M + bm - 1) / bm;
+    TORCH_CHECK(row_blocks <= 65535, who, ": M is too large for one launch");
+    const dim3 grid(static_cast<unsigned>(p.total_groups), static_cast<unsigned>(row_blocks));
+    const AtgqKernel mma = bm == 16 ? atgq_mma_small : bm == 64 ? atgq_mma_tiled_c2 : atgq_mma_tiled_c1;
+    mma<<<grid, kAtgqThreads, 0, st>>>(p);
+    atgq_launched(who);
 }
 
 std::vector<at::Tensor> Atgq1LinearPlan::resident_tensors() const
@@ -292,7 +301,7 @@ std::vector<at::Tensor> Atgq1LinearPlan::resident_tensors() const
 std::map<std::string, int64_t> Atgq1LinearPlan::info() const
 {
     return {{"abi", kAtgq1AbiVersion}, {"target", target_}, {"m_gemv", kAtgqMGemv}, {"lut", 0},
-            {"group_cols", kAtgqGroupCols}, {"num_leaves", shape_.num_leaves}, {"k", shape_.K},
+            {"group_cols", kAtgqGroupCols}, {"tile_bm_small", 16}, {"tile_bm_c2", 64}, {"tile_bm_c1", 128}, {"num_leaves", shape_.num_leaves}, {"k", shape_.K},
             {"n_total", atgq_total_n(shape_)}, {"num_su", shape_.num_su}, {"num_sms", num_sms_},
             {"scale_bf16", scale_bf16_}, {"device", device_}};
 }

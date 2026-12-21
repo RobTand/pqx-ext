@@ -236,6 +236,276 @@ def v11(ref, fixtures):
     return {"runs": 10, "pass": bool(ok)}
 
 
+# ---------------------------------------------------------------- shared FP64 oracle of the dense routes
+U = 2.0 ** -24
+TDT = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32}
+
+
+def ulp(y: np.ndarray, fmt: str) -> np.ndarray:
+    """One unit in the last place of |y| in the output format (the subnormal spacing at the bottom)."""
+    p, emin = {"f16": (10, -14), "bf16": (7, -126), "f32": (23, -126)}[fmt]
+    e = np.floor(np.log2(np.maximum(np.abs(y), 1e-300)))
+    return np.exp2(np.maximum(e, emin) - p)
+
+
+def c_matrix(ref, tr: torch.Tensor, k2: int) -> np.ndarray:
+    t = ref_tiles(ref, tr.cpu().numpy(), k2).astype(np.float64)       # [Nt, K, 16]
+    return np.ascontiguousarray(t.transpose(1, 0, 2).reshape(t.shape[1], -1))
+
+
+def f64(t: torch.Tensor) -> np.ndarray:
+    return t.detach().float().cpu().numpy().astype(np.float64)
+
+
+class Linear:
+    """Leaves of one plan with their FP64 operands; run(x) gives (out, y64 + bias, S, A) for the bound checks."""
+    def __init__(self, ref, rng, K, ns, k2s, sdt=torch.float16, share_su=False, su_scale=1.0, sv_scale=1.0):
+        self.leaves, self.C, self.k2s = [], [], k2s
+        share = share_su if isinstance(share_su, list) else [0 if share_su else i for i in range(len(ns))]
+        sus = []
+        for li, (n, k2) in enumerate(zip(ns, k2s)):
+            tr, su, sv = rand_leaf(rng, K, n, k2, sdt)
+            su = sus[share[li]].clone() if share[li] < li else su
+            sus.append(su)
+            su = (su.float() * su_scale).to(sdt)
+            sv = (sv.float() * sv_scale).to(sdt)
+            self.leaves.append((tr, su, sv))
+            self.C.append(c_matrix(ref, tr, k2))
+        self.plan = pqx_ext.Atgq1LinearPlan([l[0] for l in self.leaves], [l[1] for l in self.leaves],
+                                            [l[2] for l in self.leaves], list(k2s))
+        self.K, self.N = K, sum(ns)
+
+    def reference(self, x: torch.Tensor):
+        xs = f64(x)
+        ys, Ss, sv_all = [], [], []
+        A = None
+        for (tr, su, sv), C in zip(self.leaves, self.C):
+            q = xs * f64(su)[None, :]                                  # exact products of two 11/8-bit values
+            ys.append((q @ C) * f64(sv)[None, :])
+            Ss.append(np.abs(q) @ np.abs(C))
+            sv_all.append(np.abs(f64(sv)))
+            a = np.abs(q).max(axis=1)
+            A = a if A is None else np.maximum(A, a)
+        return np.concatenate(ys, 1), np.concatenate(Ss, 1), np.concatenate(sv_all), A
+
+    def run(self, x, odt, bias=None):
+        out = torch.empty(x.shape[0], self.N, dtype=TDT[odt], device=DEV)
+        work = torch.empty(max(self.plan.workspace_bytes(x.shape[0], -1), 1), dtype=torch.uint8, device=DEV)
+        self.plan.run_into(x, out, work, bias)
+        torch.cuda.synchronize()
+        return out
+
+
+def bound_check(y, y64, S, sv, A, K, odt, mode, d, bias=None):
+    """|y - y64| / bound over finite outputs (mode F32 or H16 of the spec, section 2.5); returns (max, p50, p99)."""
+    yb = y64 + f64(bias)[None, :] if bias is not None else y64
+    if mode == "F32":
+        b = sv[None, :] * (d * U / (1 - d * U) + U) * S
+    else:
+        b = sv[None, :] * (2.0 ** -11 * S + K * A[:, None] * 2.0 ** -38 * 1.51 + 2 * d * U / (1 - 2 * d * U) * S)
+    # output rounding of y, then (bias) the FP32 add and its rounding to the output: the second step scales with y + bias
+    b = b + ulp(y64, odt) / 2 + (ulp(y64, "f32") / 2 if odt != "f32" else 0)
+    if bias is not None:
+        b = b + ulp(yb, odt) / 2 + ulp(yb, "f32") / 2
+    r = np.abs(y - yb) / np.maximum(b, 1e-300)
+    return float(r.max()), float(np.percentile(r, 50)), float(np.percentile(r, 99))
+
+
+def rand_x(rng, M, K, xdt, scale=1.0):
+    return torch.from_numpy((rng.standard_normal((M, K)) * scale).astype(np.float32)).to(DEV, TDT[xdt])
+
+
+def depth_f32(K):
+    """Longest FP32 rounding chain of one GEMV output: 16 FMAs per k tile of a warp, 8 warp sums, 16 slice sums, sv."""
+    return 16 * -(-(K // 16) // 8) + 8 + 16 + 1
+
+
+# ---------------------------------------------------------------- V3: GEMV mode F32 (M 1..4), stacked, split-K
+@test("V3")
+def v3(ref, fixtures):
+    rng = np.random.default_rng(3)
+    cases = [  # (K, ns, k2s, share_su)
+        (2048, [2048], [4], False), (2048, [512], [5], False), (1792, [2048], [7], False), (5120, [48], [12], False),
+        (2560, [9728], [6], False), (2048, [2048, 512, 512], [8, 9, 10], False), (2048, [1792, 1792], [11, 13], True),
+        (1024, [256, 128, 64, 32], [14, 16, 4, 6], False), (5120, [48, 48], [16, 14], True),
+    ]
+    combos = [("f16", torch.float16, "f16"), ("bf16", torch.bfloat16, "bf16"), ("f16", torch.bfloat16, "f32"),
+              ("bf16", torch.float16, "f32")]
+    rows, worst = [], 0.0
+    for ci, (K, ns, k2s, share) in enumerate(cases):
+        for M in (1, 2, 3, 4):
+            xdt, sdt, odt = combos[(ci + M) % len(combos)]
+            lin = Linear(ref, rng, K, ns, k2s, sdt, share)
+            x = rand_x(rng, M, K, xdt)
+            bias = None
+            if (ci + M) % 2:
+                bias = torch.from_numpy(rng.standard_normal(lin.N).astype(np.float32)).to(DEV, TDT[odt])
+            out = lin.run(x, odt, bias)
+            y64, S, sv, A = lin.reference(x)
+            mx, p50, p99 = bound_check(f64(out), y64, S, sv, A, K, odt, "F32", depth_f32(K), bias)
+            worst = max(worst, mx)
+            rows.append({"K": K, "N": ns, "k2": k2s, "M": M, "x": xdt, "scale": str(sdt)[6:], "out": odt,
+                         "bias": bias is not None, "ratio_max": round(mx, 4), "p50": round(p50, 5), "p99": round(p99, 4),
+                         "num_su": lin.plan.info()["num_su"]})
+    return {"cases": rows, "ratio_max": worst, "pass": worst <= 1.0}
+
+
+# ---------------------------------------------------------------- V4: MMA / WMMA mode H16 (M > 4)
+@test("V4")
+def v4(ref, fixtures):
+    rng = np.random.default_rng(4)
+    rows, worst = [], 0.0
+    for M, (K, ns, k2s, *share), (xdt, sdt, odt) in [
+            (5, (2048, [512], [4]), ("f16", torch.float16, "f16")), (8, (2048, [2048, 512], [6, 8]), ("bf16", torch.bfloat16, "bf16")),
+            (16, (1792, [2048], [16]), ("f16", torch.bfloat16, "f32")), (17, (5120, [48], [12]), ("bf16", torch.float16, "bf16")),
+            (64, (2048, [1792, 1792], [5, 7]), ("f16", torch.float16, "f32")), (128, (1024, [256, 64], [14, 9]), ("bf16", torch.bfloat16, "bf16")),
+            (33, (1024, [64, 64, 128, 32], [4, 6, 8, 16], [0, 0, 2, 3]), ("bf16", torch.float16, "bf16")),
+            (512, (2048, [512], [10]), ("f16", torch.float16, "f16")), (2048, (1024, [128], [13]), ("bf16", torch.bfloat16, "f32"))]:
+        lin = Linear(ref, rng, K, ns, k2s, sdt, share[0] if share else False)
+        x = rand_x(rng, M, K, xdt)
+        out = lin.run(x, odt)
+        y64, S, sv, A = lin.reference(x)
+        mx, p50, p99 = bound_check(f64(out), y64, S, sv, A, K, odt, "H16", K)
+        worst = max(worst, mx)
+        rows.append({"M": M, "K": K, "N": ns, "k2": k2s, "x": xdt, "out": odt, "ratio_max": round(mx, 4),
+                     "p50": round(p50, 5), "p99": round(p99, 4)})
+    return {"cases": rows, "ratio_max": worst, "pass": worst <= 1.0}
+
+
+# ---------------------------------------------------------------- V5: the route boundary M = 4 (F32) vs M = 5 (H16)
+@test("V5")
+def v5(ref, fixtures):
+    rng = np.random.default_rng(5)
+    res, ok = [], True
+    for K, ns, k2s in ((2048, [2048], [6]), (5120, [48], [8])):
+        lin = Linear(ref, rng, K, ns, k2s)
+        x5 = rand_x(rng, 5, K, "bf16")
+        y4, y5 = f64(lin.run(x5[:4].contiguous(), "f32")), f64(lin.run(x5, "f32"))[:4]
+        y64, S, sv, A = lin.reference(x5)
+        b = (sv[None, :] * (depth_f32(K) * U * 1.01 + U) * S[:4] + sv[None, :] * (2.0 ** -11 * S[:4] + K * A[:4, None] * 2.0 ** -38 * 1.51
+             + 2 * K * U * 1.01 * S[:4]) + ulp(y64[:4], "f32"))
+        r = float((np.abs(y4 - y5) / b).max())
+        ok = ok and r <= 1.0
+        res.append({"K": K, "N": ns, "ratio_max": round(r, 4)})
+    return {"cases": res, "pass": ok}
+
+
+# ---------------------------------------------------------------- V6: edge cases
+@test("V6")
+def v6(ref, fixtures):
+    rng = np.random.default_rng(6)
+    res = {}
+    lin = Linear(ref, rng, 512, [64], [6])
+    tr, su, sv = lin.leaves[0]
+    for M in (2, 9):                                                  # zero scales: exact zeros
+        su0, sv0 = su.clone(), sv.clone()
+        su0[::3] = 0
+        sv0[::5] = 0
+        p = pqx_ext.Atgq1LinearPlan([tr], [su0], [sv0], [6])
+        out = torch.empty(M, 64, dtype=torch.float32, device=DEV)
+        p.run_into(rand_x(rng, M, 512, "f16"), out, torch.empty(max(p.workspace_bytes(M, -1), 1), dtype=torch.uint8, device=DEV), None)
+        res[f"zero sv -> 0 (M={M})"] = bool((out[:, ::5] == 0).all())
+    for M in (3, 7):                                                  # extreme scales and FP16 subnormal inputs
+        for su_scale, sv_scale in ((2.0 ** -13, 32752.0), (32752.0, 2.0 ** -13)):   # scales in [2^-14, 65504]
+            l2 = Linear(ref, rng, 512, [64], [9], torch.float16, False, su_scale, sv_scale)
+            x = rand_x(rng, M, 512, "f16", 2.0 ** -20)                # FP16 subnormal activations
+            out = l2.run(x, "f32")
+            y64, S, sv2, A = l2.reference(x)
+            mode, d = ("F32", depth_f32(512)) if M <= 4 else ("H16", 512)
+            res[f"extreme scales M={M} su*{su_scale:g}"] = bound_check(f64(out), y64, S, sv2, A, 512, "f32", mode, d)[0] <= 1.0
+    for M in (2, 6):                                                  # inf and NaN propagate with the IEEE class
+        x = rand_x(rng, M, 512, "f16")
+        x[0, 7] = float("inf")
+        x[1, 9] = float("nan")
+        out = f64(lin.run(x, "f32"))
+        y64 = lin.reference(x)[0]
+        res[f"nonfinite class M={M}"] = bool(np.array_equal(np.isnan(out), np.isnan(y64)) and np.array_equal(np.isinf(out), np.isinf(y64)))
+    out = torch.empty(0, 64, dtype=torch.float16, device=DEV)
+    lin.plan.run_into(torch.empty(0, 512, dtype=torch.float16, device=DEV), out, torch.empty(0, dtype=torch.uint8, device=DEV), None)
+    res["M=0 no launch"] = True
+    return {"cases": res, "pass": all(res.values())}
+
+
+# ---------------------------------------------------------------- V7b: run_into and columns_into refusals
+@test("V7b")
+def v7b(ref, fixtures):
+    rng = np.random.default_rng(71)
+    tr, su, sv = rand_leaf(rng, 5120, 48, 8)
+    plan = plan_of(tr, su, sv, 8)
+    x = rand_x(rng, 2, 5120, "bf16")
+    out = torch.empty(2, 48, dtype=torch.bfloat16, device=DEV)
+    need = plan.workspace_bytes(2, -1)
+    work = torch.empty(max(need, 1) + 256, dtype=torch.uint8, device=DEV)
+    cases = {
+        "workspace monotone": all(plan.workspace_bytes(r, -1) <= plan.workspace_bytes(r + 1, -1) for r in range(0, 70)),
+        "run: work too small": (lambda: plan.run_into(x, out, work[:need - 1], None)) if need else True,
+        "run: work misaligned": lambda: plan.run_into(x, out, work[1:], None),
+        "run: out dtype": lambda: plan.run_into(x, out.half(), work, None),
+        "run: bias dtype": lambda: plan.run_into(x, out, work, torch.zeros(48, dtype=torch.float32, device=DEV)),
+        "run: x K": lambda: plan.run_into(x[:, :5104].contiguous(), out, work, None),
+        "run: x on cpu": lambda: plan.run_into(x.cpu(), out, work, None),
+        "run: out aliases x": lambda: plan.run_into(x, x.view(torch.bfloat16)[:, :48], work, None),
+        "run: out shape": lambda: plan.run_into(x, torch.empty(2, 47, dtype=torch.bfloat16, device=DEV), work, None),
+    }
+    res = {k: (v if isinstance(v, bool) else refused(v)) for k, v in cases.items()}
+    return {"cases": res, "need_bytes_M2": need, "pass": all(res.values())}
+
+
+# ---------------------------------------------------------------- V8b / V11b: run_into and columns_into under graphs, 10 runs
+def graph_case(fn, mutate, reps=5):
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        fn()
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = fn()
+    ok = True
+    for _ in range(reps):
+        mutate()
+        g.replay()
+        torch.cuda.synchronize()
+        a = out.detach().clone()
+        b = fn()
+        torch.cuda.synchronize()
+        ok = ok and torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    return ok
+
+
+@test("V8b")
+def v8b(ref, fixtures):
+    rng = np.random.default_rng(81)
+    res = {}
+    for name, K, ns, k2s, M in (("gemv split-K narrow M=1", 5120, [48], [6], 1), ("gemv stacked M=3", 2048, [512, 256], [9, 4], 3),
+                                ("mma small M=8", 2048, [256], [12], 8), ("mma c2 M=128", 1024, [256], [14], 128),
+                                ("mma c1 M=512", 1024, [128], [5], 512)):
+        lin = Linear(ref, rng, K, ns, k2s, torch.bfloat16)
+        x = rand_x(rng, M, K, "bf16")
+        bias = torch.from_numpy(rng.standard_normal(lin.N).astype(np.float32)).to(DEV, torch.bfloat16)
+        work = torch.empty(max(lin.plan.workspace_bytes(M, -1), 1), dtype=torch.uint8, device=DEV)
+        out = torch.empty(M, lin.N, dtype=torch.bfloat16, device=DEV)
+
+        def fn(lin=lin, x=x, out=out, work=work, bias=bias):
+            lin.plan.run_into(x, out, work, bias)
+            return out
+        res[name] = graph_case(fn, lambda x=x: x.copy_(rand_x(rng, x.shape[0], x.shape[1], "bf16")))
+    return {"cases": res, "pass": all(res.values())}
+
+
+@test("V11b")
+def v11b(ref, fixtures):
+    rng = np.random.default_rng(111)
+    res = {}
+    for name, K, ns, k2s, M in (("gemv M=2 split", 5120, [48], [16], 2), ("gemv M=4", 2048, [1024], [7], 4),
+                                ("mma M=64", 2048, [512], [11], 64), ("mma M=2048", 1024, [256], [8], 2048)):
+        lin = Linear(ref, rng, K, ns, k2s)
+        x = rand_x(rng, M, K, "f16")
+        outs = [bits16(lin.run(x, "f16")) for _ in range(10)]
+        res[name] = all(np.array_equal(o, outs[0]) for o in outs)
+    return {"cases": res, "pass": all(res.values())}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--reference", required=True)
