@@ -6,11 +6,11 @@
 // kernels contract a = RN16(q * 2^-e) with the decoded FP16 codewords in FP32 (m16n8k16 on CUDA, the gfx12 WMMA on
 // HIP) and store ldexp(FP64(acc) * FP64(sv), e) with one rounding, then the bias; with split-K they write FP32 partials
 // that atgq_splitk_reduce sums in slice order before the same epilogue.
-// Block: BM rows x 64 columns (4 tiles of one leaf), 8 warps, k steps of 64 (4 k tiles). Per step the 8 warps decode the
-// 16 tiles into shared memory as FP16 in [n][k] order and every thread stages 8 consecutive inputs of its rows (one
-// 16 B load of x and of su); 2^-e is the product of two normal powers of two per row (exact, as ldexpf).
-//   BM 16 (small M): 4 column warps x 2 k warps (two k tiles each), summed in shared memory before the epilogue.
-//   BM 64, 128 (tiled, configs c2 and c1): 2 row warps x 4 column warps, BM / 32 m16 tiles per warp.
+// Block: BM rows (16, 64, 128) x 64 columns (4 tiles of one leaf), 8 warps, k steps of 64 (4 k tiles). Warp w takes
+// column tile w % 4 and k half w / 4 (two k tiles of every step) over all BM rows (BM / 16 m16 tiles); its lanes decode
+// the warp's B fragments straight from the trellis words into registers (no decoded B in shared memory). A = RN16(q *
+// 2^-e) of atgq_row_exp is staged in shared memory, double-buffered (16 B loads, one barrier per step), and the next
+// step's A rows and trellis words are in flight while this step's MMAs run. The two k halves meet in shared memory.
 
 #include "atgq/atgq_gemv.cuh"
 
@@ -109,12 +109,10 @@ void atgq_row_exp(AtgqLinearParams p)
 }
 
 template <int BM>
-struct AtgqMmaSmem
+union AtgqMmaSmem
 {
-    __half a[BM][kAtgqMmaLd];                       // RN16(q * 2^-e), [row][k]
-    __half b[kAtgqGroupCols][kAtgqMmaLd];           // codewords, [n][k]
-    float red[BM == 16 ? 4 : 1][32][8];             // the k-warp partial sums of BM 16
-    int e[BM];
+    __half a[2][BM][kAtgqMmaLd];                    // RN16(q * 2^-e), [row][k], double-buffered k steps
+    float red[BM][kAtgqGroupCols];                  // the k-half 1 sums, after the K loop
 };
 
 // Fragment element j of warp tile accumulator -> (row, column) within the 16 x 16 warp tile
@@ -129,117 +127,236 @@ __device__ __forceinline__ void atgq_acc_pos(int lane, int j, int& r, int& c)
 #endif
 }
 
-// The 16 x 16 x 16 product of rows ra.. of As (k offset ko) and columns no.. of Bs
-template <int BM>
-__device__ __forceinline__ void atgq_mma_16(const AtgqMmaSmem<BM>& sm, int ra, int no, int ko, int lane, float (&acc)[8])
-{
+// The trellis words of one tile that a lane decodes into its B fragment, read one k step ahead
 #if PQX_HIP
-    const pqx_v8h a = *reinterpret_cast<const pqx_v8h*>(&sm.a[ra + (lane & 15)][ko + 8 * (lane >> 4)]);
-    const pqx_v8h b = *reinterpret_cast<const pqx_v8h*>(&sm.b[no + (lane & 15)][ko + 8 * (lane >> 4)]);
-    pqx_v8f c;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) c[i] = acc[i];
-    c = pqx_wmma_f16(a, b, c);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) acc[i] = c[i];
-#else
-    const int g = lane >> 2, t = lane & 3;
-    const uint32_t* a_lo = reinterpret_cast<const uint32_t*>(&sm.a[ra + g][ko + 2 * t]);
-    const uint32_t* a_hi = reinterpret_cast<const uint32_t*>(&sm.a[ra + g + 8][ko + 2 * t]);
-    const uint32_t a0 = a_lo[0], a1 = a_hi[0], a2 = a_lo[4], a3 = a_hi[4];
-    #pragma unroll
-    for (int h = 0; h < 2; ++h)
+// gfx12 WMMA B: lane L holds column n = L % 16, k rows 8 (L / 16) .. + 7: the window pairs (2 pi, 2 pi + 1), pi = 4 (L / 16)
+// .. + 3, at stream positions 32 (n % 8) + 4 (n / 8) + 8 (pi % 4) + 2 (pi / 4) (two words and a funnel shift each)
+template <int K2>
+struct AtgqMmaWords
+{
+    uint32_t u[8];
+};
+
+template <int K2>
+struct AtgqMmaMeta
+{
+    uint32_t m[4];
+    __device__ __forceinline__ explicit AtgqMmaMeta(int lane)
     {
-        const uint32_t* pb = reinterpret_cast<const uint32_t*>(&sm.b[no + 8 * h + g][ko + 2 * t]);
-        ext_rates::xr_mma16816(a0, a1, a2, a3, pb[0], pb[4], acc[4 * h], acc[4 * h + 1], acc[4 * h + 2], acc[4 * h + 3]);
+        const int n = lane & 15;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+        {
+            const int pi = 4 * (lane >> 4) + j;
+            m[j] = pqx_ring_pair_meta(K2, 32 * (n & 7) + 4 * (n >> 3) + 8 * (pi & 3) + 2 * (pi >> 2));
+        }
     }
-#endif
+};
+
+template <int K2>
+__device__ __forceinline__ void atgq_mma_load_b(const uint32_t* tile, const AtgqMmaMeta<K2>& mt, AtgqMmaWords<K2>& w)
+{
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { w.u[2 * j] = tile[mt.m[j] & 63u]; w.u[2 * j + 1] = tile[(mt.m[j] >> 6) & 63u]; }
 }
 
-// The K loop of one block for one rate: K2 is a template argument of the whole loop (one switch per block)
+template <int K2>
+__device__ __forceinline__ pqx_v8h atgq_mma_decode_b(const AtgqMmaWords<K2>& w, const AtgqMmaMeta<K2>& mt)
+{
+    uint32_t h[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        uint32_t wa, wb;
+        pqx_ring_pair_words<K2>(w.u[2 * j], w.u[2 * j + 1], mt.m[j], wa, wb);
+        h[j] = atgq_h2bits(atgq_cw2(wa, wb));
+    }
+    pqx_v8h b;
+    __builtin_memcpy(&b, h, sizeof b);
+    return b;
+}
+#else
+// m16n8k16 B: lane L = 4 g + t decodes its own 8 windows (atgq_lane_cw order): b0, b1 of n8 half 0, then of half 1
+template <int K2>
+struct AtgqMmaWords
+{
+    PqxRingWords<K2> r;
+};
+
+template <int K2>
+struct AtgqMmaMeta
+{
+    uint32_t m, m3;
+    __device__ __forceinline__ explicit AtgqMmaMeta(int lane)
+        : m(pqx_ring_lane_meta(K2, lane)), m3(K2 >= 14 ? pqx_ring_lane_meta(K2, lane, 3) : 0u) {}
+};
+
+template <int K2>
+__device__ __forceinline__ void atgq_mma_load_b(const uint32_t* tile, const AtgqMmaMeta<K2>& mt, AtgqMmaWords<K2>& w)
+{
+    pqx_ring_load<K2>(tile, mt.m, mt.m3, w.r);
+}
+
+template <int K2>
+__device__ __forceinline__ void atgq_mma_decode_b(const AtgqMmaWords<K2>& w, const AtgqMmaMeta<K2>& mt, uint32_t (&b)[4])
+{
+    uint32_t win[8];
+    pqx_ring_extract8_words<K2>(w.r, mt.m, win, mt.m3);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) b[i] = atgq_h2bits(atgq_cw2(win[2 * i], win[2 * i + 1]));
+}
+#endif
+
+// What a thread stages into shared memory per k step: A rows (16 B of 8 inputs each), and its warp's 2 tiles' words
+template <int BM, int K2>
+struct AtgqMmaStage
+{
+    static constexpr int kRowsPerThread = (BM * 8 + kAtgqThreads - 1) / kAtgqThreads;   // 16 B loads of the BM x 64 step
+    uint4 a[kRowsPerThread];
+    AtgqMmaWords<K2> w[2];
+};
+
+// Issue the global loads of k step kt0: A rows of atgq_row_exp, and the words of tiles (kt0 + 2 wk + h, wn)
+template <int BM, int K2>
+__device__ __forceinline__ void atgq_mma_fetch(const AtgqLinearParams& p, const AtgqLeaf& L, int64_t row0, int col0, int ntiles,
+                                               int tiles_n, int kt0, int kt_end, int wn, int wk, const AtgqMmaMeta<K2>& mt,
+                                               AtgqMmaStage<BM, K2>& st)
+{
+    const int64_t kbase = 16 * static_cast<int64_t>(kt0) + 8 * (threadIdx.x & 7);
+    const uint16_t* arow = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.k + kbase;
+    #pragma unroll
+    for (int i = 0; i < AtgqMmaStage<BM, K2>::kRowsPerThread; ++i)
+    {
+        const int r = (threadIdx.x >> 3) + (kAtgqThreads / 8) * i;
+        st.a[i] = make_uint4(0, 0, 0, 0);
+        if (r < BM && row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end))
+            st.a[i] = *reinterpret_cast<const uint4*>(arow + atgq_a16_row_offset(r, p.k));
+    }
+    if (wn < ntiles)
+        #pragma unroll
+        for (int h = 0; h < 2; ++h)
+        {
+            const int kt = kt0 + 2 * wk + h;
+            if (kt < kt_end)
+                atgq_mma_load_b<K2>(L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + wn) * 4 * K2, mt, st.w[h]);
+        }
+}
+
+template <int BM, int K2>
+__device__ __forceinline__ void atgq_mma_stage_a(AtgqMmaSmem<BM>& sm, int buf, const AtgqMmaStage<BM, K2>& st)
+{
+    #pragma unroll
+    for (int i = 0; i < AtgqMmaStage<BM, K2>::kRowsPerThread; ++i)
+    {
+        const int r = (threadIdx.x >> 3) + (kAtgqThreads / 8) * i;
+        if (r < BM) *reinterpret_cast<uint4*>(&sm.a[buf][r][8 * (threadIdx.x & 7)]) = st.a[i];
+    }
+}
+
+// The K loop of one block for one rate. Warp w: column tile wn = w % 4 of the group, k half wk = w / 4 (k tiles
+// 2 wk, 2 wk + 1 of every 4-tile step), all BM rows (BM / 16 m16 tiles). Its lanes decode the warp's B fragments from
+// the trellis words in registers (no shared-memory B); A comes from shared memory, double-buffered: one barrier per
+// step, and the next step's A rows and words are in flight while this step's MMAs run.
 template <int BM, int K2>
 __device__ __forceinline__ void atgq_mma_kloop(const AtgqLinearParams& p, const AtgqLeaf& L, AtgqMmaSmem<BM>& sm, int64_t row0,
-                                               int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wm, int wk,
-                                               float (&acc)[BM == 16 ? 1 : BM / 32][8])
+                                               int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
+                                               float (&acc)[BM / 16][8])
 {
-    constexpr int WK = BM == 16 ? 2 : 1, MT = BM == 16 ? 1 : BM / 32;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int kk8 = threadIdx.x & 7;                                  // this thread's 8 inputs of every staged row
-    for (int kt0 = kt_beg; kt0 < kt_end; kt0 += 4)
+    constexpr int MT = BM / 16;
+    const int lane = threadIdx.x & 31;
+    const AtgqMmaMeta<K2> mt(lane);
+    if (kt_beg >= kt_end) return;
+    // one k step from stage cur (A already in shared buffer buf), the next step's loads into stage nxt; the two stages
+    // alternate by name (no stage is copied: a copied 128 B stage went to scratch at 128 rows on gfx1201)
+    const auto step = [&](int kt0, int buf, AtgqMmaStage<BM, K2>& cur, AtgqMmaStage<BM, K2>& nxt) -> bool
     {
-        __syncthreads();                                              // the previous step's reads are done
-        #pragma unroll
-        for (int hf = 0; hf < 2; ++hf)                                // decode: warp w -> tiles w and w + 8 of 16
-        {
-            const int ti = warp + 8 * hf, kk = ti >> 2, tn = ti & 3, kt = kt0 + kk, c = lane >> 2, r = 2 * (lane & 3);
-            uint32_t v[4] = { 0u, 0u, 0u, 0u };
-            if (kt < kt_end && tn < ntiles)
-            {
-                const uint32_t* tile = L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + tn) * 4 * L.k2;
-                __half2 cw[4];
-                atgq_lane_cw<K2>(tile, lane, cw);
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] = atgq_h2bits(cw[i]);
-            }
-            uint32_t* bn0 = reinterpret_cast<uint32_t*>(&sm.b[16 * tn + c][16 * kk + r]);   // (k, k + 1) pairs: 4 B stores
-            uint32_t* bn8 = reinterpret_cast<uint32_t*>(&sm.b[16 * tn + c + 8][16 * kk + r]);
-            bn0[0] = v[0]; bn0[4] = v[1]; bn8[0] = v[2]; bn8[4] = v[3];
-        }
-        const int64_t kbase = 16 * static_cast<int64_t>(kt0) + 8 * kk8;
-        const uint16_t* arow = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.k + kbase;
-        for (int r = threadIdx.x >> 3; r < BM; r += kAtgqThreads / 8)  // the FP16 operands of atgq_row_exp, 16 B per load
-        {
-            uint4 a = make_uint4(0, 0, 0, 0);
-            if (row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end)) a = *reinterpret_cast<const uint4*>(arow + atgq_a16_row_offset(r, p.k));
-            *reinterpret_cast<uint4*>(&sm.a[r][8 * kk8]) = a;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (int ks = 0; ks < 4; ++ks)
-        {
-            if (WK == 2 && (ks >> 1) != wk) continue;
+        const bool more = kt0 + 4 < kt_end;
+        if (more) atgq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt0 + 4, kt_end, wn, wk, mt, nxt);
+        if (wn < ntiles)
             #pragma unroll
-            for (int m = 0; m < MT; ++m)
-                atgq_mma_16<BM>(sm, wm * (MT * 16) + 16 * m, 16 * wn, 16 * ks, lane, acc[m]);
-        }
+            for (int h = 0; h < 2; ++h)
+            {
+                const int ks = 2 * wk + h;
+                if (kt0 + ks >= kt_end) continue;
+#if PQX_HIP
+                const pqx_v8h b = atgq_mma_decode_b<K2>(cur.w[h], mt);
+                #pragma unroll
+                for (int m = 0; m < MT; ++m)
+                {
+                    const pqx_v8h a = *reinterpret_cast<const pqx_v8h*>(&sm.a[buf][16 * m + (lane & 15)][16 * ks + 8 * (lane >> 4)]);
+                    pqx_v8f c;
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) c[i] = acc[m][i];
+                    c = pqx_wmma_f16(a, b, c);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[m][i] = c[i];
+                }
+#else
+                uint32_t b[4];
+                atgq_mma_decode_b<K2>(cur.w[h], mt, b);
+                const int g = lane >> 2, t = lane & 3;
+                #pragma unroll
+                for (int m = 0; m < MT; ++m)
+                {
+                    const uint32_t* a_lo = reinterpret_cast<const uint32_t*>(&sm.a[buf][16 * m + g][16 * ks + 2 * t]);
+                    const uint32_t* a_hi = reinterpret_cast<const uint32_t*>(&sm.a[buf][16 * m + g + 8][16 * ks + 2 * t]);
+                    const uint32_t a0 = a_lo[0], a1 = a_hi[0], a2 = a_lo[4], a3 = a_hi[4];
+                    ext_rates::xr_mma16816(a0, a1, a2, a3, b[0], b[1], acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
+                    ext_rates::xr_mma16816(a0, a1, a2, a3, b[2], b[3], acc[m][4], acc[m][5], acc[m][6], acc[m][7]);
+                }
+#endif
+            }
+        if (more) atgq_mma_stage_a<BM, K2>(sm, buf ^ 1, nxt);
+        __syncthreads();                                              // the next buffer is staged; this one is read
+        return more;
+    };
+    AtgqMmaStage<BM, K2> s0{}, s1{};
+    atgq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, mt, s0);
+    atgq_mma_stage_a<BM, K2>(sm, 0, s0);
+    __syncthreads();
+    for (int kt0 = kt_beg; ; kt0 += 8)
+    {
+        if (!step(kt0, 0, s0, s1)) break;
+        if (!step(kt0 + 4, 1, s1, s0)) break;
     }
 }
 
+// BM rows from row0 of the call
 template <int BM>
-__device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
+__device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p, int64_t row0)
 {
-    constexpr int WK = BM == 16 ? 2 : 1, MT = BM == 16 ? 1 : BM / 32;
+    constexpr int MT = BM / 16;
     __shared__ AtgqMmaSmem<BM> sm;
+    __shared__ int s_e[BM];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = blockIdx.x, z = blockIdx.z;
-    const int64_t row0 = p.row_base + static_cast<int64_t>(blockIdx.y) * BM;
     const AtgqLeaf L = atgq_pick_leaf(p, atgq_leaf_of_group(p, g));
     const int col0 = (g - L.group_begin) * kAtgqGroupCols, ntiles = (L.n - col0) / 16 < 4 ? (L.n - col0) / 16 : 4;
-    const int wn = warp & 3, wm = WK == 2 ? 0 : warp >> 2, wk = WK == 2 ? warp >> 2 : 0;
+    const int wn = warp & 3, wk = warp >> 2;
     const int tiles_k = p.k / 16, tiles_n = L.n / 16;
     int kt_beg, kt_end;
     atgq_slice(tiles_k, z, p.ksplit, kt_beg, kt_end);
     for (int r = threadIdx.x; r < BM; r += kAtgqThreads)
-    {
-        sm.e[r] = row0 + r < p.m ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row0 + r] : 0;
-    }
+        s_e[r] = row0 + r < p.m ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row0 + r] : 0;
     float acc[MT][8];
     #pragma unroll
     for (int m = 0; m < MT; ++m)
         #pragma unroll
         for (int j = 0; j < 8; ++j) acc[m][j] = 0.0f;
-    ATGQ_K2_SWITCH(L.k2, (atgq_mma_kloop<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wm, wk, acc)));
-    if (WK == 2)
-    {
-        __syncthreads();
-        if (wk == 1)
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) sm.red[wn][lane][j] = acc[0][j];
-        __syncthreads();
-        if (wk == 1) return;
+    ATGQ_K2_SWITCH(L.k2, (atgq_mma_kloop<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, acc)));
+    __syncthreads();                                                  // the K loop's A reads are done: red reuses a
+    if (wk == 1)
         #pragma unroll
-        for (int j = 0; j < 8; ++j) acc[0][j] = acc[0][j] + sm.red[wn][lane][j];
-    }
+        for (int m = 0; m < MT; ++m)
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+            {
+                int r, c;
+                atgq_acc_pos(lane, j, r, c);
+                sm.red[16 * m + r][16 * wn + c] = acc[m][j];
+            }
+    __syncthreads();
+    if (wk == 1) return;
     #pragma unroll
     for (int m = 0; m < MT; ++m)
         #pragma unroll
@@ -247,21 +364,36 @@ __device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
         {
             int r, c;
             atgq_acc_pos(lane, j, r, c);
-            const int rr = wm * (MT * 16) + 16 * m + r;
+            const int rr = 16 * m + r;
+            const float s = acc[m][j] + sm.red[rr][16 * wn + c];      // k half 0, then k half 1
             const int64_t row = row0 + rr;
             const int lc = col0 + 16 * wn + c;
             if (row >= p.m || lc >= L.n) continue;
             const int64_t o = row * p.n_total + L.col_offset + lc;
             if (p.ksplit > 1)
-                p.partials[static_cast<int64_t>(z) * p.m * p.n_total + o] = acc[m][j];
+                p.partials[static_cast<int64_t>(z) * p.m * p.n_total + o] = s;
             else
             {
-                const double y = ldexp(static_cast<double>(acc[m][j]) * static_cast<double>(atgq_h2f(L.sv[lc], L.scale_bf16)), sm.e[rr]);
+                const double y = ldexp(static_cast<double>(s) * static_cast<double>(atgq_h2f(L.sv[lc], L.scale_bf16)), s_e[rr]);
                 atgq_store_f64(p.out, o, y, p.bias, L.col_offset + lc, p.out_fmt);
             }
         }
 }
 
-__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_small(AtgqLinearParams p) { atgq_mma_body<16>(p); }
-__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_tiled_c1(AtgqLinearParams p) { atgq_mma_body<128>(p); }   // 2 per SM
-__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_tiled_c2(AtgqLinearParams p) { atgq_mma_body<64>(p); }
+#define ATGQ_MMA_ROW0(BM) (p.row_base + static_cast<int64_t>(blockIdx.y) * (BM))
+__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_small(AtgqLinearParams p) { atgq_mma_body<16>(p, ATGQ_MMA_ROW0(16)); }
+__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_tiled_c2(AtgqLinearParams p) { atgq_mma_body<64>(p, ATGQ_MMA_ROW0(64)); }
+// 128 rows. CUDA: 64 accumulators per lane and two k steps of A in flight need the register file of one block per SM
+// (at 2 per SM, 128 registers, it spilled). gfx1201: the 128-row body kept 272 B of scratch at any bound, so the block
+// runs its rows as two 64-row passes.
+#if PQX_HIP
+__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_tiled_c1(AtgqLinearParams p)
+{
+    atgq_mma_body<64>(p, ATGQ_MMA_ROW0(128));
+    __syncthreads();                                                  // the second pass reuses the shared memory
+    atgq_mma_body<64>(p, ATGQ_MMA_ROW0(128) + 64);
+}
+#else
+__global__ __launch_bounds__(kAtgqThreads, 1) void atgq_mma_tiled_c1(AtgqLinearParams p) { atgq_mma_body<128>(p, ATGQ_MMA_ROW0(128)); }
+#endif
+#undef ATGQ_MMA_ROW0
