@@ -86,8 +86,9 @@ returns `"sm_121a"`, `"gfx1201"` or `""`; a plan refuses a device without native
     query and the launch; every dimension and product is checked before a launch, and grids split at 65,535 rows.
 - `Atgq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit)`: routed experts. A role
   is `codec=1` (ATGQ k2 4..14, 16, rotation 0) or `codec=0` (legacy mul1/rtq1 k2 2..14, 16 on the 128-padded shape,
-  rotation 0..3 with Had128). `run_into(x, ids, weights, out, work)` routes on the device: `M <= 8` rows run mode F32
-  (`atgq_moe_gu`, `atgq_moe_down`), more rows mode H16 (`atgq_moe_rowexp`, `atgq_moe_gu_mma`, `atgq_moe_down_mma`;
+  rotation 0..3 with Had128). `run_into(x, ids, weights, out, work)` routes on the device: `M <= 8` rows, and sparse
+  calls of `M * topk <= 4 * E` slots for the `E` local experts, run mode F32 (`atgq_moe_gu`, `atgq_moe_down`); more
+  rows run mode H16 (`atgq_moe_rowexp`, `atgq_moe_gu_mma`, `atgq_moe_down_mma`;
   a legacy weight enters the FP16 MMA as `RN16(mul1)`, as in the legacy GEMM). The device table is exactly
   `48 * E * R + 4 * E` bytes; `g2l` is checked for range and uniqueness at construction.
 - Every `*_into` call takes caller workspace (one written span, disjoint from every buffer, 256 B aligned; operands
