@@ -16,7 +16,7 @@ constexpr int kAtgqMGemv = 8;                       // rows served by the F32 GE
 constexpr int kAtgqGroupCols = 64;                  // output columns of one GEMV or MMA block (4 tiles)
 constexpr int kAtgqMaxSplit = 64;                   // split-K slices of one call
 constexpr int kAtgqSliceTilesGemv = 32;             // k tiles per GEMV slice at least (4 per warp; measured, see below)
-constexpr int kAtgqSliceTilesGemvSat = 256;         // the same on a saturated grid (2 or more blocks per SM; 32 per warp)
+constexpr int kAtgqSliceTilesSat = 256;            // k tiles per slice on a saturated grid, both routes (2 or more blocks per SM)
 constexpr int kAtgqSliceTilesMma = 8;               // k tiles per MMA slice at least (two k steps of 64)
 constexpr int64_t kAtgqWorkAlign = 256;
 constexpr int64_t kAtgqI32Max = std::numeric_limits<int32_t>::max();
@@ -103,18 +103,19 @@ static inline AtgqSlots atgq_slots_uniform(int64_t sms, int64_t per_sm)
     return s;
 }
 
-// Split-K slices of a pass of `blocks` blocks over `slots` concurrent blocks. None at two or more waves, nor (sms > 0,
-// the MMA route) at two or more blocks per SM: a saturated MMA grid ran slower split (152 groups on 64 CUs, 0.69 to
-// 0.79x, A/B f9bF1DdXScX), while a GEMV grid of 128 groups over 1,792 k tiles ran 1.19x faster split (70B down, M = 1,
-// b17 against b23 receipts); its short slices are bounded by slice_tiles instead. Below, the
+// Split-K slices of a pass of `blocks` blocks over `slots` concurrent blocks. None at two or more waves. A saturated grid
+// (two or more blocks per SM) splits only a deep K, in slices of kAtgqSliceTilesSat: split into short slices, 2560x9728
+// (152 groups, 160 k tiles) ran 0.69 to 0.79x in the MMA route (A/B f9bF1DdXScX) and 0.87x in the GEMV route (A/B
+// f9bm4dD4q4T), while the 70B down projection (128 groups over 1,792 k tiles: two waves of 96 slots, the second one third
+// full) ran 1.19x faster split in 3 (GEMV, M = 1, b17 against b23 receipts). Below, the
 // count with the fewest waves per unit of work, ceil(blocks * ks / slots) / ks (the smallest of equal ones), so an
 // underfilled grid fills the device and a wave tail is not left a quarter full. Each slice keeps at least `slice_tiles`
 // k tiles; at most kAtgqMaxSplit slices. No byte floor (an underfilled narrow projection splits). GEMV slices of 8 to 13
 // k tiles ran 5 to 30 % slower than 1 or 2 slices on gfx1201, slices of 43 or more 8 to 32 % faster (A/B f9bF1DdXScX):
 // a GEMV slice keeps 32 k tiles.
-static inline int atgq_choose_split(int64_t blocks, int64_t tiles_k, int64_t slots, int64_t slice_tiles, int64_t sms)
+static inline int atgq_choose_split(int64_t blocks, int64_t tiles_k, int64_t slots, int64_t slice_tiles)
 {
-    if (blocks <= 0 || slots <= 0 || blocks >= 2 * slots || (sms > 0 && blocks >= 2 * sms)) return 1;
+    if (blocks <= 0 || slots <= 0 || blocks >= 2 * slots) return 1;
     int64_t cap = tiles_k / slice_tiles;
     cap = cap < kAtgqMaxSplit ? cap : kAtgqMaxSplit;
     int64_t best = 1, best_w = atgq_cdiv(blocks, slots);
@@ -145,10 +146,8 @@ static inline const char* atgq_layout(const AtgqShape& s, int64_t M, const AtgqS
     {
         l.rows = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : 8;
         l.row_blocks = 1;
-        // a saturated grid splits only a deep K: 2560x9728 (152 groups on 64 CUs) ran 0.87 to 0.89x with 32-tile slices,
-        // 28672x8192 (128 groups) 1.08 to 1.12x with 597-tile slices (A/B f9bm4dD4q4T)
         l.ksplit = atgq_choose_split(groups, tiles_k, slots.gemv[l.rows == 1 ? 0 : l.rows == 2 ? 1 : l.rows == 4 ? 2 : 3],
-                                     groups >= 2 * slots.sms ? kAtgqSliceTilesGemvSat : kAtgqSliceTilesGemv, 0);
+                                     groups >= 2 * slots.sms ? kAtgqSliceTilesSat : kAtgqSliceTilesGemv);
     }
     else
     {
@@ -156,8 +155,9 @@ static inline const char* atgq_layout(const AtgqShape& s, int64_t M, const AtgqS
         l.bm = M <= 16 ? 16 : M <= 256 ? 64 : 128;
         l.row_blocks = atgq_cdiv(M, l.bm);
         if (groups > kAtgqI32Max / l.row_blocks) return "the MMA grid does not fit int32 blocks";
-        l.ksplit = atgq_choose_split(groups * l.row_blocks, tiles_k, slots.mma[l.bm == 16 ? 0 : l.bm == 64 ? 1 : 2],
-                                     kAtgqSliceTilesMma, slots.sms);
+        const int64_t blocks = groups * l.row_blocks;
+        l.ksplit = atgq_choose_split(blocks, tiles_k, slots.mma[l.bm == 16 ? 0 : l.bm == 64 ? 1 : 2],
+                                     blocks >= 2 * slots.sms ? kAtgqSliceTilesSat : kAtgqSliceTilesMma);
         l.row_exp = 0;
         l.total = atgq_align(s.num_su * M * 4);                     // int32 exponent of each (distinct su, row)
         if (M > std::numeric_limits<int64_t>::max() / 4 / s.num_su / s.K) return "the FP16 operands do not fit int64 bytes";
