@@ -463,6 +463,12 @@ Atgq1MoePlan::Atgq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
     table_.copy_(host);
     planes_.push_back(span_of(g2l, "g2l"));
     planes_.push_back(span_of(table_, "table"));
+    const char* why = pqx_epi_check_spans(nullptr, 0, planes_.data(), static_cast<int>(planes_.size()));
+    TORCH_CHECK(why == nullptr, who, ": ", why);
+    planes_.erase(std::remove_if(planes_.begin(), planes_.end(), [] (const PqxEpiSpan& s) { return s.hi == s.lo; }), planes_.end());
+    std::sort(planes_.begin(), planes_.end(), [] (const PqxEpiSpan& a, const PqxEpiSpan& b) { return a.lo < b.lo; });
+    for (const PqxEpiSpan& s : planes_)
+        plane_end_max_.push_back(plane_end_max_.empty() || s.hi > plane_end_max_.back() ? s.hi : plane_end_max_.back());
     trellises_ = trellises;
     su_ = su;
     sv_ = sv;
@@ -515,7 +521,7 @@ void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
     const PqxEpiSpan r[3] = {span_of(x, "x"), span_of(ids, "ids"), span_of(weights, "weights")};
     check_disjoint(w, 2, r, 3, who);
-    check_disjoint(w, 2, planes_.data(), static_cast<int>(planes_.size()), who);
+    for (const PqxEpiSpan& s : w) TORCH_CHECK(!writes_plane(s), who, ": a written buffer overlaps an input");
     uint8_t* wb = work.data_ptr<uint8_t>();
     const uint8_t* t = table_.data_ptr<uint8_t>();
     AtgqMoeParams p{reinterpret_cast<const AtgqMoeEntry*>(t), reinterpret_cast<const int32_t*>(t + 48 * E_ * R_),
@@ -570,6 +576,13 @@ void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
         atgq_moe_reduce<<<rblocks, kAtgqThreads, 0, st>>>(p);
         atgq_launched(who);
     }
+}
+
+bool Atgq1MoePlan::writes_plane(const PqxEpiSpan& w) const
+{
+    if (w.hi == w.lo) return false;
+    const auto n = std::lower_bound(planes_.begin(), planes_.end(), w.hi, [] (const PqxEpiSpan& s, uintptr_t v) { return s.lo < v; }) - planes_.begin();
+    return n > 0 && plane_end_max_[n - 1] > w.lo;                     // a plane starting before w ends after w starts
 }
 
 std::vector<at::Tensor> Atgq1MoePlan::resident_tensors() const

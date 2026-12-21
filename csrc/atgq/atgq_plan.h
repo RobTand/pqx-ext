@@ -61,7 +61,9 @@ private:
     const char* layout(int64_t rows, Layout& l) const;
     std::vector<at::Tensor> trellises_, su_, sv_;
     at::Tensor g2l_, table_;                         // table_: exactly 48 E R + 4 E bytes: the entries, then the order
-    std::vector<PqxEpiSpan> planes_;                 // every plane span, built once (read only in run_into's checks)
+    std::vector<PqxEpiSpan> planes_;                 // every nonempty plane span, checked once, sorted by start
+    std::vector<uintptr_t> plane_end_max_;           // [i]: the largest end of planes_[0 .. i]
+    bool writes_plane(const PqxEpiSpan& w) const;    // w overlaps a plane (O(log planes): run_into's check)
     int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
     int device_ = 0, act_ = 0;
     bool staged_ = true;                             // every role ATGQ: the decode kernels run the staged decode
