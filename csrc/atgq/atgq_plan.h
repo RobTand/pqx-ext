@@ -64,5 +64,6 @@ private:
     std::vector<PqxEpiSpan> planes_;                 // every plane span, built once (read only in run_into's checks)
     int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
     int device_ = 0, act_ = 0;
+    bool staged_ = true;                             // every role ATGQ: the decode kernels run the staged decode
     float limit_ = 0.0f;
 };

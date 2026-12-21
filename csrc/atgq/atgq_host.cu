@@ -432,6 +432,7 @@ Atgq1MoePlan::Atgq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
         const int64_t role = static_cast<int64_t>(i) % R_, e = static_cast<int64_t>(i) / R_;
         const bool down = role == R_ - 1, atgq = codec[i] == 1;
         TORCH_CHECK(codec[i] == 0 || codec[i] == 1, who, ": codec must be 1 (atgq1) or 0 (legacy mul1 / rtq1)");
+        staged_ = staged_ && atgq;
         TORCH_CHECK(atgq ? (atgq_valid_k2(k2[i]) && rotation[i] == 0) : (legacy_k2(k2[i]) && rotation[i] >= 0 && rotation[i] <= 3), who,
                     ": entry ", i, ": atgq1 needs k2 in 4..14, 16 and rotation 0; legacy needs k2 in 2..14, 16 and rotation 0..3");
         const int64_t K = down ? I : H, N = down ? H : I;
@@ -526,11 +527,13 @@ void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
                     static_cast<int>(M), static_cast<int>(H_), static_cast<int>(I_), static_cast<int>(Ia_), static_cast<int>(topk_),
                     static_cast<int>(E_), static_cast<int>(R_), x.scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
                     weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16 ? 1 : 0, act_, 0,
-                    static_cast<int>(ceil_to(H_, 128)), limit_};
+                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = atgq_stream(device_);
     const bool h16 = moe_h16(M);
-    const unsigned g_gu = static_cast<unsigned>(Ia_ / 128), g_dn = static_cast<unsigned>(atgq_cdiv(H_, 128));
+    const int64_t cols = staged_ ? 64 : kAtgqMoeCols;                  // decode column group (the H16 MMA: 128)
+    const unsigned g_gu = static_cast<unsigned>(Ia_ / cols), g_dn = static_cast<unsigned>(atgq_cdiv(H_, cols));
+    const unsigned m_gu = static_cast<unsigned>(Ia_ / 128), m_dn = static_cast<unsigned>(atgq_cdiv(H_, 128));
     const char* x0 = static_cast<const char*>(x.data_ptr());
     const char* i0 = static_cast<const char*>(ids.data_ptr());
     const char* w0 = static_cast<const char*>(weights.data_ptr());
@@ -558,7 +561,8 @@ void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
             const MoeKernel role = stage ? (h16 ? atgq_moe_down_mma : atgq_moe_down) : (h16 ? atgq_moe_gu_mma : atgq_moe_gu);
             for (p.chunk_base = 0; p.chunk_base < chunks; p.chunk_base += kAtgqGridY)   // grid.y parts (static count)
             {
-                const dim3 grid(stage ? g_dn : g_gu, static_cast<unsigned>(chunks - p.chunk_base < kAtgqGridY ? chunks - p.chunk_base : kAtgqGridY));
+                const dim3 grid(h16 ? (stage ? m_dn : m_gu) : (stage ? g_dn : g_gu),
+                                static_cast<unsigned>(chunks - p.chunk_base < kAtgqGridY ? chunks - p.chunk_base : kAtgqGridY));
                 role<<<grid, kAtgqThreads, 0, st>>>(p);
                 atgq_launched(who);
             }

@@ -12,6 +12,8 @@
 //                    gelu_tanh, or relu2_no_mul. act [S, Ia] FP32 (zeros from I to Ia).
 //   atgq_moe_down    the same over H, input act: y [S, H] FP32 per slot, unreduced.
 //   atgq_moe_reduce  out[t] = cast(sum over slots k in order of w_k * y_k) in FP32; inactive slots add nothing.
+// A layer whose roles are all ATGQ runs the decode kernels as the GEMV's staged core over 64-column groups (p.staged,
+// atgq_moe_staged_*); a layer with a legacy role keeps the 128-column decode below (its output had128 needs 128 columns).
 // A role is ATGQ (q = RN32(in * su), atgq1_cubic codewords, y = RN32(acc * sv)) or legacy mul1/rtq1 on the 128-padded
 // shape (weight (1774 (z - 510) - 476) / 2^18, exact in FP32; rotation in: q = had128(in * suh) per 128 inputs; out:
 // y = had128(acc) * svh per 128 outputs). A warp takes 128 inputs at a time; lane l holds tiles l >> 3 and (l >> 3) + 4
@@ -52,6 +54,7 @@ struct AtgqMoeParams
     int m, h, i, ia, topk, e, r, x_bf16, ids_i64, w_fmt, act_kind, stage;   // stage of atgq_moe_rowexp: 0 gu, 1 down
     int hp;                         // H rounded up to 128 (the gate/up operand row)
     float limit;
+    int staged;                     // every role is ATGQ: the decode kernels run the staged decode over 64-column groups
 };
 
 // BODY once per legacy rate (mul1 / rtq1: k2 2..14 and 16), with constexpr int K2 bound
@@ -230,19 +233,17 @@ __device__ __forceinline__ void atgq_moe_tiles(const AtgqMoeEntry& E, int tn0, i
                     acc[r][tt][0] = a; acc[r][tt][1] = b;
                 }
             };
-            if constexpr (ROWS == 1)                          // one row: the 4 lane quarters' words in flight together
-            {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) quarter(i);
-            }
-            else                                              // 4 rows: one quarter at a time (unrolled, 240 VGPRs on
-            {                                                 // gfx1201 and 0.85 to 0.95x at 4-slot chunks)
-                #pragma unroll 1
-                for (int i = 0; i < 4; ++i) quarter(i);
-            }
+            #pragma unroll 1                                  // one quarter at a time: the kernel's register count is
+            for (int i = 0; i < 4; ++i) quarter(i);           // the largest of its paths, and the staged decode shares it
         }
     }
 }
+
+struct AtgqMoeStagedSmem
+{
+    uint4 tiles[kAtgqWarps][64];                    // a warp's 4 tiles of one k row (k2 <= 16: at most 64 uint4)
+    float q[kAtgqWarps][kAtgqMoeRows][16];          // its q of that k row for the chunk's rows
+};
 
 struct AtgqMoeSmem
 {
@@ -250,6 +251,7 @@ struct AtgqMoeSmem
     {
         float q[kAtgqWarps][kAtgqMoeRows][kAtgqMoeCols];
         float red[kAtgqWarps][kAtgqMoeRows][kAtgqMoeCols];
+        AtgqMoeStagedSmem st;                       // the staged decode (red is written after a barrier)
     } u;
     float y[2][kAtgqMoeRows][kAtgqMoeCols];         // gate (or the only role), up
 };
@@ -368,6 +370,131 @@ __device__ __forceinline__ bool atgq_moe_chunk(const AtgqMoeParams& p, int64_t c
     return true;
 }
 
+// The activation of column n (n < ia) from the gate value gv and the up value uv (role outputs after sv); 0 past I
+__device__ __forceinline__ float atgq_moe_act(const AtgqMoeParams& p, int n, float gv, float uv)
+{
+    if (n >= p.i) return 0.0f;
+    if (p.act_kind == kAtgqActRelu2) return gv > 0.0f ? pqx_bf16_fmul(gv, gv) : (gv != gv ? gv : 0.0f);
+    if (p.act_kind == kAtgqActGeluTanh)
+    {
+        const float t = tanhf(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv));
+        return 0.5f * gv * (1.0f + t) * uv;
+    }
+    return pqx_moe_swiglu_one(gv, uv, p.limit, 1.0f);
+}
+
+// ---------------------------------------------------------------- staged decode (p.staged: every role ATGQ)
+// The GEMV's staged core over a 64-column group g of one role: the 8 warps take every 8th k tile; per k tile a warp
+// stages q = RN32(in * su) of the chunk's ROWS rows (in: the token row of x, or the slot row of act) and the 4 tiles'
+// words (16 B loads, the next k tile's in flight), and atgq_gemv_tile sums them (lane l: tile l / 8, columns l % 8 and
+// + 8, all 16 k rows). The block sums its warps in a fixed order into y[r][col] = RN32(sum * sv).
+template <int K2, int ROWS, bool GU>
+__device__ __forceinline__ void atgq_moe_staged_range(const AtgqMoeParams& p, const AtgqMoeEntry& E, const int32_t (&slot)[kAtgqMoeRows],
+                                                      int tn0, int ntiles, AtgqMoeStagedSmem& st, float (&acc)[ROWS][2])
+{
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 7, t = lane >> 3;
+    uint32_t meta[4], meta3[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+    {
+        meta[i] = pqx_ring_lane_meta(K2, 4 * c + i);
+        meta3[i] = K2 >= 14 ? pqx_ring_lane_meta(K2, 4 * c + i, 3) : 0u;
+    }
+    const int tiles_k = E.kp / 16, chunks = ntiles * K2;
+    const int64_t kstride = static_cast<int64_t>(E.np / 16) * K2;    // uint4 per k row of tiles
+    const uint4* src = reinterpret_cast<const uint4*>(E.trellis) + static_cast<int64_t>(tn0) * K2;
+    uint4* stage = st.tiles[warp];
+    int kt = warp;
+    uint4 pre0 = make_uint4(0, 0, 0, 0), pre1 = pre0;
+    if (kt < tiles_k)
+    {
+        if (lane < chunks) pre0 = src[kt * kstride + lane];
+        if (lane + 32 < chunks) pre1 = src[kt * kstride + lane + 32];
+    }
+    for (; kt < tiles_k; kt += kAtgqWarps)
+    {
+        stage[lane] = pre0;
+        stage[lane + 32] = pre1;
+        for (int i = lane; i < ROWS * 16; i += 32)
+        {
+            const int r = i >> 4;
+            const int64_t k = 16 * static_cast<int64_t>(kt) + (i & 15);
+            const int32_t sr = atgq_moe_slot(slot, r);
+            float in = 0.0f;
+            if (sr >= 0)
+                in = GU ? atgq_h2f(static_cast<const uint16_t*>(p.x)[static_cast<int64_t>(sr / p.topk) * p.h + k], p.x_bf16)
+                        : p.act[static_cast<int64_t>(sr) * p.ia + k];
+            st.q[warp][r][i & 15] = pqx_bf16_fmul(in, atgq_h2f(E.su[k], E.scale_bf16));
+        }
+        const int nk = kt + kAtgqWarps;
+        if (nk < tiles_k)
+        {
+            if (lane < chunks) pre0 = src[nk * kstride + lane];
+            if (lane + 32 < chunks) pre1 = src[nk * kstride + lane + 32];
+        }
+        pqx_syncwarp();
+        if (t < ntiles)
+            atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3,
+                                     reinterpret_cast<const float (&)[ROWS][16]>(st.q[warp]), acc, nullptr);
+        pqx_syncwarp();
+    }
+}
+
+template <bool GU, int ROWS>
+__device__ __forceinline__ void atgq_moe_staged_role(const AtgqMoeParams& p, const AtgqMoeEntry& E, const int32_t (&slot)[kAtgqMoeRows],
+                                                     int g, AtgqMoeSmem& sm, float (&y)[kAtgqMoeRows][kAtgqMoeCols])
+{
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col0 = 64 * g, left = (E.np - col0) / 16, ntiles = left < 4 ? (left > 0 ? left : 0) : 4;
+    float acc[ROWS][2];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) acc[r][0] = acc[r][1] = 0.0f;
+    ATGQ_K2_SWITCH(E.k2, (atgq_moe_staged_range<K2, ROWS, GU>(p, E, slot, col0 / 16, ntiles, sm.u.st, acc)));
+    __syncthreads();                                                  // every warp's staging is read: red overlays it
+    const int col = 16 * (lane >> 3) + (lane & 7);
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+    {
+        sm.u.red[warp][r][col] = acc[r][0];
+        sm.u.red[warp][r][col + 8] = acc[r][1];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < ROWS * 64; i += kAtgqThreads)
+    {
+        const int r = i / 64, cc = i % 64, n = col0 + cc;
+        float s = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kAtgqWarps; ++w) s = pqx_bf16_fadd(s, sm.u.red[w][r][cc]);
+        y[r][cc] = n < E.np ? pqx_bf16_fmul(s, atgq_h2f(E.sv[n], E.scale_bf16)) : 0.0f;
+    }
+    __syncthreads();
+}
+
+template <int ROWS>
+__device__ __forceinline__ void atgq_moe_staged_gu(const AtgqMoeParams& p, int e, const int32_t (&slot)[kAtgqMoeRows], int g, AtgqMoeSmem& sm)
+{
+    atgq_moe_staged_role<true, ROWS>(p, p.table[e * p.r + 0], slot, g, sm, sm.y[0]);
+    if (p.r == 3) atgq_moe_staged_role<true, ROWS>(p, p.table[e * p.r + 1], slot, g, sm, sm.y[1]);
+    for (int i = threadIdx.x; i < ROWS * 64; i += kAtgqThreads)
+    {
+        const int r = i / 64, cc = i % 64, n = 64 * g + cc;
+        const int32_t sr = atgq_moe_slot(slot, r);
+        if (sr >= 0 && n < p.ia) p.act[static_cast<int64_t>(sr) * p.ia + n] = atgq_moe_act(p, n, sm.y[0][r][cc], sm.y[1][r][cc]);
+    }
+}
+
+template <int ROWS>
+__device__ __forceinline__ void atgq_moe_staged_down(const AtgqMoeParams& p, int e, const int32_t (&slot)[kAtgqMoeRows], int g, AtgqMoeSmem& sm)
+{
+    atgq_moe_staged_role<false, ROWS>(p, p.table[e * p.r + p.r - 1], slot, g, sm, sm.y[0]);
+    for (int i = threadIdx.x; i < ROWS * 64; i += kAtgqThreads)
+    {
+        const int r = i / 64, cc = i % 64, n = 64 * g + cc;
+        const int32_t sr = atgq_moe_slot(slot, r);
+        if (sr >= 0 && n < p.h) p.y[static_cast<int64_t>(sr) * p.h + n] = sm.y[0][r][cc];
+    }
+}
+
 __global__ ATGQ_MOE_F32_BOUNDS
 void atgq_moe_gu(AtgqMoeParams p)
 {
@@ -376,6 +503,12 @@ void atgq_moe_gu(AtgqMoeParams p)
     int32_t slot[kAtgqMoeRows];
     if (!atgq_moe_chunk(p, p.chunk_base + blockIdx.y, e, slot)) return;
     const int g = blockIdx.x;
+    if (p.staged)
+    {
+        if (slot[1] < 0) atgq_moe_staged_gu<1>(p, e, slot, g, sm);
+        else atgq_moe_staged_gu<kAtgqMoeRows>(p, e, slot, g, sm);
+        return;
+    }
     if (slot[1] < 0)                                                // one slot (decode over many experts): one row
     {
         atgq_moe_role<true, 1>(p, p.table[e * p.r + 0], slot, g, p.h, sm, sm.y[0]);
@@ -391,21 +524,7 @@ void atgq_moe_gu(AtgqMoeParams p)
         const int r = i / kAtgqMoeCols, col = i % kAtgqMoeCols, n = kAtgqMoeCols * g + col;
         const int32_t sr = atgq_moe_slot(slot, r);
         if (sr < 0 || n >= p.ia) continue;
-        const float gv = sm.y[0][r][col];
-        float a = 0.0f;
-        if (n < p.i)
-        {
-            if (p.act_kind == kAtgqActRelu2)
-                a = gv > 0.0f ? pqx_bf16_fmul(gv, gv) : (gv != gv ? gv : 0.0f);
-            else if (p.act_kind == kAtgqActGeluTanh)
-            {
-                const float t = tanhf(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv));
-                a = 0.5f * gv * (1.0f + t) * sm.y[1][r][col];
-            }
-            else
-                a = pqx_moe_swiglu_one(gv, sm.y[1][r][col], p.limit, 1.0f);
-        }
-        p.act[static_cast<int64_t>(sr) * p.ia + n] = a;
+        p.act[static_cast<int64_t>(sr) * p.ia + n] = atgq_moe_act(p, n, sm.y[0][r][col], sm.y[1][r][col]);
     }
 }
 
@@ -417,6 +536,12 @@ void atgq_moe_down(AtgqMoeParams p)
     int32_t slot[kAtgqMoeRows];
     if (!atgq_moe_chunk(p, p.chunk_base + blockIdx.y, e, slot)) return;
     const int g = blockIdx.x;
+    if (p.staged)
+    {
+        if (slot[1] < 0) atgq_moe_staged_down<1>(p, e, slot, g, sm);
+        else atgq_moe_staged_down<kAtgqMoeRows>(p, e, slot, g, sm);
+        return;
+    }
     if (slot[1] < 0) atgq_moe_role<false, 1>(p, p.table[e * p.r + p.r - 1], slot, g, p.i, sm, sm.y[0]);
     else atgq_moe_role<false, kAtgqMoeRows>(p, p.table[e * p.r + p.r - 1], slot, g, p.i, sm, sm.y[0]);
     for (int i = threadIdx.x; i < kAtgqMoeRows * kAtgqMoeCols; i += kAtgqThreads)
