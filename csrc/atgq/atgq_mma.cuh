@@ -256,22 +256,28 @@ __device__ __forceinline__ void atgq_mma_stage_a(AtgqMmaSmem<BM>& sm, int buf, c
 // The K loop of one block for one rate. Warp w: column tile wn = w % 4 of the group, k half wk = w / 4 (k tiles
 // 2 wk, 2 wk + 1 of every 4-tile step), all BM rows (BM / 16 m16 tiles). Its lanes decode the warp's B fragments from
 // the trellis words in registers (no shared-memory B); A comes from shared memory, double-buffered: one barrier per
-// step, and the next step's A rows and words are in flight while this step's MMAs run.
+// step. atgq_mma_stages register stages: the loads of step k + stages - 1 are in flight while step k's MMAs run. CUDA
+// 16 and 128 rows: 3 (with 2, GB10 stalled on the A loads of the next step at 28 % issue, ncu f9f9bjiuBmq); 64 rows
+// (126 of 128 registers) and gfx1201 (VGPRs): 2.
+template <int BM>
+constexpr int atgq_mma_stages() { return PQX_HIP || BM == 64 ? 2 : 3; }
+
 template <int BM, int K2>
 __device__ __forceinline__ void atgq_mma_kloop(const AtgqLinearParams& p, const AtgqLeaf& L, AtgqMmaSmem<BM>& sm, int64_t row0,
                                                int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
                                                float (&acc)[BM / 16][8])
 {
-    constexpr int MT = BM / 16;
+    constexpr int MT = BM / 16, AHEAD = 4 * (atgq_mma_stages<BM>() - 1);   // k tiles between a step and its loads
     const int lane = threadIdx.x & 31;
     const AtgqMmaMeta<K2> mt(lane);
     if (kt_beg >= kt_end) return;
-    // one k step from stage cur (A already in shared buffer buf), the next step's loads into stage nxt; the two stages
-    // alternate by name (no stage is copied: a copied 128 B stage went to scratch at 128 rows on gfx1201)
-    const auto step = [&](int kt0, int buf, AtgqMmaStage<BM, K2>& cur, AtgqMmaStage<BM, K2>& nxt) -> bool
+    // one k step from stage cur (A already in shared buffer buf): the loads of step kt0 + AHEAD into stage far, then
+    // the MMAs, then the next step's A (stage nxt) into buffer buf ^ 1. Stages rotate by name (no stage is copied: a
+    // copied 128 B stage went to scratch at 128 rows on gfx1201)
+    const auto step = [&](int kt0, int buf, AtgqMmaStage<BM, K2>& cur, AtgqMmaStage<BM, K2>& nxt, AtgqMmaStage<BM, K2>& far) -> bool
     {
         const bool more = kt0 + 4 < kt_end;
-        if (more) atgq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt0 + 4, kt_end, wn, wk, mt, nxt);
+        if (kt0 + AHEAD < kt_end) atgq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt0 + AHEAD, kt_end, wn, wk, mt, far);
         if (wn < ntiles)
             #pragma unroll
             for (int h = 0; h < 2; ++h)
@@ -312,12 +318,31 @@ __device__ __forceinline__ void atgq_mma_kloop(const AtgqLinearParams& p, const 
     };
     AtgqMmaStage<BM, K2> s0{}, s1{};
     atgq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, mt, s0);
-    atgq_mma_stage_a<BM, K2>(sm, 0, s0);
-    __syncthreads();
-    for (int kt0 = kt_beg; ; kt0 += 8)
+    if constexpr (atgq_mma_stages<BM>() == 3)
     {
-        if (!step(kt0, 0, s0, s1)) break;
-        if (!step(kt0 + 4, 1, s1, s0)) break;
+        AtgqMmaStage<BM, K2> s2{};
+        if (kt_beg + 4 < kt_end) atgq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt_beg + 4, kt_end, wn, wk, mt, s1);
+        atgq_mma_stage_a<BM, K2>(sm, 0, s0);
+        __syncthreads();
+        for (int kt0 = kt_beg; ; kt0 += 24)                            // 6 steps: 3 stages by name, 2 buffers
+        {
+            if (!step(kt0, 0, s0, s1, s2)) break;
+            if (!step(kt0 + 4, 1, s1, s2, s0)) break;
+            if (!step(kt0 + 8, 0, s2, s0, s1)) break;
+            if (!step(kt0 + 12, 1, s0, s1, s2)) break;
+            if (!step(kt0 + 16, 0, s1, s2, s0)) break;
+            if (!step(kt0 + 20, 1, s2, s0, s1)) break;
+        }
+    }
+    else
+    {
+        atgq_mma_stage_a<BM, K2>(sm, 0, s0);
+        __syncthreads();
+        for (int kt0 = kt_beg; ; kt0 += 8)
+        {
+            if (!step(kt0, 0, s0, s1, s1)) break;
+            if (!step(kt0 + 4, 1, s1, s0, s0)) break;
+        }
     }
 }
 
