@@ -199,7 +199,7 @@ __device__ __forceinline__ void atgq_moe_tiles(const AtgqMoeEntry& E, int tn0, i
             const int tn = tn0 + (lane >> 3) + 4 * tt;
             if (tn >= tiles_n) continue;
             const uint32_t* tile = E.trellis + (static_cast<int64_t>(kt) * tiles_n + tn) * 4 * K2;
-            #pragma unroll 1                                  // one lane quarter at a time: fewer live registers, more waves
+            #pragma unroll                                    // the 4 lane quarters' words in flight together
             for (int i = 0; i < 4; ++i)
             {
                 uint32_t w[8];
@@ -327,6 +327,10 @@ __device__ __forceinline__ int32_t atgq_moe_slot(const int32_t (&slot)[kAtgqMoeR
 template <int ROWS>
 __device__ __forceinline__ bool atgq_moe_find(const AtgqMoeParams& p, int64_t c, int& e, int64_t& beg, int& cnt)
 {
+    // the chunks with work are sum over experts of ceil(n_b / ROWS) <= floor(S / ROWS) + min(S, E) for S active slots:
+    // a block past that bound (most of the static grid at small M and large E) stops without the expert scan
+    const int64_t S = p.off[p.e];
+    if (c >= S / ROWS + (S < p.e ? S : p.e)) return false;
     for (int b = 0; b < p.e; ++b)
     {
         const int64_t b0 = p.off[b], n_b = p.off[b + 1] - b0, n = (n_b + ROWS - 1) / ROWS;
