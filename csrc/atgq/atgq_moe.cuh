@@ -256,11 +256,8 @@ struct AtgqMoeSmem
     float y[2][kAtgqMoeRows][kAtgqMoeCols];         // gate (or the only role), up
 };
 
-#if PQX_HIP
-#define ATGQ_MOE_F32_BOUNDS __launch_bounds__(kAtgqThreads, 2)   // two blocks per CU (20 KB LDS each)
-#else
-#define ATGQ_MOE_F32_BOUNDS __launch_bounds__(kAtgqThreads, 1)
-#endif
+// Two blocks per SM / CU (20 KB shared each): on sm_121 the staged decode took 131 registers unbounded, one block per SM
+#define ATGQ_MOE_F32_BOUNDS __launch_bounds__(kAtgqThreads, 2)
 
 // The FP32 sums acc[r][tile][half] of one role over all K: the codec and rate are template arguments of the whole loop
 template <int K2, bool ATGQ, bool GU, int ROWS>
