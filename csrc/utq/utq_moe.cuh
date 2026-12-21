@@ -107,7 +107,8 @@ __device__ __forceinline__ int utq_moe_local(const UtqMoeParams& p, int64_t s)
     return (l < 0 || l >= p.e || utq_moe_weight(p, s) == 0.0f) ? -1 : static_cast<int>(l);
 }
 
-__global__ __launch_bounds__(kUtqThreads)
+// Four blocks/SM cap (64 regs/thread) keeps sm_80 (2048 threads/SM) from squeezing into 32 regs and spilling 4 B.
+__global__ __launch_bounds__(kUtqThreads, 4)
 void utq_moe_route(UtqMoeParams p)
 {
     __shared__ int32_t rank[1024];                  // rank of each local expert in the sorted order (e <= 1024)
