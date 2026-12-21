@@ -15,7 +15,7 @@ constexpr int kAtgqMaxLeaves = 4;
 constexpr int kAtgqMGemv = 8;                       // rows served by the F32 GEMV (r1, r2, r4, r8); more rows use H16 MMA
 constexpr int kAtgqGroupCols = 64;                  // output columns of one GEMV or MMA block (4 tiles)
 constexpr int kAtgqMaxSplit = 64;                   // split-K slices of one call
-constexpr int kAtgqSliceTilesGemv = 8;              // k tiles per GEMV slice at least (one per warp)
+constexpr int kAtgqSliceTilesGemv = 32;             // k tiles per GEMV slice at least (4 per warp; measured, see below)
 constexpr int kAtgqSliceTilesMma = 8;               // k tiles per MMA slice at least (two k steps of 64)
 constexpr int64_t kAtgqWorkAlign = 256;
 constexpr int64_t kAtgqI32Max = std::numeric_limits<int32_t>::max();
@@ -91,7 +91,9 @@ static inline AtgqSlots atgq_slots_uniform(int64_t sms, int64_t per_sm)
 // Split-K slices of a pass of `blocks` blocks over `slots` concurrent blocks. None at two or more waves; below, the
 // count with the fewest waves per unit of work, ceil(blocks * ks / slots) / ks (the smallest of equal ones), so an
 // underfilled grid fills the device and a wave tail is not left a quarter full. Each slice keeps at least `slice_tiles`
-// k tiles; at most kAtgqMaxSplit slices. No byte floor (an underfilled narrow projection splits).
+// k tiles; at most kAtgqMaxSplit slices. No byte floor (an underfilled narrow projection splits). GEMV slices of 8 to 13
+// k tiles ran 5 to 30 % slower than 1 or 2 slices on gfx1201, slices of 43 or more 8 to 32 % faster (A/B f9bF1DdXScX):
+// a GEMV slice keeps 32 k tiles.
 static inline int atgq_choose_split(int64_t blocks, int64_t tiles_k, int64_t slots, int64_t slice_tiles)
 {
     if (blocks <= 0 || slots <= 0 || blocks >= 2 * slots) return 1;
