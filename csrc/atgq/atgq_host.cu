@@ -6,7 +6,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <string>
 #include "atgq/atgq_plan.h"
-#include "atgq/atgq_columns.cuh"
+#include "atgq/atgq_gemv.cuh"
 
 #define ATGQ_CUDA(call)                                                                          \
     do {                                                                                         \
@@ -19,6 +19,8 @@ static void atgq_launched(const char* who)
     const cudaError_t e = cudaPeekAtLastError();
     TORCH_CHECK(e == cudaSuccess, who, ": launch failed: ", cudaGetErrorString(e));
 }
+
+using AtgqKernel = void (*)(AtgqLinearParams);
 
 static cudaStream_t atgq_stream(int device) { return at::cuda::getCurrentCUDAStream(device).stream(); }
 
@@ -191,6 +193,88 @@ void Atgq1LinearPlan::decode_tiles_into(const at::Tensor& tile_ids, const at::Te
         atgq_decode_tiles<<<static_cast<unsigned>(blocks), kAtgqThreads, 0, atgq_stream(device_)>>>(p);
         atgq_launched(who);
     }
+}
+
+// The checked operands of a run or columns call: x [M, K], out [M, width] (x.dtype or F32), bias [n_total] (out.dtype)
+struct Atgq1LinearPlan::Call
+{
+    AtgqLinearParams p{};
+    int64_t M = 0;
+    std::vector<PqxEpiSpan> read;
+};
+
+Atgq1LinearPlan::Call Atgq1LinearPlan::prepare(const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias,
+                                               int64_t width, const char* who) const
+{
+    Call c;
+    check_tensor(x, "x", {at::kHalf, at::kBFloat16}, {-1, shape_.K}, device_, 16);
+    c.M = x.size(0);
+    TORCH_CHECK(c.M <= kAtgqI32Max, who, ": M must fit int32");
+    check_tensor(out, "out", {x.scalar_type(), at::kFloat}, {c.M, width}, device_, 4);
+    const at::Tensor b = bias.has_value() ? *bias : at::Tensor();
+    if (b.defined()) check_tensor(b, "bias", {out.scalar_type()}, {atgq_total_n(shape_)}, device_, 2);
+    AtgqLinearParams& p = c.p;
+    int group = 0;
+    int64_t col = 0;
+    for (int i = 0; i < shape_.num_leaves; ++i)
+    {
+        p.leaf[i] = AtgqLeaf{reinterpret_cast<const uint32_t*>(trellises_[i].data_ptr()),
+                             reinterpret_cast<const uint16_t*>(su_[i].data_ptr()), reinterpret_cast<const uint16_t*>(sv_[i].data_ptr()),
+                             static_cast<int>(shape_.n[i]), static_cast<int>(col), static_cast<int>(shape_.k2[i]), su_idx_[i], group};
+        group += static_cast<int>((shape_.n[i] + kAtgqGroupCols - 1) / kAtgqGroupCols);
+        col += shape_.n[i];
+        c.read.push_back(span_of(trellises_[i], "trellis"));
+        c.read.push_back(span_of(su_[i], "su"));
+        c.read.push_back(span_of(sv_[i], "sv"));
+    }
+    for (int i = shape_.num_leaves; i < kAtgqMaxLeaves; ++i) p.leaf[i] = p.leaf[0];
+    c.read.push_back(span_of(x, "x"));
+    c.read.push_back(span_of(b, "bias"));
+    p.x = reinterpret_cast<const uint16_t*>(x.data_ptr());
+    p.bias = b.defined() ? b.data_ptr() : nullptr;
+    p.out = out.data_ptr();
+    p.m = static_cast<int>(c.M);
+    p.k = static_cast<int>(shape_.K);
+    p.num_leaves = shape_.num_leaves;
+    p.num_su = shape_.num_su;
+    p.ksplit = 1;
+    p.x_bf16 = x.scalar_type() == at::kBFloat16;
+    p.scale_bf16 = scale_bf16_;
+    p.out_fmt = out.scalar_type() == at::kFloat ? kAtgqOutF32 : p.x_bf16 ? kAtgqOutBF16 : kAtgqOutF16;
+    p.n_total = static_cast<int>(atgq_total_n(shape_));
+    p.total_groups = group;
+    return c;
+}
+
+void Atgq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const at::Tensor& work,
+                               const c10::optional<at::Tensor>& bias) const
+{
+    const char* who = "Atgq1LinearPlan.run_into";
+    Call c = prepare(x, out, bias, atgq_total_n(shape_), who);
+    check_tensor(work, "work", {at::kByte}, {-1}, device_, kAtgqWorkAlign);
+    if (c.M == 0) return;
+    const AtgqWork w = atgq_work(shape_, c.M, num_sms_);
+    TORCH_CHECK(work.numel() >= w.total, who, ": work has ", work.numel(), " bytes, the call needs ", w.total);
+    check_disjoint({span_of(out, "out"), pqx_epi_span(work.data_ptr(), w.total, 1, "work")}, c.read, who);
+    AtgqLinearParams& p = c.p;
+    const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
+    const cudaStream_t st = atgq_stream(device_);
+    if (c.M <= kAtgqMGemv)
+    {
+        p.ksplit = w.ksplit;
+        p.partials = w.ksplit > 1 ? reinterpret_cast<float*>(work.data_ptr()) : nullptr;
+        const dim3 grid(static_cast<unsigned>(p.total_groups), 1, static_cast<unsigned>(p.ksplit));
+        const AtgqKernel gemv = c.M == 1 ? atgq_gemv_r1 : c.M == 2 ? atgq_gemv_r2 : atgq_gemv_r4;
+        gemv<<<grid, kAtgqThreads, 0, st>>>(p);
+        atgq_launched(who);
+        if (p.ksplit > 1)
+        {
+            atgq_splitk_reduce<<<static_cast<unsigned>((c.M * p.n_total + kAtgqThreads - 1) / kAtgqThreads), kAtgqThreads, 0, st>>>(p);
+            atgq_launched(who);
+        }
+        return;
+    }
+    TORCH_CHECK(false, who, ": M > ", kAtgqMGemv, " needs the MMA route");
 }
 
 std::vector<at::Tensor> Atgq1LinearPlan::resident_tensors() const

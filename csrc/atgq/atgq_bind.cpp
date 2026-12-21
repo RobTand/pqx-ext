@@ -13,6 +13,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
                       const std::vector<int64_t>&>(),
              py::arg("trellises"), py::arg("su"), py::arg("sv"), py::arg("k2"))
         .def("workspace_bytes", &Atgq1LinearPlan::workspace_bytes, py::arg("rows"), py::arg("selected"))
+        .def("run_into", &Atgq1LinearPlan::run_into, py::arg("x"), py::arg("out"), py::arg("work"), py::arg("bias") = py::none())
         .def("decode_tiles_into", &Atgq1LinearPlan::decode_tiles_into, py::arg("tile_ids"), py::arg("out"))
         .def("resident_tensors", &Atgq1LinearPlan::resident_tensors)
         .def("info", &Atgq1LinearPlan::info);
