@@ -200,8 +200,7 @@ __device__ __forceinline__ void atgq_moe_tiles(const AtgqMoeEntry& E, int tn0, i
             const int tn = tn0 + (lane >> 3) + 4 * tt;
             if (tn >= tiles_n) continue;
             const uint32_t* tile = E.trellis + (static_cast<int64_t>(kt) * tiles_n + tn) * 4 * K2;
-            #pragma unroll                                    // the 4 lane quarters' words in flight together
-            for (int i = 0; i < 4; ++i)
+            const auto quarter = [&](int i)
             {
                 uint32_t w[8];
                 pqx_ring_extract8<K2>(tile, pqx_ring_lane_meta(K2, 4 * c + i), w, K2 >= 14 ? pqx_ring_lane_meta(K2, 4 * c + i, 3) : 0u);
@@ -230,6 +229,16 @@ __device__ __forceinline__ void atgq_moe_tiles(const AtgqMoeEntry& E, int tn0, i
                     b = fmaf(f[4], qk[0], b); b = fmaf(f[5], qk[1], b); b = fmaf(f[6], qk[8], b); b = fmaf(f[7], qk[9], b);
                     acc[r][tt][0] = a; acc[r][tt][1] = b;
                 }
+            };
+            if constexpr (ROWS == 1)                          // one row: the 4 lane quarters' words in flight together
+            {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) quarter(i);
+            }
+            else                                              // 4 rows: one quarter at a time (unrolled, 240 VGPRs on
+            {                                                 // gfx1201 and 0.85 to 0.95x at 4-slot chunks)
+                #pragma unroll 1
+                for (int i = 0; i < 4; ++i) quarter(i);
             }
         }
     }
