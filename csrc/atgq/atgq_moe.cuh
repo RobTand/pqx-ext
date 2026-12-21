@@ -47,8 +47,10 @@ struct AtgqMoeParams
     float* act;                     // [S, ia] (work)
     float* y;                       // [S, h] (work)
     int32_t* ex;                    // [S, 2] row exponents of the H16 routes (gate, up; then down in column 0) (work)
+    uint16_t* a16;                  // H16 FP16 operands: [S, R - 1, hp] (gate, up) then [S, ia] (down) (work)
     int64_t e_global, chunk_base;
     int m, h, i, ia, topk, e, r, x_bf16, ids_i64, w_fmt, act_kind, stage;   // stage of atgq_moe_rowexp: 0 gu, 1 down
+    int hp;                         // H rounded up to 128 (the gate/up operand row)
     float limit;
 };
 
@@ -440,6 +442,7 @@ __global__ __launch_bounds__(kAtgqThreads)
 void atgq_moe_rowexp(AtgqMoeParams p)
 {
     __shared__ uint32_t s_max[kAtgqWarps], s_bad[kAtgqWarps];
+    __shared__ int s_e;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, j = blockIdx.y;
     const int64_t s = blockIdx.x;
     const int l = atgq_moe_local(p, s);
@@ -483,7 +486,31 @@ void atgq_moe_rowexp(AtgqMoeParams p)
     if (threadIdx.x == 0)
     {
         for (int w = 1; w < kAtgqWarps; ++w) { amax = s_max[w] > amax ? s_max[w] : amax; bad |= s_bad[w]; }
-        p.ex[2 * s + j] = (bad || amax == 0u) ? 0 : atgq_floor_log2(amax) - 13;
+        s_e = (bad || amax == 0u) ? 0 : atgq_floor_log2(amax) - 13;
+        p.ex[2 * s + j] = s_e;
+    }
+    __syncthreads();
+    // The FP16 operands a = RN16(q' * 2^-e) of the role (the scale as two normal powers of two, exact), written once for
+    // every column group of the MMA
+    const int e = s_e, e1 = -e < 127 ? -e : 127;
+    const float s1 = atgq_pow2(e1), s2 = atgq_pow2(-e - e1);
+    uint16_t* ar = p.a16 + (gu ? (s * (p.r - 1) + j) * p.hp : s * p.ia);
+    for (int64_t kb = warp; kb < (kp + 127) / 128; kb += kAtgqWarps)
+    {
+        float v[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const int64_t k = 128 * kb + 4 * lane + i;
+            const float in = k >= klog ? 0.0f : gu ? atgq_h2f(xh[k], p.x_bf16) : xa[k];
+            v[i] = k < kp ? pqx_bf16_fmul_hw(in, atgq_h2f(su[k], sdt)) : 0.0f;
+        }
+        if (rot) atgq_had128(v, lane);
+        uint32_t h[2] = {0u, 0u};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            h[i >> 1] |= static_cast<uint32_t>(__half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(v[i], s1), s2)))) << (16 * (i & 1));
+        if (128 * kb + 4 * lane < kp) *reinterpret_cast<uint2*>(ar + 128 * kb + 4 * lane) = make_uint2(h[0], h[1]);
     }
 }
 
@@ -531,7 +558,6 @@ __device__ __forceinline__ void atgq_moe_mma_role(const AtgqMoeParams& p, const 
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = warp >> 2, wn = warp & 3;
     const int tiles_n = E.np / 16, tn0 = 8 * g, c = lane >> 2, r2 = 2 * (lane & 3);
-    const int64_t klog = GU ? p.h : p.i;
     float acc[2][8] = {};
     for (int64_t kb = 0; kb < (E.kp + 127) / 128; ++kb)
     {
@@ -563,26 +589,10 @@ __device__ __forceinline__ void atgq_moe_mma_role(const AtgqMoeParams& p, const 
         for (int ri = 0; ri < kAtgqMoeMmaRows / kAtgqWarps; ++ri)    // stage: warp per row, 4 inputs per lane, had128
         {
             const int rr = warp + kAtgqWarps * ri;
-            const int64_t s = rr < cnt ? p.sorted[beg + rr] : -1;
-            float v[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-            {
-                const int64_t k = 128 * kb + 4 * lane + i;
-                v[i] = s >= 0 && k < E.kp ? pqx_bf16_fmul_hw(atgq_moe_in(p, GU, s, k, klog), atgq_h2f(E.su[k], E.scale_bf16)) : 0.0f;
-            }
-            if (E.rot & 1) atgq_had128(v, lane);
-            const int e = s >= 0 ? p.ex[2 * s + j] : 0;
-            const int e1 = -e < 127 ? -e : 127;
-            const float s1 = atgq_pow2(e1), s2 = atgq_pow2(-e - e1);
-            uint32_t h01 = 0u, h23 = 0u;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-            {
-                const uint32_t hb = __half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(v[i], s1), s2)));
-                if (i < 2) h01 |= hb << (16 * i); else h23 |= hb << (16 * (i - 2));
-            }
-            *reinterpret_cast<uint2*>(&sm.a[rr][4 * lane]) = make_uint2(h01, h23);
+            const int64_t s = rr < cnt ? p.sorted[beg + rr] : -1, k = 128 * kb + 4 * lane;
+            uint2 a = make_uint2(0u, 0u);                             // the FP16 operands of atgq_moe_rowexp
+            if (s >= 0 && k < E.kp) a = *reinterpret_cast<const uint2*>(p.a16 + (GU ? (s * (p.r - 1) + j) * p.hp : s * p.ia) + k);
+            *reinterpret_cast<uint2*>(&sm.a[rr][4 * lane]) = a;
         }
         __syncthreads();
         #pragma unroll
