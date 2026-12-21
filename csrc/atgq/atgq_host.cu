@@ -127,6 +127,7 @@ Atgq1LinearPlan::Atgq1LinearPlan(const std::vector<at::Tensor>& trellises, const
     target_ = target_code(atgq1_target(device_));
     TORCH_CHECK(target_ != kAtgqTargetNone, who, ": this build has no native ATGQ code for cuda:", device_, " (sm_121a or gfx1201)");
     ATGQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
+    slots_.sms = num_sms_;
     const AtgqKernel gemvs[4] = {atgq_gemv_r1, atgq_gemv_r2, atgq_gemv_r4, atgq_gemv_r8};
     const AtgqKernel mmas[3] = {atgq_mma_small, atgq_mma_tiled_c2, atgq_mma_tiled_c1};
     for (int i = 0; i < 7; ++i)                                       // the split-K choice fills these slots
