@@ -2,19 +2,28 @@
 
 // SPDX-License-Identifier: MIT
 // Torch-free host rules of the ATGQ plans (csrc/atgq/atgq_host.cu): rates, shapes, the route threshold, the split-K
-// choice and the workspace layout. Each check returns null when the call is valid, else the reason.
+// choice and the one checked workspace and launch layout that both workspace_bytes() and run_into() use. Every size is
+// computed in int64 and checked before any narrowing; a call that does not fit is refused before its first launch.
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include "pqx_gemv_bf16_epilogue.cuh"   // PqxEpiSpan, pqx_epi_check_spans, pqx_epi_choose_ksplit
+#include "pqx_gemv_bf16_epilogue.cuh"   // PqxEpiSpan, pqx_epi_span, pqx_epi_check_spans
 
 constexpr int64_t kAtgq1AbiVersion = 1;
 constexpr int kAtgqMaxLeaves = 4;
-constexpr int kAtgqMGemv = 4;                       // rows served by the F32 GEMV; more rows use the H16 MMA
-constexpr int kAtgqGroupCols = 64;                  // output columns of one GEMV block (4 tiles)
+constexpr int kAtgqMGemv = 8;                       // rows served by the F32 GEMV (r1, r2, r4, r8); more rows use H16 MMA
+constexpr int kAtgqGroupCols = 64;                  // output columns of one GEMV or MMA block (4 tiles)
+constexpr int kAtgqMaxSplit = 64;                   // split-K slices of one call
+constexpr int kAtgqSliceTilesGemv = 8;              // k tiles per GEMV slice at least (one per warp)
+constexpr int kAtgqSliceTilesMma = 8;               // k tiles per MMA slice at least (two k steps of 64)
 constexpr int64_t kAtgqWorkAlign = 256;
 constexpr int64_t kAtgqI32Max = std::numeric_limits<int32_t>::max();
+// Blocks of one 1-D launch: grid x block threads stay below 2^32 (the HIP limit; CUDA allows more); grid-stride kernels
+// cover the rest of their range
+constexpr int64_t kAtgqGrid1D = (int64_t(1) << 24) - 1;
+static inline int64_t atgq_grid1d(int64_t blocks) { return blocks < kAtgqGrid1D ? blocks : kAtgqGrid1D; }
+constexpr int64_t kAtgqGridY = 65535;               // CUDA and HIP grid.y and grid.z limit
 enum AtgqOutFmt : int { kAtgqOutF16 = 0, kAtgqOutBF16 = 1, kAtgqOutF32 = 2 };
 enum AtgqTarget : int { kAtgqTargetNone = 0, kAtgqTargetSm121a = 1, kAtgqTargetGfx1201 = 2 };
 
@@ -22,6 +31,7 @@ enum AtgqTarget : int { kAtgqTargetNone = 0, kAtgqTargetSm121a = 1, kAtgqTargetG
 static inline bool atgq_valid_k2(int64_t k2) { return k2 >= 4 && k2 <= 16 && k2 != 15; }
 
 static inline int64_t atgq_align(int64_t b) { return (b + kAtgqWorkAlign - 1) / kAtgqWorkAlign * kAtgqWorkAlign; }
+static inline int64_t atgq_cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
 struct AtgqShape
 {
@@ -29,27 +39,30 @@ struct AtgqShape
     int num_leaves = 0, num_su = 1;
 };
 
-// One plan's shapes: 1..4 leaves, K and every N positive multiples of 16, valid rates, all in int32
+// One plan's shapes: 1..4 leaves, K and every N positive multiples of 16, valid rates; words, columns, groups in int32
 static inline const char* atgq_check_shape(const AtgqShape& s)
 {
     if (s.num_leaves < 1 || s.num_leaves > kAtgqMaxLeaves) return "give 1 to 4 leaves";
-    if (s.K <= 0 || s.K % 16 != 0 || s.K > kAtgqI32Max) return "K must be a positive multiple of 16 that fits int32";
+    if (s.K <= 0 || s.K % 16 != 0 || s.K > kAtgqI32Max - 15) return "K must be a positive multiple of 16 that fits int32";
     if (s.num_su < 1 || s.num_su > s.num_leaves) return "num_su must be in [1, num_leaves]";
     int64_t total = 0;
     for (int i = 0; i < s.num_leaves; ++i)
     {
         if (!atgq_valid_k2(s.k2[i])) return "k2 must be in 4..14 or 16 (2 to 8 bits; 7.5 is not a rate)";
-        if (s.n[i] <= 0 || s.n[i] % 16 != 0) return "every N must be a positive multiple of 16";
-        if (s.K / 16 * (s.n[i] / 16) * 4 * s.k2[i] > kAtgqI32Max) return "a trellis word count must fit int32";
+        if (s.n[i] <= 0 || s.n[i] % 16 != 0 || s.n[i] > kAtgqI32Max - 15) return "every N must be a positive multiple of 16";
+        if (s.K / 16 > kAtgqI32Max / (s.n[i] / 16) / (4 * s.k2[i])) return "a trellis word count must fit int32";
         total += s.n[i];
     }
-    return total > kAtgqI32Max ? "the sum of N must fit int32" : nullptr;
+    if (total > kAtgqI32Max - kAtgqGroupCols) return "the sum of N must fit int32";
+    int64_t groups = 0;
+    for (int i = 0; i < s.num_leaves; ++i) groups += (s.n[i] + kAtgqGroupCols - 1) / kAtgqGroupCols;
+    return groups > kAtgqGrid1D ? "the 64-column groups of N exceed one launch" : nullptr;
 }
 
 static inline int64_t atgq_groups(const AtgqShape& s)
 {
     int64_t g = 0;
-    for (int i = 0; i < s.num_leaves; ++i) g += (s.n[i] + kAtgqGroupCols - 1) / kAtgqGroupCols;
+    for (int i = 0; i < s.num_leaves; ++i) g += atgq_cdiv(s.n[i], kAtgqGroupCols);
     return g;
 }
 
@@ -60,42 +73,77 @@ static inline int64_t atgq_total_n(const AtgqShape& s)
     return t;
 }
 
-// The split-K factor of the GEMV for M rows (1 .. kAtgqMGemv): the rule of the stacked BF16 GEMV with 64-column groups
-static inline int atgq_gemv_ksplit(const AtgqShape& s, int64_t M, int64_t num_sms)
+// Split-K slices for `blocks` blocks of one pass: 1 when they give at least `target` blocks, else enough slices to reach
+// it, each slice keeping at least `slice_tiles` k tiles. No byte floor (an underfilled narrow projection splits).
+static inline int atgq_choose_split(int64_t blocks, int64_t tiles_k, int64_t target, int64_t slice_tiles)
 {
-    int64_t bytes = 0;
-    for (int i = 0; i < s.num_leaves; ++i) bytes += s.K / 16 * (s.n[i] / 16) * 16 * s.k2[i];
-    const char* why = nullptr;
-    const int ks = pqx_epi_choose_ksplit(atgq_groups(s), s.K, M, bytes, num_sms, 0, &why);
-    return ks < 1 ? 1 : ks;
+    if (blocks <= 0 || blocks >= target) return 1;
+    int64_t ks = atgq_cdiv(target, blocks);
+    const int64_t cap = tiles_k / slice_tiles;
+    ks = ks < cap ? ks : cap;
+    ks = ks < kAtgqMaxSplit ? ks : kAtgqMaxSplit;
+    return ks < 2 ? 1 : static_cast<int>(ks);
 }
 
-// Workspace parts of one call with M rows: split-K partials (GEMV) or the row exponents (MMA), byte offsets
-struct AtgqWork { int64_t partials = 0, row_exp = 0, total = 0; int ksplit = 1; };
-
-static inline AtgqWork atgq_work(const AtgqShape& s, int64_t M, int64_t num_sms)
+// The route, grid and workspace of one call with M rows. Workspace: [row exponents | FP32 partials], 256 B parts.
+struct AtgqLayout
 {
-    AtgqWork w;
-    if (M <= 0) return w;
+    int rows = 0;                   // GEMV rows per block (1, 2, 4, 8), or 0 for the MMA route
+    int bm = 0;                     // MMA rows per block (16, 64, 128)
+    int ksplit = 1;
+    int64_t row_blocks = 0, row_exp = 0, partials = 0, total = 0;   // byte offsets and the total
+};
+
+static inline const char* atgq_layout(const AtgqShape& s, int64_t M, int64_t num_sms, AtgqLayout& l)
+{
+    l = AtgqLayout{};
+    if (M < 0 || M > kAtgqI32Max) return "M must be in [0, 2^31)";
+    if (M == 0) return nullptr;
+    const int64_t groups = atgq_groups(s), n_total = atgq_total_n(s), tiles_k = s.K / 16;
+    const int64_t sms = num_sms > 0 ? num_sms : 1;
     if (M <= kAtgqMGemv)
     {
-        w.ksplit = atgq_gemv_ksplit(s, M, num_sms);
-        w.total = w.ksplit > 1 ? atgq_align(w.ksplit * M * atgq_total_n(s) * 4) : 0;
-        return w;
+        l.rows = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : 8;
+        l.row_blocks = 1;
+        l.ksplit = atgq_choose_split(groups, tiles_k, 2 * sms, kAtgqSliceTilesGemv);
     }
-    w.total = atgq_align(s.num_su * M * 4);         // int32 exponent of each (distinct su, row)
-    return w;
+    else
+    {
+        if (s.num_su * M > kAtgqI32Max) return "num_su * M must fit int32 (row exponent blocks)";
+        l.bm = M <= 16 ? 16 : M <= 256 ? 64 : 128;
+        l.row_blocks = atgq_cdiv(M, l.bm);
+        if (groups > kAtgqI32Max / l.row_blocks) return "the MMA grid does not fit int32 blocks";
+        l.ksplit = atgq_choose_split(groups * l.row_blocks, tiles_k, sms, kAtgqSliceTilesMma);
+        l.row_exp = 0;
+        l.total = atgq_align(s.num_su * M * 4);                     // int32 exponent of each (distinct su, row)
+    }
+    if (l.ksplit > 1)
+    {
+        if (M * n_total > std::numeric_limits<int64_t>::max() / 4 / l.ksplit) return "the split-K partials do not fit int64";
+        l.partials = l.total;
+        l.total += atgq_align(static_cast<int64_t>(l.ksplit) * M * n_total * 4);
+    }
+    if (M * n_total > kAtgqI32Max * static_cast<int64_t>(256)) return "M * N is too large for the reduce launch";
+    return nullptr;
 }
 
-// Worst case over every M <= rows: monotone in rows
-static inline int64_t atgq_workspace_bytes(const AtgqShape& s, int64_t rows, int64_t num_sms)
+// Worst case over every M <= rows (monotone in rows): every M up to the point where no larger M splits, then M = rows
+static inline int64_t atgq_workspace_bytes(const AtgqShape& s, int64_t rows, int64_t num_sms, const char** why)
 {
     int64_t best = 0;
-    for (int64_t M = 1; M <= rows && M <= kAtgqMGemv; ++M)
+    AtgqLayout l;
+    *why = nullptr;
+    const int64_t sms = num_sms > 0 ? num_sms : 1;
+    const int64_t stop = 256 + 128 * (atgq_cdiv(sms, atgq_groups(s)) + 1);   // beyond: BM 128, ksplit 1, bytes grow with M
+    for (int64_t M = 1; M <= rows && M <= stop; ++M)
     {
-        const int64_t b = atgq_work(s, M, num_sms).total;
-        best = b > best ? b : best;
+        if ((*why = atgq_layout(s, M, num_sms, l)) != nullptr) return -1;
+        best = l.total > best ? l.total : best;
     }
-    const int64_t mma = rows > kAtgqMGemv ? atgq_work(s, rows, num_sms).total : 0;
-    return mma > best ? mma : best;
+    if (rows > stop)
+    {
+        if ((*why = atgq_layout(s, rows, num_sms, l)) != nullptr) return -1;
+        best = l.total > best ? l.total : best;
+    }
+    return best;
 }

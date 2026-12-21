@@ -1,7 +1,7 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// Kernels A/B of pqx_ext._atgq: mode F32 GEMV for M = 1..4 rows over 1..4 stacked leaves of one input, with the
+// Kernels A/B of pqx_ext._atgq: mode F32 GEMV for M = 1..8 rows over 1..4 stacked leaves of one input, with the
 // stateless two-pass split-K (partials + atgq_splitk_reduce) and the fused sv, cast and bias epilogue.
 // A block serves one 64-column group (4 tiles) of one leaf, one k slice and ROWS rows; its 8 warps take every 8th
 // k tile. Lane l: tile l >> 3 of the group, columns c = l & 7 and c + 8, all 16 k rows (mma lanes 4c .. 4c + 3).
@@ -10,13 +10,32 @@
 
 #include "atgq/atgq_columns.cuh"
 
+// Perf A/B (kernel spec perf item 4): 1 = the GEMV reads C from an LDS book of the 1,021 byte sums (filled per block by
+// the same FP16 arithmetic, so C is bit-identical), 0 = the ALU-h2 codeword. The shipped default is the measured one.
+#ifndef ATGQ_GEMV_LUT
+#define ATGQ_GEMV_LUT 0
+#endif
+
 template <int ROWS>
 struct AtgqGemvSmem
 {
     uint4 tiles[kAtgqWarps][64];                    // 4 tiles of at most 16 uint4 (k2 <= 16)
     float q[kAtgqWarps][ROWS][16];
     float red[kAtgqWarps][ROWS][kAtgqGroupCols];
+#if ATGQ_GEMV_LUT
+    __half book[1024];
+#endif
 };
+
+__device__ __forceinline__ __half2 atgq_gemv_cw2(const __half* book, uint32_t s0, uint32_t s1)
+{
+#if ATGQ_GEMV_LUT
+    return __halves2half2(book[pqx_bytesum_add(atgq_hash(s0), 0u)], book[pqx_bytesum_add(atgq_hash(s1), 0u)]);
+#else
+    (void) book;
+    return atgq_cw2(s0, s1);
+#endif
+}
 
 // The k tiles [beg, end) of slice z of ksplit
 __device__ __forceinline__ void atgq_slice(int tiles_k, int z, int ksplit, int& beg, int& end)
@@ -36,7 +55,7 @@ __device__ __forceinline__ void atgq_stage_q(const AtgqLinearParams& p, const At
         const int r = i >> 4, k = 16 * kt + (i & 15);
         float v = 0.0f;
         if (row0 + r < p.m)
-            v = pqx_bf16_fmul(atgq_h2f(p.x[static_cast<int64_t>(row0 + r) * p.k + k], p.x_bf16), atgq_h2f(L.su[k], p.scale_bf16));
+            v = pqx_bf16_fmul_hw(atgq_h2f(p.x[static_cast<int64_t>(row0 + r) * p.k + k], p.x_bf16), atgq_h2f(L.su[k], L.scale_bf16));
         q[r][k & 15] = v;
     }
 }
@@ -44,7 +63,7 @@ __device__ __forceinline__ void atgq_stage_q(const AtgqLinearParams& p, const At
 // One tile of one lane: acc[r][0] (column c) and acc[r][1] (column c + 8) over the 16 k rows
 template <int K2, int ROWS>
 __device__ __forceinline__ void atgq_gemv_tile(const uint32_t* tile, const uint32_t (&meta)[4], const uint32_t (&meta3)[4],
-                                               const float (&q)[ROWS][16], float (&acc)[ROWS][2])
+                                               const float (&q)[ROWS][16], float (&acc)[ROWS][2], const __half* book)
 {
     #pragma unroll
     for (int i = 0; i < 4; ++i)                     // mma lane 4c + i: k rows 2i, 2i + 1, 2i + 8, 2i + 9
@@ -55,7 +74,7 @@ __device__ __forceinline__ void atgq_gemv_tile(const uint32_t* tile, const uint3
         #pragma unroll
         for (int j = 0; j < 4; ++j)
         {
-            const __half2 h = atgq_cw2(w[2 * j], w[2 * j + 1]);
+            const __half2 h = atgq_gemv_cw2(book, w[2 * j], w[2 * j + 1]);
             f[2 * j] = __low2float(h);
             f[2 * j + 1] = __high2float(h);
         }
@@ -107,7 +126,11 @@ __device__ __forceinline__ void atgq_gemv_range(const AtgqLinearParams& p, const
         }
         pqx_syncwarp();
         if (t < ntiles)
-            atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3, sm.q[warp], acc);
+#if ATGQ_GEMV_LUT
+            atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3, sm.q[warp], acc, sm.book);
+#else
+            atgq_gemv_tile<K2, ROWS>(reinterpret_cast<const uint32_t*>(stage + t * K2), meta, meta3, sm.q[warp], acc, nullptr);
+#endif
         pqx_syncwarp();
     }
 }
@@ -139,6 +162,10 @@ __device__ __forceinline__ void atgq_gemv_body(const AtgqLinearParams& p)
     float acc[ROWS][2];
     #pragma unroll
     for (int r = 0; r < ROWS; ++r) acc[r][0] = acc[r][1] = 0.0f;
+#if ATGQ_GEMV_LUT
+    for (int z = threadIdx.x; z < 1021; z += kAtgqThreads) sm.book[z] = __low2half(atgq_cw2_a(0x6400u + z, 0x6400u + z));
+    __syncthreads();
+#endif
     ATGQ_K2_SWITCH(L.k2, atgq_gemv_range<K2, ROWS>(p, L, row0, col0 / 16, ntiles, kt0, kt1, sm, acc));
     atgq_gemv_block_sum<ROWS>(sm, acc);
     for (int i = threadIdx.x; i < ROWS * kAtgqGroupCols; i += kAtgqThreads)
@@ -153,23 +180,46 @@ __device__ __forceinline__ void atgq_gemv_body(const AtgqLinearParams& p)
         if (p.ksplit > 1)
             p.partials[static_cast<int64_t>(z) * p.m * p.n_total + o] = s;
         else
-            atgq_store_f32(p.out, o, pqx_bf16_fmul(s, atgq_h2f(L.sv[col0 + c], p.scale_bf16)), p.bias, col, p.out_fmt);
+            atgq_store_f32(p.out, o, pqx_bf16_fmul(s, atgq_h2f(L.sv[col0 + c], L.scale_bf16)), p.bias, col, p.out_fmt);
     }
 }
 
-__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_gemv_r1(AtgqLinearParams p) { atgq_gemv_body<1>(p); }
-__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_gemv_r2(AtgqLinearParams p) { atgq_gemv_body<2>(p); }
-__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_gemv_r4(AtgqLinearParams p) { atgq_gemv_body<4>(p); }
+// Two blocks of 256 per SM / CU and no spills (ptxas and HIP gates). CUDA: up to four rows within 128 registers; eight
+// rows need more (no cap, 2 blocks still fit up to 128 registers per thread of 65,536). A cap of 96 registers would
+// not add a block on sm_121a.
+#define ATGQ_GEMV_BOUNDS __launch_bounds__(kAtgqThreads, 2)
+#if PQX_HIP
+#define ATGQ_GEMV_BOUNDS8 __launch_bounds__(kAtgqThreads, 2)
+#else
+#define ATGQ_GEMV_BOUNDS8 __launch_bounds__(kAtgqThreads)
+#endif
+__global__ ATGQ_GEMV_BOUNDS void atgq_gemv_r1(AtgqLinearParams p) { atgq_gemv_body<1>(p); }
+__global__ ATGQ_GEMV_BOUNDS void atgq_gemv_r2(AtgqLinearParams p) { atgq_gemv_body<2>(p); }
+__global__ ATGQ_GEMV_BOUNDS void atgq_gemv_r4(AtgqLinearParams p) { atgq_gemv_body<4>(p); }
+__global__ ATGQ_GEMV_BOUNDS8 void atgq_gemv_r8(AtgqLinearParams p) { atgq_gemv_body<8>(p); }
 
-// Pass 2 of split-K: the slices of (row, column) summed in slice order, then the epilogue of mode F32
-__global__ __launch_bounds__(kAtgqThreads)
-void atgq_splitk_reduce(AtgqLinearParams p)
+// Pass 2 of split-K (GEMV and MMA): the slices of (row, column) summed in slice order, then the epilogue of mode F32
+// (y = RN32(sum * sv)) or of mode H16 (y = ldexp(FP64(sum) * FP64(sv), e) with the row exponent of the leaf's su)
+__device__ __forceinline__ void atgq_splitk_one(const AtgqLinearParams& p, int64_t i, int64_t mn)
 {
-    const int64_t i = static_cast<int64_t>(blockIdx.x) * kAtgqThreads + threadIdx.x, mn = static_cast<int64_t>(p.m) * p.n_total;
-    if (i >= mn) return;
     const int col = static_cast<int>(i % p.n_total);
     float s = 0.0f;
     for (int z = 0; z < p.ksplit; ++z) s = pqx_bf16_fadd(s, p.partials[z * mn + i]);
     const AtgqLeaf L = atgq_pick_leaf(p, atgq_leaf_of_col(p, col));
-    atgq_store_f32(p.out, i, pqx_bf16_fmul(s, atgq_h2f(L.sv[col - L.col_offset], p.scale_bf16)), p.bias, col, p.out_fmt);
+    const float sv = atgq_h2f(L.sv[col - L.col_offset], L.scale_bf16);
+    if (p.h16)
+    {
+        const int e = p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + i / p.n_total];
+        atgq_store_f64(p.out, i, ldexp(static_cast<double>(s) * static_cast<double>(sv), e), p.bias, col, p.out_fmt);
+    }
+    else
+        atgq_store_f32(p.out, i, pqx_bf16_fmul(s, sv), p.bias, col, p.out_fmt);
+}
+
+__global__ __launch_bounds__(kAtgqThreads)
+void atgq_splitk_reduce(AtgqLinearParams p)
+{
+    const int64_t mn = static_cast<int64_t>(p.m) * p.n_total;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * kAtgqThreads + threadIdx.x; i < mn; i += static_cast<int64_t>(gridDim.x) * kAtgqThreads)
+        atgq_splitk_one(p, i, mn);
 }

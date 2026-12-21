@@ -4,17 +4,18 @@
 // Kernel C of pqx_ext._atgq: mode H16 for M > kAtgqMGemv rows. atgq_row_exp writes the power-of-two exponent of each
 // (distinct su, row): e = 0 if A == 0 or A is not finite, else floor(log2 A) - 13, A = max_k |RN32(x * su)|. The MMA
 // kernels contract a = RN16(q * 2^-e) with the decoded FP16 codewords in FP32 (m16n8k16 on CUDA, the gfx12 WMMA on
-// HIP) and store ldexp(FP64(acc) * FP64(sv), e) with one rounding, then the bias.
-// Block: BM rows x 64 columns (4 tiles of one leaf), 8 warps, k steps of 32 (2 k tiles). Per step the 8 warps decode
-// the 8 tiles into shared memory as FP16 in [n][k] order and stage the scaled rows; warp tiles are 16 columns wide.
-//   BM 16 (small M): 4 column warps x 2 k warps (one k tile each), summed in shared memory before the epilogue.
+// HIP) and store ldexp(FP64(acc) * FP64(sv), e) with one rounding, then the bias; with split-K they write FP32 partials
+// that atgq_splitk_reduce sums in slice order before the same epilogue.
+// Block: BM rows x 64 columns (4 tiles of one leaf), 8 warps, k steps of 64 (4 k tiles). Per step the 8 warps decode the
+// 16 tiles into shared memory as FP16 in [n][k] order and every thread stages 8 consecutive inputs of its rows (one
+// 16 B load of x and of su); 2^-e is the product of two normal powers of two per row (exact, as ldexpf).
+//   BM 16 (small M): 4 column warps x 2 k warps (two k tiles each), summed in shared memory before the epilogue.
 //   BM 64, 128 (tiled, configs c2 and c1): 2 row warps x 4 column warps, BM / 32 m16 tiles per warp.
 
 #include "atgq/atgq_gemv.cuh"
 
-constexpr int kAtgqMmaBK = 32;
-constexpr int kAtgqMmaLdA = kAtgqMmaBK + 8;         // padded row strides (halves)
-constexpr int kAtgqMmaLdB = kAtgqMmaBK + 8;
+constexpr int kAtgqMmaBK = 64;
+constexpr int kAtgqMmaLd = kAtgqMmaBK + 8;          // padded row stride (halves): 144 B, rows stay 16 B aligned
 
 __device__ __forceinline__ int atgq_floor_log2(uint32_t bits)       // |A| bits, finite and nonzero
 {
@@ -25,25 +26,30 @@ __device__ __forceinline__ int atgq_floor_log2(uint32_t bits)       // |A| bits,
     return -127 - lz;                               // m * 2^-149 with the top set bit of m at 22 - lz
 }
 
-// One warp per (su row s, row m)
-__global__ __launch_bounds__(kAtgqThreads)
-void atgq_row_exp(AtgqLinearParams p)
+__device__ __forceinline__ void atgq_row_exp_one(const AtgqLinearParams& p, int64_t pair, int lane, int warp,
+                                                 uint32_t (&s_max)[kAtgqWarps], uint32_t (&s_bad)[kAtgqWarps])
 {
-    const int lane = threadIdx.x & 31;
-    const int pair = blockIdx.x * kAtgqWarps + (threadIdx.x >> 5);
-    if (pair >= p.m * p.num_su) return;
-    const int s = pair / p.m, row = pair % p.m;
+    const int s = static_cast<int>(pair / p.m);
+    const int64_t row = pair % p.m;
     int li = 0;
     #pragma unroll
     for (int i = kAtgqMaxLeaves - 1; i >= 0; --i) li = (i < p.num_leaves && p.leaf[i].su_idx == s) ? i : li;
     const AtgqLeaf L = atgq_pick_leaf(p, li);
+    const uint4* xr = reinterpret_cast<const uint4*>(p.x + row * p.k);
+    const uint4* sr = reinterpret_cast<const uint4*>(L.su);
     uint32_t amax = 0u, bad = 0u;
-    for (int k = lane; k < p.k; k += 32)
+    for (int64_t v = threadIdx.x; v < p.k / 8; v += kAtgqThreads)
     {
-        const float q = pqx_bf16_fmul(atgq_h2f(p.x[static_cast<int64_t>(row) * p.k + k], p.x_bf16), atgq_h2f(L.su[k], p.scale_bf16));
-        const uint32_t b = pqx_bf16_fbits(q) & 0x7FFFFFFFu;
-        bad |= b >= 0x7F800000u;
-        amax = b > amax ? b : amax;
+        const uint4 xa = xr[v], sa = sr[v];
+        const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+        {
+            const uint16_t xh = static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1))), sh = static_cast<uint16_t>(sw[j >> 1] >> (16 * (j & 1)));
+            const uint32_t b = pqx_bf16_fbits(pqx_bf16_fmul(atgq_h2f(xh, p.x_bf16), atgq_h2f(sh, L.scale_bf16))) & 0x7FFFFFFFu;
+            bad |= b >= 0x7F800000u;
+            amax = b > amax ? b : amax;
+        }
     }
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1)
@@ -52,15 +58,33 @@ void atgq_row_exp(AtgqLinearParams p)
         amax = ob > amax ? ob : amax;
         bad |= obad;
     }
-    if (lane == 0) p.row_exp[s * p.m + row] = (bad || amax == 0u) ? 0 : atgq_floor_log2(amax) - 13;
+    if (lane == 0) { s_max[warp] = amax; s_bad[warp] = bad; }
+    __syncthreads();
+    if (threadIdx.x == 0)
+    {
+        for (int w = 1; w < kAtgqWarps; ++w) { amax = s_max[w] > amax ? s_max[w] : amax; bad |= s_bad[w]; }
+        p.row_exp[static_cast<int64_t>(s) * p.m + row] = (bad || amax == 0u) ? 0 : atgq_floor_log2(amax) - 13;
+    }
+    __syncthreads();                                                  // s_max / s_bad are reused by the next pair
+}
+
+// Blocks over the (su row s, row m) pairs (grid-stride, one pair at a time): 16 B loads of x and su, the maximum |x * su| bits and a nonfinite flag over the block
+__global__ __launch_bounds__(kAtgqThreads)
+void atgq_row_exp(AtgqLinearParams p)
+{
+    __shared__ uint32_t s_max[kAtgqWarps], s_bad[kAtgqWarps];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int64_t pair = blockIdx.x; pair < static_cast<int64_t>(p.num_su) * p.m; pair += gridDim.x)   // grid-stride
+        atgq_row_exp_one(p, pair, lane, warp, s_max, s_bad);
 }
 
 template <int BM>
 struct AtgqMmaSmem
 {
-    __half a[BM][kAtgqMmaLdA];                      // RN16(q * 2^-e), [row][k]
-    __half b[kAtgqGroupCols][kAtgqMmaLdB];          // codewords, [n][k]
+    __half a[BM][kAtgqMmaLd];                       // RN16(q * 2^-e), [row][k]
+    __half b[kAtgqGroupCols][kAtgqMmaLd];           // codewords, [n][k]
     float red[BM == 16 ? 4 : 1][32][8];             // the k-warp partial sums of BM 16
+    float inv[BM][2];                               // 2^-e of each row as two normal powers of two
     int e[BM];
 };
 
@@ -76,20 +100,13 @@ __device__ __forceinline__ void atgq_acc_pos(int lane, int j, int& r, int& c)
 #endif
 }
 
-// The 16 x 16 x 16 product of rows a0.. (As, [row][k] at k offset ko) and columns of Bs (n offset no)
+// The 16 x 16 x 16 product of rows ra.. of As (k offset ko) and columns no.. of Bs
 template <int BM>
 __device__ __forceinline__ void atgq_mma_16(const AtgqMmaSmem<BM>& sm, int ra, int no, int ko, int lane, float (&acc)[8])
 {
 #if PQX_HIP
-    pqx_v8h a, b;
-    const __half* pa = &sm.a[ra + (lane & 15)][ko + 8 * (lane >> 4)];
-    const __half* pb = &sm.b[no + (lane & 15)][ko + 8 * (lane >> 4)];
-    #pragma unroll
-    for (int i = 0; i < 8; ++i)
-    {
-        a[i] = static_cast<_Float16>(__half2float(pa[i]));       // exact: FP16 to FP16 through FP32
-        b[i] = static_cast<_Float16>(__half2float(pb[i]));
-    }
+    const pqx_v8h a = *reinterpret_cast<const pqx_v8h*>(&sm.a[ra + (lane & 15)][ko + 8 * (lane >> 4)]);
+    const pqx_v8h b = *reinterpret_cast<const pqx_v8h*>(&sm.b[no + (lane & 15)][ko + 8 * (lane >> 4)]);
     pqx_v8f c;
     #pragma unroll
     for (int i = 0; i < 8; ++i) c[i] = acc[i];
@@ -110,31 +127,45 @@ __device__ __forceinline__ void atgq_mma_16(const AtgqMmaSmem<BM>& sm, int ra, i
 #endif
 }
 
+__device__ __forceinline__ float atgq_pow2(int e) { return pqx_bf16_ffrom(static_cast<uint32_t>(e + 127) << 23); }   // normal e
+
 template <int BM>
 __device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
 {
     constexpr int WK = BM == 16 ? 2 : 1, MT = BM == 16 ? 1 : BM / 32;
     __shared__ AtgqMmaSmem<BM> sm;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int g = blockIdx.x, row0 = blockIdx.y * BM;
+    const int g = blockIdx.x, z = blockIdx.z;
+    const int64_t row0 = p.row_base + static_cast<int64_t>(blockIdx.y) * BM;
     const AtgqLeaf L = atgq_pick_leaf(p, atgq_leaf_of_group(p, g));
     const int col0 = (g - L.group_begin) * kAtgqGroupCols, ntiles = (L.n - col0) / 16 < 4 ? (L.n - col0) / 16 : 4;
     const int wn = warp & 3, wm = WK == 2 ? 0 : warp >> 2, wk = WK == 2 ? warp >> 2 : 0;
     const int tiles_k = p.k / 16, tiles_n = L.n / 16;
+    int kt_beg, kt_end;
+    atgq_slice(tiles_k, z, p.ksplit, kt_beg, kt_end);
     for (int r = threadIdx.x; r < BM; r += kAtgqThreads)
-        sm.e[r] = row0 + r < p.m ? p.row_exp[L.su_idx * p.m + row0 + r] : 0;
+    {
+        const int e = row0 + r < p.m ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row0 + r] : 0;
+        const int e1 = -e < 127 ? -e : 127;                          // -e >= -114: e1 normal, e2 = -e - e1 in 0..35
+        sm.e[r] = e;
+        sm.inv[r][0] = atgq_pow2(e1);
+        sm.inv[r][1] = atgq_pow2(-e - e1);
+    }
     float acc[MT][8];
     #pragma unroll
     for (int m = 0; m < MT; ++m)
         #pragma unroll
         for (int j = 0; j < 8; ++j) acc[m][j] = 0.0f;
-    __syncthreads();
-    for (int kt0 = 0; kt0 < tiles_k; kt0 += 2)
+    const int kk8 = threadIdx.x & 7;                                  // this thread's 8 inputs of every staged row
+    for (int kt0 = kt_beg; kt0 < kt_end; kt0 += 4)
     {
-        {   // decode: warp w -> k tile kt0 + (w >> 2), column tile w & 3
-            const int kt = kt0 + (warp >> 2), tn = warp & 3, c = lane >> 2, r = 2 * (lane & 3), kb = 16 * (warp >> 2);
+        __syncthreads();                                              // the previous step's reads are done
+        #pragma unroll
+        for (int hf = 0; hf < 2; ++hf)                                // decode: warp w -> tiles w and w + 8 of 16
+        {
+            const int ti = warp + 8 * hf, kk = ti >> 2, tn = ti & 3, kt = kt0 + kk, c = lane >> 2, r = 2 * (lane & 3);
             uint32_t v[4] = { 0u, 0u, 0u, 0u };
-            if (kt < tiles_k && tn < ntiles)
+            if (kt < kt_end && tn < ntiles)
             {
                 const uint32_t* tile = L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + tn) * 4 * L.k2;
                 __half2 cw[4];
@@ -142,38 +173,51 @@ __device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) v[i] = atgq_h2bits(cw[i]);
             }
-            __half* bn0 = sm.b[16 * tn + c];
-            __half* bn8 = sm.b[16 * tn + c + 8];
-            bn0[kb + r] = __ushort_as_half((unsigned short) v[0]);     bn0[kb + r + 1] = __ushort_as_half((unsigned short) (v[0] >> 16));
-            bn0[kb + r + 8] = __ushort_as_half((unsigned short) v[1]); bn0[kb + r + 9] = __ushort_as_half((unsigned short) (v[1] >> 16));
-            bn8[kb + r] = __ushort_as_half((unsigned short) v[2]);     bn8[kb + r + 1] = __ushort_as_half((unsigned short) (v[2] >> 16));
-            bn8[kb + r + 8] = __ushort_as_half((unsigned short) v[3]); bn8[kb + r + 9] = __ushort_as_half((unsigned short) (v[3] >> 16));
+            uint32_t* bn0 = reinterpret_cast<uint32_t*>(&sm.b[16 * tn + c][16 * kk + r]);   // (k, k + 1) pairs: 4 B stores
+            uint32_t* bn8 = reinterpret_cast<uint32_t*>(&sm.b[16 * tn + c + 8][16 * kk + r]);
+            bn0[0] = v[0]; bn0[4] = v[1]; bn8[0] = v[2]; bn8[4] = v[3];
         }
-        for (int i = threadIdx.x; i < BM * kAtgqMmaBK; i += kAtgqThreads)   // a = RN16(q * 2^-e)
+        const int64_t kbase = 16 * static_cast<int64_t>(kt0) + 8 * kk8;
+        uint4 sa = make_uint4(0, 0, 0, 0);
+        if (kbase < 16 * static_cast<int64_t>(kt_end)) sa = *reinterpret_cast<const uint4*>(L.su + kbase);
+        const uint32_t sw[4] = { sa.x, sa.y, sa.z, sa.w };
+        for (int r = threadIdx.x >> 3; r < BM; r += kAtgqThreads / 8)  // a = RN16(q * 2^-e), 8 inputs per thread and row
         {
-            const int r = i / kAtgqMmaBK, kk = i % kAtgqMmaBK, k = 16 * kt0 + kk;
-            uint16_t h = 0;
-            if (row0 + r < p.m && k < p.k)
+            uint4 xa = make_uint4(0, 0, 0, 0);
+            if (row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end))
+                xa = *reinterpret_cast<const uint4*>(p.x + (row0 + r) * p.k + kbase);
+            const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w };
+            const float s1 = sm.inv[r][0], s2 = sm.inv[r][1];
+            uint32_t out[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
             {
-                const float q = pqx_bf16_fmul(atgq_h2f(p.x[static_cast<int64_t>(row0 + r) * p.k + k], p.x_bf16),
-                                              atgq_h2f(L.su[k], p.scale_bf16));
-                h = pqx_f32_to_f16(ldexpf(q, -sm.e[r]));
+                uint32_t pr = 0u;
+                #pragma unroll
+                for (int h = 0; h < 2; ++h)
+                {
+                    // IEEE products (the module builds without FTZ): exact scaling by powers of two, one RN16 rounding
+                    const float q = pqx_bf16_fmul_hw(atgq_h2f(static_cast<uint16_t>(xw[j] >> (16 * h)), p.x_bf16),
+                                                     atgq_h2f(static_cast<uint16_t>(sw[j] >> (16 * h)), L.scale_bf16));
+                    pr |= static_cast<uint32_t>(__half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q, s1), s2)))) << (16 * h);
+                }
+                out[j] = pr;
             }
-            sm.a[r][kk] = __ushort_as_half(h);
+            *reinterpret_cast<uint4*>(&sm.a[r][8 * kk8]) = make_uint4(out[0], out[1], out[2], out[3]);
         }
         __syncthreads();
         #pragma unroll
-        for (int ks = 0; ks < 2; ++ks)
+        for (int ks = 0; ks < 4; ++ks)
         {
-            if (WK == 2 && ks != wk) continue;
+            if (WK == 2 && (ks >> 1) != wk) continue;
             #pragma unroll
             for (int m = 0; m < MT; ++m)
                 atgq_mma_16<BM>(sm, wm * (MT * 16) + 16 * m, 16 * wn, 16 * ks, lane, acc[m]);
         }
-        __syncthreads();
     }
     if (WK == 2)
     {
+        __syncthreads();
         if (wk == 1)
             #pragma unroll
             for (int j = 0; j < 8; ++j) sm.red[wn][lane][j] = acc[0][j];
@@ -189,14 +233,21 @@ __device__ __forceinline__ void atgq_mma_body(const AtgqLinearParams& p)
         {
             int r, c;
             atgq_acc_pos(lane, j, r, c);
-            const int row = row0 + wm * (MT * 16) + 16 * m + r, lc = col0 + 16 * wn + c;
+            const int rr = wm * (MT * 16) + 16 * m + r;
+            const int64_t row = row0 + rr;
+            const int lc = col0 + 16 * wn + c;
             if (row >= p.m || lc >= L.n) continue;
-            const double y = ldexp(static_cast<double>(acc[m][j]) * static_cast<double>(atgq_h2f(L.sv[lc], p.scale_bf16)),
-                                   sm.e[row - row0]);
-            atgq_store_f64(p.out, static_cast<int64_t>(row) * p.n_total + L.col_offset + lc, y, p.bias, L.col_offset + lc, p.out_fmt);
+            const int64_t o = row * p.n_total + L.col_offset + lc;
+            if (p.ksplit > 1)
+                p.partials[static_cast<int64_t>(z) * p.m * p.n_total + o] = acc[m][j];
+            else
+            {
+                const double y = ldexp(static_cast<double>(acc[m][j]) * static_cast<double>(atgq_h2f(L.sv[lc], L.scale_bf16)), sm.e[rr]);
+                atgq_store_f64(p.out, o, y, p.bias, L.col_offset + lc, p.out_fmt);
+            }
         }
 }
 
 __global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_small(AtgqLinearParams p) { atgq_mma_body<16>(p); }
 __global__ __launch_bounds__(kAtgqThreads, 1) void atgq_mma_tiled_c1(AtgqLinearParams p) { atgq_mma_body<128>(p); }
-__global__ __launch_bounds__(kAtgqThreads, 1) void atgq_mma_tiled_c2(AtgqLinearParams p) { atgq_mma_body<64>(p); }
+__global__ __launch_bounds__(kAtgqThreads, 2) void atgq_mma_tiled_c2(AtgqLinearParams p) { atgq_mma_body<64>(p); }

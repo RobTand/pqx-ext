@@ -79,7 +79,7 @@ PQX_RING_FN void pqx_ring_extract(const uint32_t* tile, uint32_t meta, uint32_t 
 template <int K2>
 PQX_RING_FN void pqx_ring_extract8(const uint32_t* tile, uint32_t meta, uint32_t (&w)[8], uint32_t meta3 = 0)
 {
-    static_assert(K2 >= 3 && K2 <= 16 && K2 != 15, "k2 3..14 or 16");
+    static_assert(K2 >= 2 && K2 <= 16 && K2 != 15, "k2 2..14 or 16");
     if constexpr (K2 <= 13)
         pqx_ring_extract<K2, 0, 7>(tile, meta, w);
     else

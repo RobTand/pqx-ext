@@ -9,10 +9,13 @@
 #include <ATen/Tensor.h>
 #include <c10/util/Optional.h>
 #include "atgq/atgq_guards.h"
+#include "atgq/atgq_leaf.h"
 
 std::string atgq1_target(int64_t device);
 void atgq_codeword_into(const at::Tensor& out);    // test hook: out F16 [65536] = C(s) of the device ALU-h2 path
 int atgq_is_hip();
+
+constexpr int kAtgqMaxSpans = 3 * kAtgqMaxLeaves;
 
 class Atgq1LinearPlan
 {
@@ -29,12 +32,12 @@ public:
 
 private:
     struct Call;                                    // the checked operands of one call (atgq_host.cu)
-    Call prepare(const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias, int64_t width,
-                 const char* who) const;
+    void prepare(Call& c, const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias, int64_t width) const;
     std::vector<at::Tensor> trellises_, su_, sv_;
     AtgqShape shape_;
-    int su_idx_[kAtgqMaxLeaves] = {};
-    int device_ = 0, num_sms_ = 0, target_ = kAtgqTargetNone, scale_bf16_ = 0;
+    AtgqLeaf leaf_[kAtgqMaxLeaves] = {};            // the bound leaves, built once
+    PqxEpiSpan planes_[kAtgqMaxSpans] = {};         // their byte spans, checked once
+    int device_ = 0, num_sms_ = 0, target_ = kAtgqTargetNone, total_groups_ = 0;
 };
 
 class Atgq1MoePlan
@@ -49,10 +52,11 @@ public:
     std::vector<at::Tensor> resident_tensors() const;
 
 private:
-    struct Layout { int64_t off = 0, sorted = 0, act = 0, y = 0, total = 0; };
-    Layout layout(int64_t rows) const;
+    struct Layout { int64_t S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, total = 0, chunks = 0; };
+    const char* layout(int64_t rows, Layout& l) const;
     std::vector<at::Tensor> trellises_, su_, sv_;
-    at::Tensor g2l_, table_;                         // table_: [48 E R + 4 E] bytes: the entries, then the expert order
+    at::Tensor g2l_, table_;                         // table_: exactly 48 E R + 4 E bytes: the entries, then the order
+    std::vector<PqxEpiSpan> planes_;                 // every plane span, built once (read only in run_into's checks)
     int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
     int device_ = 0, act_ = 0;
     float limit_ = 0.0f;

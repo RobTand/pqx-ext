@@ -8,14 +8,8 @@
 
 #include "pqx_bf16_math.cuh"
 #include "atgq/atgq_guards.h"
+#include "atgq/atgq_leaf.h"
 
-struct AtgqLeaf                     // one dense leaf; a kernel parameter, no device table
-{
-    const uint32_t* trellis;        // [K / 16, N / 16, 4 * k2] uint32 view
-    const uint16_t* su;             // [K] F16 or BF16 bits
-    const uint16_t* sv;             // [N]
-    int n, col_offset, k2, su_idx, group_begin;   // su_idx: the row-exponent row of the leaf's su (bitwise-equal su share)
-};
 
 struct AtgqLinearParams
 {
@@ -23,9 +17,10 @@ struct AtgqLinearParams
     const uint16_t* x;              // [M, K] F16 or BF16
     const void* bias;               // [n_total] in the output dtype, or null
     void* out;                      // [M, n_total]
-    float* partials;                // [ksplit, M, n_total] (GEMV with ksplit > 1), else null
+    float* partials;                // [ksplit, M, n_total] (ksplit > 1), else null
     int32_t* row_exp;               // [num_su, M] (MMA), else null
-    int m, k, num_leaves, num_su, ksplit, x_bf16, scale_bf16, out_fmt, n_total, total_groups;
+    int m, k, num_leaves, num_su, ksplit, x_bf16, out_fmt, n_total, total_groups;
+    int row_base, h16;              // first row of this launch (row-chunked MMA grids); h16: the reduce applies mode H16
 };
 
 struct AtgqColumnsParams
@@ -35,7 +30,8 @@ struct AtgqColumnsParams
     const int32_t* ids;             // [S] (shared) or [M, S] (per row): local output columns
     const void* bias;               // [N] in the output dtype, or null
     void* out;                      // [M, S]
-    int m, k, s, ids_per_row, x_bf16, scale_bf16, out_fmt;
+    int64_t m, s, w0;               // w0: the first (row, request) of this launch
+    int k, ids_per_row, x_bf16, out_fmt;
 };
 
 struct AtgqTilesParams
@@ -65,6 +61,7 @@ __device__ __forceinline__ AtgqLeaf atgq_pick_leaf(const AtgqLinearParams& p, in
         l.k2 = s ? p.leaf[i].k2 : l.k2;
         l.su_idx = s ? p.leaf[i].su_idx : l.su_idx;
         l.group_begin = s ? p.leaf[i].group_begin : l.group_begin;
+        l.scale_bf16 = s ? p.leaf[i].scale_bf16 : l.scale_bf16;
     }
     return l;
 }
