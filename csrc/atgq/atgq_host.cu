@@ -486,7 +486,6 @@ const char* Atgq1MoePlan::layout(int64_t rows, Layout& l) const
     l.a16 = l.y + atgq_align(l.S * H_ * 4);                            // H16 operands: gate/up rows, then down rows
     const int64_t hp = ceil_to(H_, 128), a16 = (R_ - 1) * hp > Ia_ ? (R_ - 1) * hp : Ia_;
     l.total = rows > 0 ? l.a16 + (moe_h16(rows) ? atgq_align(l.S * a16 * 2) : 0) : 0;
-    l.chunks = atgq_cdiv(l.S, moe_h16(rows) ? kAtgqMoeMmaRows : kAtgqMoeRows) + E_;
     return nullptr;
 }
 
@@ -542,7 +541,7 @@ void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     for (int64_t m0 = 0; m0 < M; m0 += kAtgqMoePassRows)                // passes of at most kAtgqMoePassRows rows
     {
         const int64_t rows = M - m0 < kAtgqMoePassRows ? M - m0 : kAtgqMoePassRows, S = rows * topk_;
-        const int64_t chunks = atgq_cdiv(S, h16 ? kAtgqMoeMmaRows : kAtgqMoeRows) + E_;
+        const int64_t chunks = atgq_cdiv(S, h16 ? kAtgqMoeMmaRows : kAtgqMoeRows) + (S < E_ ? S : E_);   // atgq_moe_find
         p.x = x0 + m0 * H_ * x.element_size();
         p.ids = i0 + m0 * topk_ * ids.element_size();
         p.weights = w0 + m0 * topk_ * weights.element_size();

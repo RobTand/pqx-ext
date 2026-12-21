@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT
 // Kernel D of pqx_ext._atgq: the routed experts of a layer with at least one ATGQ expert (Atgq1MoePlan). Decode
 // (M <= kAtgqMGemv rows) runs mode F32 in chunks of 4 slots; prefill runs mode H16 (atgq_moe_rowexp, atgq_moe_gu_mma,
-// atgq_moe_down_mma) in chunks of 32 slots. Chunk grids have a static size (S / rows + E) and launch in parts of at most
-// 65535 (chunk_base), so routes, sizes and graphs never change the launch sequence.
+// atgq_moe_down_mma) in chunks of 32 slots. Chunk grids have a static size (S / rows + min(S, E) for S = M * topk) and
+// launch in parts of at most 65535 (chunk_base), so routes and graphs never change the launch sequence of a shape.
 //   atgq_moe_route   block b: expert e = order[b]; every active slot (valid local id, nonzero weight) of e in slot order
 //                    at sorted position off[b] + i, off[b] = the active slots of the experts before b. No atomics.
 //   atgq_moe_gu      one block: one 128-column group of I, up to 4 sorted slots of one expert; gate and up per role
@@ -336,27 +336,50 @@ __device__ __forceinline__ int32_t atgq_moe_slot(const int32_t (&slot)[kAtgqMoeR
     return v;
 }
 
-// The expert, the first sorted position and the slot count of block chunk c of ROWS slots; false past the work
+// The expert, the first sorted position and the slot count of block chunk c of ROWS slots; false past the work. Every
+// thread of the block calls it (block barriers): thread t counts the chunks ceil(n_b / ROWS) of experts b = 4t .. 4t + 3,
+// a block prefix sum places c, and the thread that holds c publishes its expert.
 template <int ROWS>
 __device__ __forceinline__ bool atgq_moe_find(const AtgqMoeParams& p, int64_t c, int& e, int64_t& beg, int& cnt)
 {
     // the chunks with work are sum over experts of ceil(n_b / ROWS) <= floor(S / ROWS) + min(S, E) for S active slots:
-    // a block past that bound (most of the static grid at small M and large E) stops without the expert scan
-    const int64_t S = p.off[p.e];
+    // a block past that bound (block-uniform) stops before the barriers
+    const int32_t S = p.off[p.e];
     if (c >= S / ROWS + (S < p.e ? S : p.e)) return false;
-    for (int b = 0; b < p.e; ++b)
+    __shared__ int32_t s_tot[kAtgqWarps], s_hit[3];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, b0 = 4 * threadIdx.x;   // E <= 1024 = 4 x 256
+    int32_t n[4], tot = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
     {
-        const int64_t b0 = p.off[b], n_b = p.off[b + 1] - b0, n = (n_b + ROWS - 1) / ROWS;
-        if (c < n)
-        {
-            e = p.order[b];
-            beg = b0 + ROWS * c;
-            cnt = static_cast<int>(n_b - ROWS * c < ROWS ? n_b - ROWS * c : ROWS);
-            return true;
-        }
-        c -= n;
+        n[j] = b0 + j < p.e ? (p.off[b0 + j + 1] - p.off[b0 + j] + ROWS - 1) / ROWS : 0;
+        tot += n[j];
     }
-    return false;
+    int32_t inc = tot;                              // inclusive prefix within the warp
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1)
+    {
+        const int32_t v = pqx_shfl_up(inc, o);
+        if (lane >= o) inc += v;
+    }
+    if (lane == 31) s_tot[warp] = inc;
+    if (threadIdx.x == 0) s_hit[0] = -1;           // no expert holds c (c below the bound, past the work)
+    __syncthreads();
+    int32_t before = inc - tot;
+    for (int w = 0; w < warp; ++w) before += s_tot[w];
+    int32_t k = static_cast<int32_t>(c) - before;
+    if (k >= 0 && k < tot)
+    {
+        int hit = -1;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)                 // constant indices: n stays in registers
+            if (hit < 0) { if (k < n[j]) hit = j; else k -= n[j]; }
+        const int32_t first = p.off[b0 + hit] + ROWS * k, left = p.off[b0 + hit + 1] - first;
+        s_hit[0] = p.order[b0 + hit]; s_hit[1] = first; s_hit[2] = left < ROWS ? left : ROWS;
+    }
+    __syncthreads();
+    e = s_hit[0]; beg = s_hit[1]; cnt = s_hit[2];
+    return e >= 0;
 }
 
 // The expert and the 4 sorted slots of block chunk c (slot -1: none); false when c is past the work
