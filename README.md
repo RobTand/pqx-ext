@@ -11,8 +11,10 @@ The kernels it adapts from `exllamav3` are compiled from the copies in `csrc/`.
 | `pqx_ext._C` | Dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, fused BF16 decode helpers, `mul1_ring` and n-gram, uniform-K MoE (on ROCm also `rdna_moe`) |
 | `pqx_ext._optionb` | `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2`: mixed-K MoE decode |
 | `pqx_ext._ext_rates` | `ExtRatesPlan` and `is_serving_k2`: extended half rates (`gemv`, `mma`, `reconstruct`) |
+| `pqx_ext._atgq` | ATGQ1 serving ABI v1: `ATGQ1_ABI_VERSION`, `atgq1_target`, `Atgq1LinearPlan`, `Atgq1MoePlan` |
+| `pqx_ext._atgq_encode` | ATGQ encoder, imported only through `pqx_ext.encode` (vLLM does not load it) |
 
-`import pqx_ext` re-exports the public names of the three modules. It also
+`import pqx_ext` re-exports the public names of `_C`, `_optionb`, `_ext_rates` and `_atgq`. It also
 adds `pqx_ext.info()`, which returns the build facts of each module, and
 `pqx_ext.recommend_moe_backend(is_mixed_k)`. That function returns
 `"optionb"` for mixed per-expert K. For uniform K, it returns `"stock_coop"`
@@ -60,6 +62,36 @@ on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
   capturing stream.
 - The parameter block is one per device, not one per stream. Do not run
   two `rdna_moe` calls on two streams of one device at the same time.
+
+## ATGQ1 (`atgq1_cubic`) kernels
+
+The ATGQ modules have no file of `csrc/vendor/` in their source closure (`-DPQX_NO_VENDOR`). They serve the 12 rates
+`k2 = 2 * bits` in 4..14 and 16 (2 to 8 bits; 7.5 is not a rate) on `sm_121a` and `gfx1201`. `atgq1_target(device)`
+returns `"sm_121a"`, `"gfx1201"` or `""`; a plan refuses a device without native code.
+
+- Wire: `trellis` I16 `[K/16, N/16, 8*k2]`, `su` `[K]` and `sv` `[N]` (both F16 or both BF16), `K` and `N` multiples
+  of 16. The 16-bit window of a weight ends at ring bit `((p+1)*k2)//2` (`csrc/trellis_ring.cuh`).
+- Codeword: `h = s * 0x83DCD12D`, `z` the byte sum of `h`, `t = FMA16(0x6400 + z, 0x16EE, 0xC131)`,
+  `C = RN16(t * FMA16(t, t, 1))`. Each kernel decodes in packed FP16 operations (`csrc/atgq/atgq_codeword.cuh`).
+- `Atgq1LinearPlan(trellises, su, sv, k2)`: 1 to 4 leaves of one input.
+  - `run_into(x, out, work, bias=None)`: `M <= 4` rows use mode F32 (`q = RN32(x * su)`, FP32 sums,
+    `y = RN32(acc * sv)`), with a two-pass split-K on narrow shapes. More rows use mode H16 (a power-of-two row
+    exponent, FP16 operands, m16n8k16 or gfx12 WMMA, FP32 sums, one FP64-to-output rounding).
+  - `columns_into(x, ids, out, work, bias=None)`: selected output columns (mode F32). An invalid id gives -inf.
+  - `decode_tiles_into(tile_ids, out)`: unscaled FP16 codewords `[G, K, 16]`, bit-exact. An invalid id gives zeros.
+  - `workspace_bytes(rows, selected)`, `resident_tensors()`, `info()`.
+- `Atgq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit)`: routed experts,
+  mode F32 for every slot count. A role is `codec=1` (ATGQ, rotation 0) or `codec=0` (legacy mul1/rtq1 on the
+  128-padded shape, rotation 0..3 with Had128). `run_into(x, ids, weights, out, work)` routes on the device.
+  The batched MMA forms of the routed stages are not in this build.
+- Every `*_into` call takes caller workspace, allocates nothing, never synchronizes and can be captured in a
+  CUDA graph or HIP graph. The plans are constructed outside capture.
+- `pqx_ext.encode`: `atgq_trellis_search(x, gain, k2, codes_out, values_out, work, *, prev=None, cut=0,
+  affine=False)`, `atgq_trellis_search_workspace_bytes(tiles, k2)`, `atgq_pack(windows, k2, out)` and
+  `atgq_codeword_table(device)`. The search uses FP16 path metrics and one tie-break on CUDA and ROCm, built
+  without fast math and without contraction, so both targets give the same codes.
+- Gates: `tools/ptxas_gate.py` (CUDA) and `tools/hip_resource_gate.py` (ROCm: 0 VGPR and SGPR spills, 0 scratch,
+  wave32, no `scratch_load`/`scratch_store`). Tests: `tests/atgq_oracle.py` (GPU) and `tests/atgq_ring_host.cpp`.
 
 ## Fused BF16 decode helpers
 

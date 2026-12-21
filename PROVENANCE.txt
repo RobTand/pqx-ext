@@ -35,6 +35,10 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
                        bound from csrc/pqx_bf16_fused.cu, their torch-free guards and the split-K chooser.
   csrc/trellis_ring.cuh the lane constant and window extractor of a trellis tile (MIT; adapted from exllamav3 v1.7.4
                        exl3_dq.cuh), shared by csrc/ext_rates/ and the stacked BF16 kernels, for k2 3..14 and 16.
+  csrc/atgq/, csrc/atgq_encode/
+                       the ATGQ1 serving kernels (pqx_ext._atgq) and encoder (pqx_ext._atgq_encode): new MIT code. The
+                       encoder generalizes the FP16 path-metric search of the PrismaQuant research prototype to every
+                       ATGQ rate. Their source closure has no file of csrc/vendor/ (PQX_NO_VENDOR).
   csrc/pqx_moe_bf16_swiglu.cuh, csrc/pqx_moe_bf16_swiglu.cu
                        the fused BF16 MoE activation and reduce of pqx_ext._C on CUDA and ROCm (MIT, new code on the
                        scalar math of pqx_bf16_math.cuh; the had128 lane order follows exllamav3 v1.7.4
