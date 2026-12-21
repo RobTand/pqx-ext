@@ -73,6 +73,10 @@ int main()
     // GEMV route) keeps the wave rule alone
     expect(atgq_choose_split(160, 160, 128, 8, 64) == 1 && atgq_choose_split(152, 160, 256, 8, 64) == 1, "saturated grid");
     expect(atgq_choose_split(128, 1792, 384, 32, 0) == 3, "GEMV 128 groups over 1792 k tiles splits");
+    // the GEMV route on a saturated grid splits only a deep K (slices of 256 k tiles): 70B down splits, 2560x9728 not
+    const AtgqSlots s64 = atgq_slots_uniform(64, 6);
+    expect(atgq_layout(shape(28672, 8192, 8), 1, s64, l) == nullptr && l.ksplit == 3, "28672x8192 M=1 (128 groups) splits in 3");
+    expect(atgq_layout(shape(2560, 9728, 8), 1, s64, l) == nullptr && l.ksplit == 1, "2560x9728 M=1 (152 groups) does not split");
     // the workspace query bounds every layout up to its rows (monotone) on narrow and wide shapes
     bool mono = true;
     for (const AtgqShape& s : {narrow, control, shape(2560, 9728, 6), shape(1024, 64, 4, 4, 2)})

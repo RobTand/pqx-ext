@@ -16,6 +16,7 @@ constexpr int kAtgqMGemv = 8;                       // rows served by the F32 GE
 constexpr int kAtgqGroupCols = 64;                  // output columns of one GEMV or MMA block (4 tiles)
 constexpr int kAtgqMaxSplit = 64;                   // split-K slices of one call
 constexpr int kAtgqSliceTilesGemv = 32;             // k tiles per GEMV slice at least (4 per warp; measured, see below)
+constexpr int kAtgqSliceTilesGemvSat = 256;         // the same on a saturated grid (2 or more blocks per SM; 32 per warp)
 constexpr int kAtgqSliceTilesMma = 8;               // k tiles per MMA slice at least (two k steps of 64)
 constexpr int64_t kAtgqWorkAlign = 256;
 constexpr int64_t kAtgqI32Max = std::numeric_limits<int32_t>::max();
@@ -132,8 +133,10 @@ static inline const char* atgq_layout(const AtgqShape& s, int64_t M, const AtgqS
     {
         l.rows = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : 8;
         l.row_blocks = 1;
+        // a saturated grid splits only a deep K: 2560x9728 (152 groups on 64 CUs) ran 0.87 to 0.89x with 32-tile slices,
+        // 28672x8192 (128 groups) 1.08 to 1.12x with 597-tile slices (A/B f9bm4dD4q4T)
         l.ksplit = atgq_choose_split(groups, tiles_k, slots.gemv[l.rows == 1 ? 0 : l.rows == 2 ? 1 : l.rows == 4 ? 2 : 3],
-                                     kAtgqSliceTilesGemv, 0);
+                                     groups >= 2 * slots.sms ? kAtgqSliceTilesGemvSat : kAtgqSliceTilesGemv, 0);
     }
     else
     {
