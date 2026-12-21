@@ -36,3 +36,24 @@ private:
     int su_idx_[kAtgqMaxLeaves] = {};
     int device_ = 0, num_sms_ = 0, target_ = kAtgqTargetNone, scale_bf16_ = 0;
 };
+
+class Atgq1MoePlan
+{
+public:
+    Atgq1MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
+                 const std::vector<int64_t>& codec, const std::vector<int64_t>& k2, const std::vector<int64_t>& rotation,
+                 const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit);
+    int64_t workspace_bytes(int64_t rows) const;
+    void run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& out,
+                  const at::Tensor& work) const;
+    std::vector<at::Tensor> resident_tensors() const;
+
+private:
+    struct Layout { int64_t off = 0, sorted = 0, act = 0, y = 0, total = 0; };
+    Layout layout(int64_t rows) const;
+    std::vector<at::Tensor> trellises_, su_, sv_;
+    at::Tensor g2l_, table_;                         // table_: [48 E R + 4 E] bytes: the entries, then the expert order
+    int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
+    int device_ = 0, act_ = 0;
+    float limit_ = 0.0f;
+};

@@ -571,6 +571,173 @@ def v11b(ref, fixtures):
     return {"cases": res, "pass": all(res.values())}
 
 
+# ---------------------------------------------------------------- V6m / V8m: routed experts (Atgq1MoePlan)
+def hadamard128() -> np.ndarray:
+    h = np.array([[1.0]])
+    while h.shape[0] < 128:
+        h = np.block([[h, h], [h, -h]])
+    return h / np.sqrt(128.0)
+
+
+def mul1_matrix(ref, tr: np.ndarray, k2: int) -> np.ndarray:
+    """The legacy weight (1774 (z - 510) - 476) / 2^18 of every window, [K, N] FP64 (exact)."""
+    win = ref.unpack(np.ascontiguousarray(tr), k2 / 2).astype(np.uint64)
+    h = (win * 0x83DCD12D) & 0xFFFFFFFF
+    z = sum((h >> s) & 255 for s in (0, 8, 16, 24)).astype(np.float64)
+    w = (1774 * (z - 510) - 476) / 2.0 ** 18
+    kt, nt = tr.shape[:2]
+    t = w[:, :, slot_map()]                                            # [Kt, Nt, 16, 16]
+    return np.ascontiguousarray(t.transpose(0, 2, 1, 3).reshape(16 * kt, 16 * nt))
+
+
+class MoeCase:
+    def __init__(self, ref, rng, E, Eg, H, I, topk, act, limit, codecs, rots, k2s, sdt=torch.float16):
+        self.R = 2 if act == "relu2_no_mul" else 3
+        self.H, self.I, self.topk, self.act, self.limit, self.E, self.Eg = H, I, topk, act, limit, E, Eg
+        self.entries, tr_l, su_l, sv_l, cod, k2l, rotl = [], [], [], [], [], [], []
+        c128 = lambda v: -(-v // 128) * 128
+        for e in range(E):
+            for role in range(self.R):
+                i = e * self.R + role
+                codec, rot, k2 = codecs[i % len(codecs)], rots[i % len(rots)], k2s[i % len(k2s)]
+                down = role == self.R - 1
+                K, N = (I, H) if down else (H, I)
+                Kp, Np = (K, N) if codec == 1 else (c128(K), c128(N))
+                tr, su, sv = rand_leaf(rng, Kp, Np, k2, sdt)
+                W = c_matrix(ref, tr, k2) if codec == 1 else mul1_matrix(ref, tr.cpu().numpy(), k2)
+                self.entries.append((codec, rot, K, N, Kp, Np, W, f64(su), f64(sv)))
+                tr_l.append(tr); su_l.append(su); sv_l.append(sv); cod.append(codec); k2l.append(k2); rotl.append(rot)
+        g2l = -np.ones(Eg, dtype=np.int64)
+        g2l[rng.permutation(Eg)[:E]] = np.arange(E)
+        self.g2l = g2l
+        self.plan = pqx_ext.Atgq1MoePlan(tr_l, su_l, sv_l, cod, k2l, rotl, torch.from_numpy(g2l).to(DEV), H, I, topk, act, limit)
+
+    def role(self, i, inp):
+        codec, rot, K, N, Kp, Np, W, su, sv = self.entries[i]
+        q = np.zeros((inp.shape[0], Kp))
+        q[:, :K] = inp
+        q = q * su[None, :]
+        Hd = hadamard128()
+        if rot & 1:
+            q = (q.reshape(-1, Kp // 128, 128) @ Hd.T).reshape(-1, Kp)
+        y = q @ W
+        S = np.abs(q) @ np.abs(W)
+        if rot & 2:
+            y = (y.reshape(-1, Np // 128, 128) @ Hd.T).reshape(-1, Np)
+            S = (S.reshape(-1, Np // 128, 128) @ np.abs(Hd.T)).reshape(-1, Np)
+        return (y * sv[None, :])[:, :N], (S * np.abs(sv)[None, :])[:, :N]
+
+    def reference(self, x, ids, w):
+        M = x.shape[0]
+        out, scale = np.zeros((M, self.H)), np.zeros((M, self.H))
+        for t in range(M):
+            for k in range(self.topk):
+                gid, wk = int(ids[t, k]), float(w[t, k])
+                l = self.g2l[gid] if 0 <= gid < self.Eg else -1
+                if l < 0 or wk == 0:
+                    continue
+                g, Sg = self.role(l * self.R, x[t:t + 1])
+                if self.act == "relu2_no_mul":
+                    a = np.where(g > 0, g * g, 0.0)
+                    da = 2 * np.abs(g) * Sg
+                else:
+                    u, Su = self.role(l * self.R + 1, x[t:t + 1])
+                    if self.act == "silu":
+                        L = self.limit
+                        g2, u2 = (np.minimum(g, L), np.clip(u, -L, L)) if L else (g, u)
+                        sg = 1 / (1 + np.exp(-g2))
+                        a = g2 * sg * u2
+                        da = (np.abs(sg * (1 + g2 * (1 - sg))) * np.abs(u2) * Sg + np.abs(g2 * sg) * Su)
+                    else:
+                        c = 0.7978845608028654
+                        th = np.tanh(c * (g + 0.044715 * g ** 3))
+                        a = 0.5 * g * (1 + th) * u
+                        da = (np.abs(0.5 * (1 + th) + 0.5 * g * (1 - th ** 2) * c * (1 + 3 * 0.044715 * g ** 2)) * np.abs(u) * Sg
+                              + np.abs(0.5 * g * (1 + th)) * Su)
+                y, Sd = self.role(l * self.R + self.R - 1, a)
+                _, Wd_abs = None, None
+                codec, rot, K, N, Kp, Np, W, su, sv = self.entries[l * self.R + self.R - 1]
+                prop = (np.abs(np.pad(da, ((0, 0), (0, Kp - K)))) * np.abs(su)) @ np.abs(W) * np.abs(sv)[None, :Np] if not rot else Sd
+                out[t] += wk * y[0]
+                scale[t] += abs(wk) * (Sd[0] + np.asarray(prop).reshape(-1)[:self.H])
+        return out, scale
+
+
+def moe_check(case, rng, M, xdt, ids_i64=False, wdt=torch.float32, inactive=True):
+    x = rand_x(rng, M, case.H, xdt)
+    ids = rng.integers(0, case.Eg, (M, case.topk)).astype(np.int64)
+    if inactive and M * case.topk > 3:
+        ids.reshape(-1)[0] = -1
+        ids.reshape(-1)[2] = case.Eg + 5
+    w = rng.uniform(0.1, 1.0, (M, case.topk)).astype(np.float32)
+    if inactive and M * case.topk > 4:
+        w.reshape(-1)[4] = 0
+    wt = torch.from_numpy(w).to(DEV, wdt)
+    it = torch.from_numpy(ids if ids_i64 else ids.astype(np.int32)).to(DEV)
+    out = torch.empty(M, case.H, dtype=TDT[xdt], device=DEV)
+    work = torch.empty(max(case.plan.workspace_bytes(M), 1), dtype=torch.uint8, device=DEV)
+    case.plan.run_into(x, it, wt, out, work)
+    torch.cuda.synchronize()
+    ref, scale = case.reference(f64(x), ids, f64(wt))
+    b = 2.0 ** -12 * scale + ulp(ref, xdt)
+    r = np.abs(f64(out) - ref) / np.maximum(b, 1e-300)
+    return float(r.max()), float(np.percentile(r, 99))
+
+
+@test("V6m")
+def v6m(ref, fixtures):
+    rng = np.random.default_rng(61)
+    rows, ok = [], True
+    for name, kw, M, xdt in (
+            ("uniform atgq silu L=7", dict(E=6, Eg=9, H=256, I=384, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[6, 9, 12]), 5, "bf16"),
+            ("mixed atgq/mul1 silu", dict(E=8, Eg=12, H=256, I=400, topk=4, act="silu", limit=0.0, codecs=[1, 0, 1, 0, 0], rots=[0, 3, 0, 1, 2],
+                                          k2s=[4, 8, 13, 9, 16]), 6, "f16"),
+            ("mixed gelu_tanh", dict(E=4, Eg=4, H=384, I=256, topk=2, act="gelu_tanh", limit=0.0, codecs=[0, 1, 1], rots=[3, 0, 0], k2s=[6, 14, 7]), 3, "bf16"),
+            ("relu2_no_mul", dict(E=5, Eg=7, H=128, I=512, topk=3, act="relu2_no_mul", limit=0.0, codecs=[1, 0], rots=[0, 3], k2s=[10, 4]), 9, "f16"),
+            ("decode M=1", dict(E=8, Eg=8, H=512, I=256, topk=8, act="silu", limit=10.0, codecs=[1], rots=[0], k2s=[5, 11, 16]), 1, "bf16")):
+        case = MoeCase(ref, rng, **kw)
+        mx, p99 = moe_check(case, rng, M, xdt, ids_i64=M % 2 == 1, wdt=[torch.float32, torch.bfloat16, torch.float16][M % 3])
+        ok = ok and mx <= 1.0
+        rows.append({"case": name, "M": M, "ratio_max": round(mx, 4), "p99": round(p99, 4)})
+    res = {"cases": rows}
+    case = MoeCase(ref, rng, E=2, Eg=2, H=128, I=128, topk=2, act="silu", limit=0.0, codecs=[1], rots=[0], k2s=[8])
+    res["resident"] = len(case.plan.resident_tensors()) == 2 * 3 * 3 + 2
+    res["table_bytes"] = case.plan.resident_tensors()[-1].numel() >= 48 * 2 * 3 + 4 * 2
+    bad = {"rotation on atgq1": lambda: pqx_ext.Atgq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [1] * 3,
+                                                                torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 1, "silu", 0.0),
+           "limit with relu2": lambda: pqx_ext.Atgq1MoePlan(*([[t] * 2 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 2, [8] * 2, [0] * 2,
+                                                              torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 1, "relu2_no_mul", 1.0),
+           "topk 33": lambda: pqx_ext.Atgq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
+                                                     torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 33, "silu", 0.0)}
+    res["refusals"] = {k: refused(v) for k, v in bad.items()}
+    return {**res, "pass": bool(ok and res["resident"] and res["table_bytes"] and all(res["refusals"].values()))}
+
+
+@test("V8m")
+def v8m(ref, fixtures):
+    rng = np.random.default_rng(62)
+    case = MoeCase(ref, rng, E=8, Eg=10, H=256, I=384, topk=4, act="silu", limit=7.0, codecs=[1, 0], rots=[0, 3], k2s=[6, 9])
+    M = 4
+    x = rand_x(rng, M, 256, "bf16")
+    ids = torch.zeros(M, 4, dtype=torch.int32, device=DEV)
+    w = torch.ones(M, 4, dtype=torch.float32, device=DEV)
+    out = torch.empty(M, 256, dtype=torch.bfloat16, device=DEV)
+    work = torch.empty(case.plan.workspace_bytes(M), dtype=torch.uint8, device=DEV)
+
+    def fn():
+        case.plan.run_into(x, ids, w, out, work)
+        return out
+
+    def mutate():
+        ids.copy_(torch.from_numpy(rng.integers(-1, 11, (M, 4)).astype(np.int32)))
+        w.copy_(torch.from_numpy(rng.uniform(0, 1, (M, 4)).astype(np.float32)))
+        x.copy_(rand_x(rng, M, 256, "bf16"))
+    graph = graph_case(fn, mutate)
+    outs = [bits16(fn().clone()) for _ in range(10)]
+    return {"graph_replay_bit_identical": graph, "ten_runs_identical": all(np.array_equal(o, outs[0]) for o in outs),
+            "pass": bool(graph and all(np.array_equal(o, outs[0]) for o in outs))}
+
+
 # ---------------------------------------------------------------- V9: the canonical encoder (pqx_ext.encode)
 def encode(x: np.ndarray, gain: np.ndarray, k2: int, prev=None, cut=0, affine=False, chunk=256):
     """Codes [T, 256] (uint16) and values of the device search, in chunks of `chunk` tiles."""

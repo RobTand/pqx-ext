@@ -331,6 +331,16 @@ __device__ __forceinline__ T pqx_shfl_xor(T v, int mask)
 #endif
 }
 
+template <typename T>
+__device__ __forceinline__ T pqx_shfl_up(T v, int delta)
+{
+#if PQX_HIP
+    return __shfl_up(v, delta);
+#else
+    return __shfl_up_sync(0xffffffffu, v, delta);
+#endif
+}
+
 #if PQX_HIP
 typedef _Float16 pqx_v8h __attribute__((ext_vector_type(8)));
 typedef float pqx_v8f __attribute__((ext_vector_type(8)));

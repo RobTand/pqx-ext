@@ -19,6 +19,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         .def("decode_tiles_into", &Atgq1LinearPlan::decode_tiles_into, py::arg("tile_ids"), py::arg("out"))
         .def("resident_tensors", &Atgq1LinearPlan::resident_tensors)
         .def("info", &Atgq1LinearPlan::info);
+    py::class_<Atgq1MoePlan>(m, "Atgq1MoePlan")
+        .def(py::init<const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
+                      const std::vector<int64_t>&, const std::vector<int64_t>&, const std::vector<int64_t>&, const at::Tensor&,
+                      int64_t, int64_t, int64_t, const std::string&, double>(),
+             py::arg("trellises"), py::arg("su"), py::arg("sv"), py::arg("codec"), py::arg("k2"), py::arg("rotation"),
+             py::arg("g2l"), py::arg("H"), py::arg("I"), py::arg("topk"), py::arg("activation"), py::arg("limit"))
+        .def("workspace_bytes", &Atgq1MoePlan::workspace_bytes, py::arg("rows"))
+        .def("run_into", &Atgq1MoePlan::run_into, py::arg("x"), py::arg("ids"), py::arg("weights"), py::arg("out"), py::arg("work"))
+        .def("resident_tensors", &Atgq1MoePlan::resident_tensors);
     m.def("info", [] {
         py::dict d;
         const int hip = atgq_is_hip();
