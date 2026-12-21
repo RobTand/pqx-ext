@@ -483,8 +483,8 @@ const char* Atgq1MoePlan::layout(int64_t rows, Layout& l) const
     l.y = l.act + atgq_align(l.S * Ia_ * 4);
     l.a16 = l.y + atgq_align(l.S * H_ * 4);                            // H16 operands: gate/up rows, then down rows
     const int64_t hp = ceil_to(H_, 128), a16 = (R_ - 1) * hp > Ia_ ? (R_ - 1) * hp : Ia_;
-    l.total = rows > 0 ? l.a16 + (rows > kAtgqMGemv ? atgq_align(l.S * a16 * 2) : 0) : 0;
-    l.chunks = atgq_cdiv(l.S, rows <= kAtgqMGemv ? kAtgqMoeRows : kAtgqMoeMmaRows) + E_;
+    l.total = rows > 0 ? l.a16 + (moe_h16(rows) ? atgq_align(l.S * a16 * 2) : 0) : 0;
+    l.chunks = atgq_cdiv(l.S, moe_h16(rows) ? kAtgqMoeMmaRows : kAtgqMoeRows) + E_;
     return nullptr;
 }
 
@@ -528,7 +528,7 @@ void Atgq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
                     static_cast<int>(ceil_to(H_, 128)), limit_};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = atgq_stream(device_);
-    const bool h16 = M > kAtgqMGemv;
+    const bool h16 = moe_h16(M);
     const unsigned g_gu = static_cast<unsigned>(Ia_ / 128), g_dn = static_cast<unsigned>(atgq_cdiv(H_, 128));
     const char* x0 = static_cast<const char*>(x.data_ptr());
     const char* i0 = static_cast<const char*>(ids.data_ptr());

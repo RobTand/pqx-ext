@@ -54,6 +54,9 @@ public:
 
 private:
     static constexpr int64_t kAtgqMoePassRows = 512;   // token rows of one pass of the routed pipeline (workspace bound)
+    // Mode of M rows: F32 (decode kernels, 4 slots per chunk) up to 8 rows and while the slots are sparse (M topk <= 4 E,
+    // at most about one 4-slot chunk per expert); H16 (32-slot MMA chunks) beyond
+    bool moe_h16(int64_t rows) const { return rows > kAtgqMGemv && rows * topk_ > 4 * E_; }
     struct Layout { int64_t S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, a16 = 0, total = 0, chunks = 0; };
     const char* layout(int64_t rows, Layout& l) const;
     std::vector<at::Tensor> trellises_, su_, sv_;

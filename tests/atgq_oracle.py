@@ -1067,7 +1067,8 @@ class MoeCase:
 
     def check(self, x, ids, w, out, work):
         """Ratios (each <= 1 to pass) of act, y and out against their bounds, and the cast class of out."""
-        M, S, mode = x.shape[0], x.shape[0] * self.topk, "F32" if x.shape[0] <= 8 else "H16"
+        M, S = x.shape[0], x.shape[0] * self.topk
+        mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Atgq1MoePlan::moe_h16
         xs, ids_np, ws = f64(x), ids.cpu().numpy().astype(np.int64).reshape(-1), f64(w).reshape(-1)
         a_off, y_off = moe_layout(self.E, S, self.Ia)
         act = work[a_off:a_off + S * self.Ia * 4].view(torch.float32).view(S, self.Ia).cpu().numpy().astype(np.float64)
