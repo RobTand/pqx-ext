@@ -119,8 +119,8 @@ PQX_RING_FN void pqx_ring_extract8(const uint32_t* tile, uint32_t meta, uint32_t
     pqx_ring_extract8_words<K2>(r, meta, w, meta3);
 }
 
-// The span of lane c of the dense GEMV: positions 32 c .. 32 c + 31 of a tile (mma lanes 4 c .. 4 c + 3, the windows of
-// utq_gemv_tile in its order). Their bits are W consecutive ring words: u[0] the word before u[1] (circular: the last
+// The span of lane c of the staged GEMV / MoE decode: positions 32 c .. 32 c + 31 of a tile (mma lanes 4 c .. 4 c + 3
+// in order). Their bits are W consecutive ring words: u[0] the word before u[1] (circular: the last
 // word for c = 0), u[1] word (c k2) >> 1. Even k2: window j ends at bit 32 + E(j) of u, E(j) = ((j + 1) k2) >> 1, an offset
 // fixed per rate. Odd k2: a lane with c odd starts 16 bits into u[1]; v[m] = fshr(u[m + 1], u[m], 16 - 16 (c & 1)) aligns
 // both phases, and window j ends at bit 16 + E(j) of v. One load of each word replaces 3 per mma lane (6 for class B).

@@ -67,38 +67,6 @@ __device__ __forceinline__ void utq_stage_q(const UtqLinearParams& p, const UtqL
     }
 }
 
-// One tile of one lane: acc[r][0] (column c) and acc[r][1] (column c + 8) over the 16 k rows
-template <int K2, int ROWS>
-__device__ __forceinline__ void utq_gemv_tile(const uint32_t* tile, const uint32_t (&meta)[4], const uint32_t (&meta3)[4],
-                                               const float (&q)[ROWS][16], float (&acc)[ROWS][2])
-{
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)                     // mma lane 4c + i: k rows 2i, 2i + 1, 2i + 8, 2i + 9
-    {
-        uint32_t w[8];
-        pqx_ring_extract8<K2>(tile, meta[i], w, meta3[i]);
-        float f[8];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-        {
-            const __half2 h = utq_cw2(w[2 * j], w[2 * j + 1]);
-            f[2 * j] = __low2float(h);
-            f[2 * j + 1] = __high2float(h);
-        }
-        #pragma unroll
-        for (int r = 0; r < ROWS; ++r)
-        {
-            const float2 qa = *reinterpret_cast<const float2*>(&q[r][2 * i]);        // 8 B shared loads: k rows 2i, 2i + 1
-            const float2 qb = *reinterpret_cast<const float2*>(&q[r][2 * i + 8]);    // and 2i + 8, 2i + 9
-            const float q0 = qa.x, q1 = qa.y, q8 = qb.x, q9 = qb.y;
-            float a = acc[r][0], b = acc[r][1];
-            a = fmaf(f[0], q0, a); a = fmaf(f[1], q1, a); a = fmaf(f[2], q8, a); a = fmaf(f[3], q9, a);
-            b = fmaf(f[4], q0, b); b = fmaf(f[5], q1, b); b = fmaf(f[6], q8, b); b = fmaf(f[7], q9, b);
-            acc[r][0] = a; acc[r][1] = b;
-        }
-    }
-}
-
 // The span words of a lane from its staged tile: u[0] at wrap, u[1 ..] from body in 16 B (k2 8, 16) or 8 B (k2 4, 12)
 // loads; body is (c k2 / 2) words into a 16 B aligned tile
 template <int K2>
@@ -131,8 +99,7 @@ __device__ __forceinline__ void utq_span_load(const uint32_t* wrap, const uint32
     }
 }
 
-// Mma lane 4c + I of the span: its 8 codewords against q (k rows 2I, 2I + 1, 2I + 8, 2I + 9) in the FFMA order of
-// utq_gemv_tile
+// Mma lane 4c + I of the span: its 8 codewords against q (k rows 2I, 2I + 1, 2I + 8, 2I + 9) in fixed FFMA order
 template <int K2, int ROWS, int I>
 __device__ __forceinline__ void utq_gemv_span_lane(const uint32_t (&v)[pqx_span_len<K2>()], const float (&q)[ROWS][16],
                                                     float (&acc)[ROWS][2])
