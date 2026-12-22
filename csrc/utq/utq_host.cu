@@ -844,10 +844,11 @@ void Utq1LinearPlan::set_modes(const std::vector<std::string>& act)
         low = low || act_[i] != kActA16;
         if (act_[i] == kActA16) continue;
         int e = 0;
-        const float top = su_[i].to(at::kFloat).abs().max().item<float>(), m = std::frexp(top * 1.5068359375f, &e);
+        const double top = su_[i].to(at::kFloat).abs().max().item<double>();
+        const double m = std::frexp(top * 1.5068359375, &e);
         // NVFP4 folds su into the weights: |C su| 2^-el <= 256, |C| <= 1.5068
-        leaf_exp_[i] = act_[i] == kActFp8 ? -6 : act_[i] == kActNvfp4 && top > 0.0f ? (m == 0.5f ? e - 1 : e) - 8 : 0;
-        TORCH_CHECK(std::isfinite(top) && leaf_exp_[i] > -127 && leaf_exp_[i] < 127, "Utq1LinearPlan: su of leaf ", i, " is not finite or out of range");
+        leaf_exp_[i] = act_[i] == kActFp8 ? -6 : act_[i] == kActNvfp4 && top > 0.0 ? (m == 0.5 ? e - 1 : e) - 8 : 0;
+        TORCH_CHECK(std::isfinite(top) && leaf_exp_[i] > -150 && leaf_exp_[i] < 127, "Utq1LinearPlan: su of leaf ", i, " is not finite or out of range");
     }
     bool a16[kUtqMaxLeaves] = {};                                     // leaves of a shared-su span that holds an A16 leaf
     for (int i = 0; i < J; ++i)
@@ -887,11 +888,12 @@ void Utq1LinearPlan::set_modes(const std::vector<std::string>& act)
 static int utq_act_tiles(int64_t n) { return static_cast<int>(PQX_HIP ? 2 * utq_cdiv(n, 2 * kActTile) : utq_cdiv(n, kActTile)); }
 
 // Workspace of a low-bit run: row exponents, activation operands, weight operands and their scales
-struct UtqActLayout { int64_t a = 0, w = 0, sa = 0, sw = 0, total = 0; int ld = 0, tiles_n = 0, num_a = 0; };
+struct UtqActLayout { int64_t a = 0, w = 0, sa = 0, sw = 0, sa_exp = 0, wide_flag = 0, total = 0; int ld = 0, tiles_n = 0, num_a = 0; };
 static UtqActLayout utq_act_layout(const UtqShape& s, const UtqLeaf* leaf, const std::vector<int>& leaves, int mode, int64_t M)
 {
     UtqActLayout l;
     const bool nv = mode == kActNvfp4;                                  // block scales on both operands
+    const bool is_int = utq_act_is_int(mode);
     l.ld = static_cast<int>(utq_cdiv(s.K, kActTile) * kActTile);
     int seen = 0;
     for (int i : leaves) { l.tiles_n += utq_act_tiles(s.n[i]); seen |= 1 << leaf[i].su_idx; }
@@ -902,8 +904,10 @@ static UtqActLayout utq_act_layout(const UtqShape& s, const UtqLeaf* leaf, const
     l.w = l.a + utq_align(l.num_a * M * l.ld / div);
     l.sa = l.w + utq_align(cols * l.ld / div);
     l.sw = l.sa + (nv ? utq_align(utq_cdiv(M, kActTile) * kActTile * l.ld / 16)
-                      : utq_act_is_int(mode) ? utq_align(l.num_a * utq_act_rows_pad(M) * utq_act_groups(l.ld) * 4) : 0);
-    l.total = l.sw + (nv ? utq_align(cols * l.ld / 16) : 0);
+                      : is_int ? utq_align(l.num_a * utq_act_rows_pad(M) * utq_act_groups(l.ld) * 4) : 0);
+    l.sa_exp = l.sw + (nv ? utq_align(cols * l.ld / 16) : 0);
+    l.wide_flag = l.sa_exp + (is_int ? utq_align(l.num_a * utq_act_rows_pad(M) * utq_act_groups(l.ld) * 2) : 0);
+    l.total = l.wide_flag + (is_int ? utq_align(sizeof(uint32_t)) : 0);
     return l;
 }
 
@@ -941,10 +945,21 @@ void Utq1LinearPlan::run_low(const Run& r, const Call& c, uint8_t* wb) const
     p.x = c.p.x; p.x_bf16 = c.p.x_bf16; p.bias = c.p.bias; p.out = c.p.out; p.out_fmt = c.p.out_fmt; p.n_total = c.p.n_total;
     p.m = c.p.m; p.k = c.p.k; p.ld = l.ld;
     p.row_exp = reinterpret_cast<int32_t*>(wb); p.a = wb + l.a; p.w = wb + l.w; p.sa = wb + l.sa; p.sw = wb + l.sw;
+    p.sa_exp = utq_act_is_int(r.mode) ? reinterpret_cast<int16_t*>(wb + l.sa_exp) : nullptr;
+    p.wide_flag = utq_act_is_int(r.mode) ? reinterpret_cast<uint32_t*>(wb + l.wide_flag) : nullptr;
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = utq_stream(device_);
+    if (p.wide_flag)
+    {
+#if PQX_HIP
+        UTQ_CUDA(hipMemsetAsync(p.wide_flag, 0, sizeof(uint32_t), st));
+#else
+        UTQ_CUDA(cudaMemsetAsync(p.wide_flag, 0, sizeof(uint32_t), st));
+#endif
+    }
     const unsigned rows = static_cast<unsigned>(utq_grid1d(static_cast<int64_t>(p.num_a) * p.m));
     const unsigned decodes = static_cast<unsigned>(utq_grid1d(static_cast<int64_t>(p.tiles_n) * (kActTile / 16) * utq_cdiv(l.ld / 16, 16)));
+    const unsigned fixups = static_cast<unsigned>(utq_grid1d(static_cast<int64_t>(p.num_leaves) * p.m));
     const auto launch = [&](auto m)
     {
         constexpr int MODE = decltype(m)::value;
@@ -954,6 +969,11 @@ void Utq1LinearPlan::run_low(const Run& r, const Call& c, uint8_t* wb) const
         weights_fn<<<decodes, kUtqThreads, 0, st>>>(p); utq_launched(who);
         rows_fn<<<rows, kUtqThreads, 0, st>>>(p); utq_launched(who);
         gemm_fn<<<static_cast<unsigned>(tiles), G::THR, G::SMEM, st>>>(p);
+        if constexpr (utq_act_is_int(MODE))
+        {
+            utq_launched(who);
+            utq_act_wide_fixup<<<fixups, kUtqThreads, 0, st>>>(p, MODE == kActInt4 ? 1 : 0);
+        }
     };
     if (r.mode == kActFp8) launch(std::integral_constant<int, kActFp8>{});
     else if (r.mode == kActInt8) launch(std::integral_constant<int, kActInt8>{});

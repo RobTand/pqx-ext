@@ -32,7 +32,8 @@
   "_Z16utq_h16_epilogue19UtqPrefillEpiParams",
   "_Z16utq_moe_down_mma12UtqMoeParams",
   "_Z16utq_prefill_gemm20UtqPrefillGemmParams",
-  "_Z17utq_splitk_reduce15UtqLinearParams"
+  "_Z17utq_splitk_reduce15UtqLinearParams",
+  "_Z18utq_act_wide_fixup12UtqActParamsi"
  ],
  "utq_encode": [
   "_Z14utq_pack_wordsPKtPjS1_lli",

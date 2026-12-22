@@ -206,6 +206,55 @@ def refusals():
     return {"pass": all(r.values()), **r}
 
 
+def wide_group_case(f):
+    """P0-1 regression: large cancelling group + tiny second group in one row must not flush the second group to zero."""
+    K, N, m = 256, 16, 257
+    tr = torch.zeros((K // 16, N // 16, 64), device=DEV, dtype=torch.int16)
+    su = torch.ones(K, dtype=BF, device=DEV)
+    res = {}
+    for label, hi_exp, lo_exp, sv_exp in (("2^120_2^-34", 120, -34, 34), ("2^126_2^-126", 126, -126, 126)):
+        sv = torch.full((N,), 2.0 ** sv_exp, dtype=BF, device=DEV)
+        x = torch.zeros((m, K), dtype=BF, device=DEV)
+        x[:, 0] = 2.0 ** hi_exp
+        x[:, 1] = -(2.0 ** hi_exp)
+        x[:, 128] = 2.0 ** lo_exp
+        # Mix normal row and NaN row in the same batch to verify per-row isolation.
+        x[1, :] = 0
+        x[1, 128] = 2.0 ** lo_exp
+        x[2, 5] = float("nan")
+        got = run(plan([(tr, su, sv, 8)], [f]), x, [N])[0]
+        want_val = -1.5068359375 if f == "int8" else -0.8165
+        want_bf = torch.tensor(want_val, dtype=BF, device=DEV)
+        wide_rows = got[3:].float()
+        res[label] = bool(
+            wide_rows.isfinite().all()
+            and (wide_rows - want_bf.float()).abs().max().item() <= 0.02
+            and same(got[0:1], got[1:2])
+            and got[2].isnan().all()
+        )
+    return {"pass": all(res.values()), **res}
+
+
+def nvfp4_extreme_su_case():
+    """P0-2 regression: huge finite BF16 su=3*2^126 and tiny subnormal su=2^-133 must not overflow/underflow before leaf_exp."""
+    K, N, m = 16, 16, 257
+    tr = torch.zeros((1, 1, 64), device=DEV, dtype=torch.int16)
+    res = {}
+    for label, su_val, x_val, sv_val in (
+        ("su_3x2^126", 3.0 * (2.0 ** 126), 2.0 ** -126, 1.0),
+        ("su_2^-133", 2.0 ** -133, 2.0 ** 10, 2.0 ** 123),
+    ):
+        su = torch.full((K,), su_val, dtype=BF, device=DEV)
+        sv = torch.full((N,), sv_val, dtype=BF, device=DEV)
+        x = torch.zeros((m, K), dtype=BF, device=DEV)
+        x[:, 0] = x_val
+        leaf = (tr, su, sv, 8)
+        got = run(plan([leaf], ["nvfp4"]), x, [N])[0]
+        want, slack = reference(x, leaf, "nvfp4")
+        res[label] = bool(got.isfinite().all() and (got.float().abs() > 0).all() and within(got, want, slack) <= 1.0)
+    return {"pass": all(res.values()), **res}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True)
@@ -213,9 +262,14 @@ def main():
     if plan([rand_leaf(256, 256, 8)], [LOW[0]]).activation_formats() != [LOW[0]]:
         raise SystemExit(f"{torch.cuda.get_device_name()} has no low-bit tile: nothing to test")
     res = {"refusals": refusals(), **{f"range {f}": range_case(f) for f in LOW}}
+    for f in LOW:
+        if f in ("int8", "iu4"):
+            res[f"wide group {f}"] = wide_group_case(f)
+    if "nvfp4" in LOW:
+        res["nvfp4 extreme su"] = nvfp4_extreme_su_case()
     for c in ((256, (128,), (8,), 257, BF, False), (2560, (4096, 1024, 1024), (8, 8, 8), 400, BF, True), (2560, (4096, 1024, 1024), (8, 6, 12), 400, HF, False),
               (9728, (2560,), (8,), 1024, BF, False), (272, (16, 144), (4, 16), 300, BF, False), (1040, (400, 112, 16), (5, 7, 14), 641, HF, True),
-              (4096, (64, 64), (2, 3), 400, BF, False), (2560, (128, 64), (8, 8), 512, HF, False)):
+              (4096, (64, 64), (2, 3), 400, BF, False), (512, (64, 64), (9, 10), 300, BF, False), (512, (64, 64), (11, 13), 300, HF, True), (2560, (128, 64), (8, 8), 512, HF, False)):
         res[f"K {c[0]} N {c[1]} k2 {c[2]} M {c[3]} {str(c[4])[6:]} {'one su' if c[5] else 'own su'}"] = case(*c)
     for name, r in res.items():
         print("PASS" if r["pass"] else "FAIL", name, {k: v for k, v in r.items() if k != "pass" and v is not True})

@@ -535,11 +535,12 @@ int main()
 {
     test_single_tile_and_negative_controls();
     test_missing_shfl_negative_control();
-    const bool all12 =
+    const bool all14 =
+        run_rate_suite<2>() && run_rate_suite<3>() &&
         run_rate_suite<4>() && run_rate_suite<5>() && run_rate_suite<6>() && run_rate_suite<7>() &&
         run_rate_suite<8>() && run_rate_suite<9>() && run_rate_suite<10>() && run_rate_suite<11>() &&
         run_rate_suite<12>() && run_rate_suite<13>() && run_rate_suite<14>() && run_rate_suite<16>();
-    expect(all12, "All 12 UTQ rates (k2=4..14,16): Dense BM=16/64 + MoE (rot=0 & rot=2 had128) exact match");
+    expect(all14, "All 14 UTQ rates (k2=2..14,16): Dense BM=16/64 + MoE (rot=0 & rot=2 had128) exact match");
     std::printf("%s\n", g_fails ? "UTQ_GFX11_WMMA_FAIL" : "UTQ_GFX11_WMMA_PASS");
     return g_fails ? 1 : 0;
 }

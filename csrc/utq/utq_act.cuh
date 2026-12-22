@@ -24,6 +24,7 @@ constexpr int kActTile = 128;                      // columns of a tile, and row
 constexpr int kActGroup = 128;                     // channels of one INT8 activation scale. Uniform INT8 on Qwen3-4B, held-out KL:
                                                    // +0.0066 with 128, +0.0098 with 256, +0.0163 with 512 (FP8: +0.0144)
 constexpr int kActBadRow = 1 << 20;
+constexpr int kActWideRow = (1 << 20) + 1;
 __host__ __device__ constexpr float utq_act_int_max(bool i4) { return i4 ? 7.0f : 127.0f; }
 __host__ __device__ constexpr float utq_act_int_step(bool i4) { return i4 ? 0.8165f / 7.0f : 1.5068359375f / 127.0f; }   // d
 
@@ -42,6 +43,8 @@ struct UtqActParams
     const uint16_t* x;                             // [m, k] BF16 or FP16
     uint8_t *a, *w, *sa, *sw;                      // 8 bits: [num_a, m, ld], [tiles 128, ld]; 4 bits: half the bytes. NVFP4: num_a = 1
                                                    // sa: INT8, INT4 FP32 s d [num_a, groups, utq_act_rows_pad(m)]; sa, sw: NVFP4 block scales
+    int16_t* sa_exp;                               // INT8, INT4 per-group exponent eg [num_a, groups, utq_act_rows_pad(m)] for wide rows
+    uint32_t* wide_flag;                           // INT8, INT4 device flag: nonzero iff any row took the exponent-safe wide path
     int32_t* row_exp;                              // [num_leaves, m]
     const void* bias;
     void* out;                                     // [m, n_total]
@@ -124,6 +127,7 @@ __global__ __launch_bounds__(kUtqThreads) void utq_act_rows(UtqActParams p)
 {
     constexpr bool FP4 = MODE == kActNvfp4, INT = utq_act_is_int(MODE), I4 = MODE == kActInt4;
     __shared__ uint32_t s_max[kUtqWarps];
+    __shared__ int32_t s_min_eg[kUtqWarps];
     const int tid = threadIdx.x, nv = p.k / 8, np = p.ld / 8;
     const int64_t total = static_cast<int64_t>(p.num_a) * p.m;
     for (int64_t b = blockIdx.x; b < total; b += gridDim.x)
@@ -135,33 +139,71 @@ __global__ __launch_bounds__(kUtqThreads) void utq_act_rows(UtqActParams p)
         const UtqLeaf L = utq_act_leaf(p, li);
         const uint4 *xr = reinterpret_cast<const uint4*>(p.x + static_cast<int64_t>(row) * p.k), *sr = reinterpret_cast<const uint4*>(L.su);
         uint32_t hi = 0u;
-        for (int v = tid; v < nv; v += kUtqThreads)
+        int32_t min_eg = 1000;
+        if constexpr (INT)
         {
-            float f[8]; utq_act_load(xr + v, FP4 ? nullptr : sr + v, true, p.x_bf16, L.scale_bf16, f);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) hi = max(hi, __float_as_uint(fabsf(f[j])));
+            for (int v = tid; v < (np + 31) / 32 * 32; v += kUtqThreads)
+            {
+                const int at_v = v < nv ? v : 0;
+                float f[8]; utq_act_load(xr + at_v, sr + at_v, v < nv, p.x_bf16, L.scale_bf16, f);
+                uint32_t g_hi = 0u;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) { const uint32_t ab = __float_as_uint(fabsf(f[j])); hi = max(hi, ab); g_hi = max(g_hi, ab); }
+                #pragma unroll
+                for (int o = kActGroup / 16; o > 0; o >>= 1) g_hi = max(g_hi, pqx_shfl_xor(g_hi, o));
+                if (v < np && g_hi != 0u && g_hi < 0x7F800000u) min_eg = min(min_eg, utq_ceil_log2(g_hi));
+            }
+        }
+        else
+        {
+            for (int v = tid; v < nv; v += kUtqThreads)
+            {
+                float f[8]; utq_act_load(xr + v, FP4 ? nullptr : sr + v, true, p.x_bf16, L.scale_bf16, f);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) hi = max(hi, __float_as_uint(fabsf(f[j])));
+            }
         }
         #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) hi = max(hi, pqx_shfl_xor(hi, o));
-        if ((tid & 31) == 0) s_max[tid >> 5] = hi;
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            hi = max(hi, pqx_shfl_xor(hi, o));
+            if constexpr (INT) min_eg = min(min_eg, static_cast<int32_t>(pqx_shfl_xor(static_cast<uint32_t>(min_eg), o)));
+        }
+        if ((tid & 31) == 0)
+        {
+            s_max[tid >> 5] = hi;
+            if constexpr (INT) s_min_eg[tid >> 5] = min_eg;
+        }
         __syncthreads();
         hi = 0u;
+        min_eg = 1000;
         #pragma unroll
-        for (int w = 0; w < kUtqWarps; ++w) hi = max(hi, s_max[w]);
+        for (int w = 0; w < kUtqWarps; ++w)
+        {
+            hi = max(hi, s_max[w]);
+            if constexpr (INT) min_eg = min(min_eg, s_min_eg[w]);
+        }
         const bool bad = hi >= 0x7F800000u;
         const int er = bad || hi == 0u ? 0 : utq_ceil_log2(hi) - 8;                      // -157 .. 120
+        const bool wide = INT && !bad && hi != 0u && min_eg < 1000 && (min_eg - er < -100);
+        if constexpr (INT)
+            if (wide && tid == 0) atomicOr(p.wide_flag, 1u);
         #pragma unroll
         for (int i = 0; i < kUtqMaxLeaves; ++i)
-            if (tid == i && i < p.num_leaves && (FP4 || p.leaf[i].su_idx == set)) p.row_exp[static_cast<int64_t>(i) * p.m + row] = bad ? kActBadRow : er + p.leaf_exp[i];
-        __syncthreads();                                               // s_max is read before the next row writes it
+            if (tid == i && i < p.num_leaves && (FP4 || p.leaf[i].su_idx == set))
+                p.row_exp[static_cast<int64_t>(i) * p.m + row] = bad ? kActBadRow : (wide ? kActWideRow : er + p.leaf_exp[i]);
+        __syncthreads();                                               // s_max / s_min_eg are read before the next row writes them
         const float s1 = utq_pow2(-er < 127 ? -er : 127), s2 = utq_pow2(-er < 127 ? 0 : -er - 127);
         // np % 16 == 0: a scale block or group is a set of whole lanes. The last warp runs with all lanes: the shuffles name them
         for (int v = tid; v < (np + 31) / 32 * 32; v += kUtqThreads)
         {
             const int at_v = v < nv ? v : 0; const bool own = v < np;
             float f[8], mx = 0.0f; utq_act_load(xr + at_v, FP4 ? nullptr : sr + at_v, v < nv, p.x_bf16, L.scale_bf16, f);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) { f[j] = f[j] * s1 * s2; mx = fmaxf(mx, fabsf(f[j])); }
+            if constexpr (!INT)
+            {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) { f[j] = f[j] * s1 * s2; mx = fmaxf(mx, fabsf(f[j])); }
+            }
             if constexpr (FP4)
             {
                 mx = fmaxf(mx, __uint_as_float(pqx_shfl_xor(__float_as_uint(mx), 1)));      // a block belongs to two threads
@@ -176,16 +218,34 @@ __global__ __launch_bounds__(kUtqThreads) void utq_act_rows(UtqActParams p)
             else if constexpr (INT)
             {
                 #pragma unroll
+                for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(f[j]));
+                #pragma unroll
                 for (int o = kActGroup / 16; o > 0; o >>= 1) mx = fmaxf(mx, __uint_as_float(pqx_shfl_xor(__float_as_uint(mx), o)));   // 16 lanes own a group
                 constexpr float top = utq_act_int_max(I4);
-                const float up = mx < 0x1p-64f ? 0x1p64f : 1.0f, inv = mx > 0.0f ? top / (mx * up) : 0.0f;       // top / mx can overflow
                 uint32_t c[2] = {};
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) c[I4 ? 0 : j >> 2] |= utq_act_int<I4>(f[j] * up * inv) << (I4 ? 4 * j : 8 * (j & 3));
+                float coeff = 0.0f;
+                int16_t eg_store = 0;
+                if (mx > 0.0f && !bad)
+                {
+                    const int eg = utq_ceil_log2(__float_as_uint(mx));                           // -149 .. 128
+                    const int g1 = -eg < 127 ? (-eg > -126 ? -eg : -126) : 127, g2 = -eg - g1;
+                    const float gs1 = utq_pow2(g1), gs2 = utq_pow2(g2);
+                    const float mx_n = mx * gs1 * gs2, inv = top / mx_n;                         // mx_n in (0.5, 1.0]
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) c[I4 ? 0 : j >> 2] |= utq_act_int<I4>(f[j] * gs1 * gs2 * inv) << (I4 ? 4 * j : 8 * (j & 3));
+                    const float mant = (mx_n / top) * utq_act_int_step(I4);
+                    coeff = wide ? mant : ldexpf(mant, eg - er);
+                    eg_store = static_cast<int16_t>(eg);
+                }
                 const int64_t at = static_cast<int64_t>(set) * p.m + row;
                 if constexpr (I4) { if (own) reinterpret_cast<uint32_t*>(p.a + at * (p.ld / 2))[v] = c[0]; }
                 else if (own) reinterpret_cast<uint2*>(p.a + at * p.ld)[v] = make_uint2(c[0], c[1]);
-                if (own && v % (kActGroup / 8) == 0) reinterpret_cast<float*>(p.sa)[(static_cast<int64_t>(set) * utq_act_groups(p.ld) + v / (kActGroup / 8)) * utq_act_rows_pad(p.m) + row] = mx / top * utq_act_int_step(I4);
+                if (own && v % (kActGroup / 8) == 0)
+                {
+                    const int64_t sidx = (static_cast<int64_t>(set) * utq_act_groups(p.ld) + v / (kActGroup / 8)) * utq_act_rows_pad(p.m) + row;
+                    reinterpret_cast<float*>(p.sa)[sidx] = coeff;
+                    p.sa_exp[sidx] = eg_store;
+                }
             }
             else if (own)
                 reinterpret_cast<uint2*>(p.a + (static_cast<int64_t>(set) * p.m + row) * p.ld)[v] = make_uint2(pqx_cvt_fp8x2(f[0], f[1]) | (pqx_cvt_fp8x2(f[2], f[3]) << 16),
@@ -212,7 +272,9 @@ __global__ __launch_bounds__(kUtqThreads) void utq_act_weights(UtqActParams p)
         const UtqLeaf L = utq_act_leaf(p, li);
         const int ln = nt - L.group_begin * (kActTile / 16);
         if (ln * 16 >= L.n) continue;                                  // padding columns: the GEMM zero-fills them
-        const float el = INT ? 1.0f / utq_act_int_step(I4) : utq_pow2(-utq_act_exp(p, li));
+        const int le = utq_act_exp(p, li);
+        const float el1 = INT ? 1.0f / utq_act_int_step(I4) : utq_pow2(-le < 127 ? -le : 127);
+        const float el2 = INT ? 1.0f : utq_pow2(-le < 127 ? 0 : -le - 127);
         uint32_t meta[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) meta[j] = pqx_ring_pair_meta(L.k2, 8 * lane + 2 * j);
@@ -237,8 +299,15 @@ __global__ __launch_bounds__(kUtqThreads) void utq_act_weights(UtqActParams p)
                 #pragma unroll
                 for (int j = 0; j < 4; ++j)
                 {
-                    const float su = FP4 && ok ? utq_h2f(L.su[kt * 16 + 2 * t + (j & 1) + 8 * (j >> 1)], L.scale_bf16) : 1.0f;
-                    f[j] = ok ? f[j] * su * el : 0.0f;
+                    if constexpr (FP4)
+                    {
+                        const float su = ok ? utq_h2f(L.su[kt * 16 + 2 * t + (j & 1) + 8 * (j >> 1)], L.scale_bf16) : 0.0f;
+                        f[j] = ok ? f[j] * (su * el1 * el2) : 0.0f;
+                    }
+                    else
+                    {
+                        f[j] = ok ? f[j] * el1 : 0.0f;
+                    }
                     mx = fmaxf(mx, fabsf(f[j]));
                 }
                 uint8_t* row = s_w[c + 8 * h] + KB * kk;
@@ -300,6 +369,7 @@ __device__ __forceinline__ void utq_act_store(const UtqActParams& p, const UtqLe
     {
         const int gr = r_first + r;
         if (gr >= p.m) break;
+        if (re[gr] == kActWideRow) continue;
         const int64_t o = static_cast<int64_t>(gr) * p.n_total + bc;
         uint32_t y[4];
         const bool half = p.out_fmt != kUtqOutF32, bf16 = p.out_fmt == kUtqOutBF16;
@@ -630,3 +700,71 @@ __global__ __launch_bounds__(kUtqThreads) void utq_act_gemm(UtqActParams p)
     }
 }
 #endif  // PQX_HIP
+
+// Exponent-safe fallback for INT8 / IU4 rows whose non-zero groups span > 2^108 (min_eg - er < -100):
+// returns immediately when *p.wide_flag == 0 (zero overhead on normal rows, 100% CUDAGraph-safe).
+__global__ __launch_bounds__(kUtqThreads) void utq_act_wide_fixup(UtqActParams p, int is_i4)
+{
+    if (*p.wide_flag == 0u) return;
+    const bool i4 = is_i4 != 0;
+    const int groups = utq_act_groups(p.ld);
+    const int64_t rows_pad = utq_act_rows_pad(p.m);
+    const int64_t row_bytes = i4 ? p.ld / 2 : p.ld;
+    const int64_t total = static_cast<int64_t>(p.num_leaves) * p.m;
+    const bool f32 = p.out_fmt == kUtqOutF32, bf = p.out_fmt == kUtqOutBF16;
+    for (int64_t b = blockIdx.x; b < total; b += gridDim.x)
+    {
+        const int li = static_cast<int>(b / p.m), row = static_cast<int>(b % p.m);
+        if (p.row_exp[static_cast<int64_t>(li) * p.m + row] != kActWideRow) continue;
+        const UtqLeaf L = utq_act_leaf(p, li);
+        const uint8_t* a_row = p.a + (static_cast<int64_t>(L.su_idx) * p.m + row) * row_bytes;
+        const float* sa_base = reinterpret_cast<const float*>(p.sa) + static_cast<int64_t>(L.su_idx) * groups * rows_pad + row;
+        const int16_t* se_base = p.sa_exp + static_cast<int64_t>(L.su_idx) * groups * rows_pad + row;
+        for (int col = threadIdx.x; col < L.n; col += kUtqThreads)
+        {
+            const uint8_t* w_row = p.w + (static_cast<int64_t>(L.group_begin) * kActTile + col) * row_bytes;
+            double acc = 0.0;
+            for (int g = 0; g < groups; ++g)
+            {
+                const float mant = sa_base[static_cast<int64_t>(g) * rows_pad];
+                if (mant == 0.0f) continue;
+                const int eg = static_cast<int>(se_base[static_cast<int64_t>(g) * rows_pad]);
+                int32_t dot = 0;
+                if (i4)
+                {
+                    const uint8_t* ag = a_row + g * (kActGroup / 2);
+                    const uint8_t* wg = w_row + g * (kActGroup / 2);
+                    for (int t = 0; t < kActGroup / 2; ++t)
+                    {
+                        const uint32_t av = ag[t], wv = wg[t];
+                        const int32_t a0 = static_cast<int32_t>(av << 28) >> 28, a1 = static_cast<int32_t>(av << 24) >> 28;
+                        const int32_t w0 = static_cast<int32_t>(wv << 28) >> 28, w1 = static_cast<int32_t>(wv << 24) >> 28;
+                        dot += a0 * w0 + a1 * w1;
+                    }
+                }
+                else
+                {
+                    const int8_t* ag = reinterpret_cast<const int8_t*>(a_row + g * kActGroup);
+                    const int8_t* wg = reinterpret_cast<const int8_t*>(w_row + g * kActGroup);
+                    for (int t = 0; t < kActGroup; ++t)
+                        dot += static_cast<int32_t>(ag[t]) * static_cast<int32_t>(wg[t]);
+                }
+                if (dot != 0) acc += ldexp(static_cast<double>(dot) * static_cast<double>(mant), eg);
+            }
+            const float sv = utq_h2f(L.sv[col], L.scale_bf16);
+            int ae = 0;
+            const float a_norm = acc == 0.0 ? static_cast<float>(acc) : static_cast<float>(frexp(acc, &ae));
+            uint32_t z = f32 ? __float_as_uint(utq_h16_elem_f32(a_norm, sv, ae)) : utq_h16_elem_16(a_norm, sv, ae, bf);
+            const int bc = L.col_offset + col;
+            if (p.bias)
+            {
+                const float q = f32 ? pqx_bf16_fadd(__uint_as_float(z), static_cast<const float*>(p.bias)[bc])
+                                    : pqx_bf16_fadd(utq_h2f(static_cast<uint16_t>(z), bf), utq_h2f(static_cast<const uint16_t*>(p.bias)[bc], bf));
+                z = f32 ? __float_as_uint(q) : bf ? pqx_f32_to_bf16(q) : pqx_f32_to_f16(q);
+            }
+            const int64_t o = static_cast<int64_t>(row) * p.n_total + bc;
+            if (f32) static_cast<float*>(p.out)[o] = __uint_as_float(z);
+            else static_cast<uint16_t*>(p.out)[o] = static_cast<uint16_t>(z);
+        }
+    }
+}

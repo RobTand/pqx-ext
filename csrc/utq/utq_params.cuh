@@ -18,7 +18,7 @@ struct UtqLinearParams
     const uint16_t* x;              // [M, K] F16 or BF16
     const void* bias;               // [n_total] in the output dtype, or null
     void* out;                      // [M, n_total]
-    float* partials;                // [ksplit, M, n_total] (ksplit > 1), else null
+    float* partials;                // [ksplit, M, p_cols] (ksplit > 1; p_cols = n_total for whole plans, utq_total_n for sub-plans), else null
     int32_t* row_exp;               // [num_su, M] (MMA), else null
     uint16_t* a16;                  // [num_su, M, lda] FP16 operands RN16(RN32(x * su) * 2^-e) (H16), else null
     int m, k, num_leaves, num_su, ksplit, x_bf16, out_fmt, n_total, total_groups;
