@@ -6,6 +6,12 @@
   "csrc/ext_rates/ext_rates_dev.cuh": "1c9fb8e389c11edbd887579b69466e39cfd9e78da3008dcb548958b39edb57ea",
   "csrc/ext_rates/ext_rates_host.cu": "d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729",
   "csrc/ext_rates/ext_rates_plan.h": "4463b4086d56b48c0d420371d6278ef70c753a6a35716b80e6cd00c0d5988356",
+  "csrc/native_fp/native_fp_bind.cpp": "f1f72e46737e9ff9fdd05e102bacb96038b3168212e5a74e6f73cf947bdf93a5",
+  "csrc/native_fp/native_fp_guards.h": "c68283f24c8b315505e5b1c3a86a11bb09e9107180da8039b27b2a09275d2ef2",
+  "csrc/native_fp/native_fp_host.cu": "4d46b360300d2e4f401418e12c294d53c3ef41d0888d47078f0601bd4d847e64",
+  "csrc/native_fp/native_fp_kernels.cuh": "5f7ca5beb4e94509728237cf7e441d09bf5c1119c9a3e8e8c2329abd9a90573e",
+  "csrc/native_fp/native_fp_moe.cuh": "0fc03e50ac49a419a47c8023e858f5c2db943ab9237169f9a758f2ce0ca4517c",
+  "csrc/native_fp/native_fp_plan.h": "5641af5fd7000f4c46f5211aa613b0b2c996734244ae7e3543049551c48216f4",
   "csrc/optionb/optionb_dp4a_dev.cuh": "01af22bf9a5db61093e7cc251bda4eec0ea3a6bfce7d3b7a3305f1c55a9946be",
   "csrc/optionb/optionb_moe_bind.cpp": "450e5447132eda6e56c5c60b9c77751159b61f66a1745881ba1ae20e4de31523",
   "csrc/optionb/optionb_moe_dev.cuh": "f0d0be9f8dc70a409df130c912bb6d2e49a9018485103c4f9ee58b44d2466719",
@@ -394,6 +400,10 @@
   "ext_rates": [
    "csrc/ext_rates/ext_rates_bind.cpp",
    "csrc/ext_rates/ext_rates_host.cu"
+  ],
+  "native_fp": [
+   "csrc/native_fp/native_fp_bind.cpp",
+   "csrc/native_fp/native_fp_host.cu"
   ],
   "optionb": [
    "csrc/optionb/optionb_moe_bind.cpp",

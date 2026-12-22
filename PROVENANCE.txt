@@ -35,6 +35,9 @@ pqx_ext 0.2.0 adds, beside that unmodified closure (all files below csrc/vendor/
                        bound from csrc/pqx_bf16_fused.cu, their torch-free guards and the split-K chooser.
   csrc/trellis_ring.cuh the lane constant and window extractor of a trellis tile (MIT; adapted from exllamav3 v1.7.4
                        exl3_dq.cuh), shared by csrc/ext_rates/ and the stacked BF16 kernels, for k2 3..14 and 16.
+  csrc/native_fp/      native 4-bit (nvfp4, mxfp4) and 8-bit (fp8_e4m3, mxfp8_e4m3) kernels
+                       (pqx_ext._native_fp): new MIT code for CUDA (sm_80..sm_121a) and ROCm
+                       (gfx1151, gfx1201). Source closure has no file of csrc/vendor/ (PQX_NO_VENDOR).
   csrc/utq/, csrc/utq_encode/
                        the UTQ1 serving kernels (pqx_ext._utq) and encoder (pqx_ext._utq_encode): new MIT code. The
                        encoder generalizes the FP16 path-metric search of the PrismaQuant research prototype to every
@@ -55,6 +58,12 @@ da7ab3d8c4c1df6060da7c13e019571b32eb968dfd4cdc3903832363e37cf1a8  csrc/bindings.
 1c9fb8e389c11edbd887579b69466e39cfd9e78da3008dcb548958b39edb57ea  csrc/ext_rates/ext_rates_dev.cuh
 d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729  csrc/ext_rates/ext_rates_host.cu
 4463b4086d56b48c0d420371d6278ef70c753a6a35716b80e6cd00c0d5988356  csrc/ext_rates/ext_rates_plan.h
+f1f72e46737e9ff9fdd05e102bacb96038b3168212e5a74e6f73cf947bdf93a5  csrc/native_fp/native_fp_bind.cpp
+c68283f24c8b315505e5b1c3a86a11bb09e9107180da8039b27b2a09275d2ef2  csrc/native_fp/native_fp_guards.h
+4d46b360300d2e4f401418e12c294d53c3ef41d0888d47078f0601bd4d847e64  csrc/native_fp/native_fp_host.cu
+5f7ca5beb4e94509728237cf7e441d09bf5c1119c9a3e8e8c2329abd9a90573e  csrc/native_fp/native_fp_kernels.cuh
+0fc03e50ac49a419a47c8023e858f5c2db943ab9237169f9a758f2ce0ca4517c  csrc/native_fp/native_fp_moe.cuh
+5641af5fd7000f4c46f5211aa613b0b2c996734244ae7e3543049551c48216f4  csrc/native_fp/native_fp_plan.h
 01af22bf9a5db61093e7cc251bda4eec0ea3a6bfce7d3b7a3305f1c55a9946be  csrc/optionb/optionb_dp4a_dev.cuh
 450e5447132eda6e56c5c60b9c77751159b61f66a1745881ba1ae20e4de31523  csrc/optionb/optionb_moe_bind.cpp
 f0d0be9f8dc70a409df130c912bb6d2e49a9018485103c4f9ee58b44d2466719  csrc/optionb/optionb_moe_dev.cuh

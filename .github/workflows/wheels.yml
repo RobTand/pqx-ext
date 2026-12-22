@@ -113,18 +113,18 @@ jobs:
           python -c 'import torch; print("torch", torch.__version__)'
           nvcc --version
           export TORCH_CUDA_ARCH_LIST="$ARCH_LIST" MAX_JOBS="$(nproc)"
-          for m in C optionb ext_rates utq utq_encode; do
+          for m in C optionb ext_rates utq utq_encode native_fp; do
             PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
             rm -rf build/temp*
           done
-          for m in optionb ext_rates utq utq_encode; do
+          for m in optionb ext_rates utq utq_encode native_fp; do
             grep -E "ptxas|bytes stack frame|Compiling entry function|Function properties|Used [0-9]+ registers" \
               "/out/${m}_build.log" > "/out/${m}_ptxas.log"
           done
           shopt -s nullglob
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
           : > /out/gated_so.sha256
-          for m in optionb ext_rates utq utq_encode; do       # the exact rosters of tools/kernel_rosters.json
+          for m in optionb ext_rates utq utq_encode native_fp; do       # the exact rosters of tools/kernel_rosters.json
             so=$(one build/lib*/pqx_ext/_${m}.*so)
             python -I -B tools/ptxas_gate.py --ptxas-log "/out/${m}_ptxas.log" --so "$so" --roster "$m" \
               --expected-arch "$ARCH_LIST" --out "/out/dist/${m}_gate.json"
@@ -140,7 +140,7 @@ jobs:
           shopt -s nullglob
           wheels=("$DIST_DIR"/pqx_ext-*.whl)
           (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
-          for f in optionb_gate.json ext_rates_gate.json utq_gate.json utq_encode_gate.json gated_so.sha256; do
+          for f in optionb_gate.json ext_rates_gate.json utq_gate.json utq_encode_gate.json native_fp_gate.json gated_so.sha256; do
             test -s "$DIST_DIR/$f"
           done
           (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
@@ -233,7 +233,7 @@ jobs:
           python -m pip install --no-cache-dir "setuptools>=77" wheel ninja
           python -c 'import torch; print("torch", torch.__version__)'
           export MAX_JOBS="$(nproc)"
-          for m in C optionb ext_rates utq utq_encode; do
+          for m in C optionb ext_rates utq utq_encode native_fp; do
             PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
             rm -rf build/temp*
           done
@@ -241,10 +241,11 @@ jobs:
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
           : > /out/gated_so.sha256
           UTQ_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.utq_rocm_arches(os.environ["PYTORCH_ROCM_ARCH"])))')
-          for m in utq utq_encode; do       # gate every compiled UTQ RDNA3/3.5/4 arch
+          for m in utq utq_encode native_fp; do       # gate every compiled RDNA3/3.5/4 arch of each module
             so=$(one build/lib*/pqx_ext/_${m}.*so)
+            arch="$UTQ_ARCH_LIST"; [[ "$m" == "native_fp" ]] && arch="$PYTORCH_ROCM_ARCH"
             python -I -B tools/hip_resource_gate.py --so "$so" --build-log "/out/${m}_build.log" --roster "$m" \
-              --expected-arch "$UTQ_ARCH_LIST" --out "/out/dist/${m}_hip_gate.json"
+              --expected-arch "$arch" --out "/out/dist/${m}_hip_gate.json"
             sha256sum "$so" >> /out/gated_so.sha256
           done
           python setup.py build_py
@@ -257,7 +258,7 @@ jobs:
           shopt -s nullglob
           wheels=("$DIST_DIR"/pqx_ext-*.whl)
           (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
-          for f in utq_hip_gate.json utq_encode_hip_gate.json gated_so.sha256; do test -s "$DIST_DIR/$f"; done
+          for f in utq_hip_gate.json utq_encode_hip_gate.json native_fp_hip_gate.json gated_so.sha256; do test -s "$DIST_DIR/$f"; done
           (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

@@ -1,25 +1,39 @@
-"""pqx_ext: standalone EXL3 inference kernels for CUDA and ROCm (MIT).
+"""pqx_ext: standalone EXL3, UTQ1 and native FP4/FP8 inference kernels for CUDA and ROCm (MIT).
 
 pqx_ext._C          dense GEMM/GEMV, INT8 prefill, Hadamard, reconstruct, mul1_ring/ngram, uniform-K MoE
 pqx_ext._optionb    OptionBMoePlan (alias MixedRateMoEPlan): mixed-K MoE decode (dp4a + MMA; MMA emulated on ROCm)
 pqx_ext._ext_rates  ExtRatesPlan: extended half rates (gemv, reconstruct; mma on CUDA only)
 pqx_ext._utq        UTQ1 serving ABI v1: UTQ1_ABI_VERSION, utq1_target, Utq1LinearPlan (sm_80/86/89/90/120/121a, gfx1201/1151/1100)
-The public names of the four modules are re-exported here."""
+pqx_ext._native_fp  Native 4-bit (nvfp4, mxfp4) and 8-bit (fp8_e4m3, mxfp8_e4m3) kernels (sm_80..sm_121a, gfx1151, gfx1201)
+The public names of the compiled modules and native_fp facade are re-exported here."""
 import torch
 
-from . import _C, _utq, _ext_rates, _optionb
+from . import _C, _utq, _ext_rates, _optionb, _native_fp, native_fp
 
 __version__ = "0.3.0.dev0"
 
 for _m in (_C, _optionb, _ext_rates, _utq):
     globals().update({k: v for k, v in vars(_m).items() if not k.startswith("_") and k != "info"})
-del _m
+for _k in (
+    "NATIVE_FP_ABI_VERSION",
+    "NativeFpMoePlan",
+    "native_fp_capabilities",
+    "native_fp_dequant",
+    "native_fp_linear",
+    "native_fp_linear_with_backend",
+    "native_fp_linear_workspace_bytes",
+    "native_fp_moe",
+    "resolve_native_fmt",
+):
+    if hasattr(native_fp, _k):
+        globals()[_k] = getattr(native_fp, _k)
+del _m, _k
 
 
 def info() -> dict:
     """Build facts of the compiled modules: platform, MMA support and staging depth."""
     return {"version": __version__, "C": _C.info(), "optionb": _optionb.info(), "ext_rates": _ext_rates.info(),
-            "utq": _utq.info()}
+            "utq": _utq.info(), "native_fp": _native_fp.info()}
 
 
 def recommend_moe_backend(is_mixed_k: bool) -> str:
