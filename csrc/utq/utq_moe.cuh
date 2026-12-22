@@ -7,7 +7,7 @@
 // launch in parts of at most 65535 (chunk_base), so routes and graphs never change the launch sequence of a shape.
 //   utq_moe_route   up to 32 blocks partition order[0..E-1]: each block builds a shared-memory histogram over all
 //                    active slots (valid local id, nonzero weight) in slot order, prefix-sums off[], and scatters its
-//                    assigned experts into sorted[] without atomics.
+//                    assigned experts into sorted[] without atomics. Skipped on M==1 decode (direct_m1: chunk c = slot c).
 //   utq_moe_gu      one block: one 128-column group of I, up to 4 sorted slots of one expert; gate and up per role
 //                    codec, then the activation in FP32: silu with the pre-SiLU clamp (csrc/pqx_moe_bf16_swiglu.cuh),
 //                    gelu_tanh, or relu2_no_mul. act [S, Ia] FP32 (zeros from I to Ia).
@@ -453,9 +453,19 @@ __device__ __forceinline__ bool utq_moe_find(const UtqMoeParams& p, int64_t c, i
     return true;
 }
 
-// The expert and the 4 sorted slots of block chunk c (slot -1: none); false when c is past the work
+// The expert and the 4 sorted slots of block chunk c (slot -1: none); false when c is past the work.
+// At M == 1 decode (direct route: utq_moe_route skipped), chunk c maps directly to slot c.
 __device__ __forceinline__ bool utq_moe_chunk(const UtqMoeParams& p, int64_t c, int& e, int32_t (&slot)[kUtqMoeRows])
 {
+    if (p.m == 1)
+    {
+        if (c >= p.topk) return false;
+        e = utq_moe_local(p, c);
+        if (e < 0) return false;
+        slot[0] = static_cast<int32_t>(c);
+        slot[1] = slot[2] = slot[3] = -1;
+        return true;
+    }
     int64_t beg;
     int cnt;
     if (!utq_moe_find<kUtqMoeRows>(p, c, e, beg, cnt)) return false;

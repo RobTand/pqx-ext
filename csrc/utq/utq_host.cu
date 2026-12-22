@@ -1055,14 +1055,19 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
     for (int64_t m0 = 0; m0 < M; m0 += pass_rows)                      // passes of at most pass_rows rows
     {
         const int64_t rows = M - m0 < pass_rows ? M - m0 : pass_rows, S = rows * topk_;
-        const int64_t chunks = utq_cdiv(S, h16 ? kUtqMoeMmaRows : kUtqMoeRows) + (S < E_ ? S : E_);   // utq_moe_find
+        const bool direct_m1 = !h16 && rows == 1;
+        const int64_t chunks = direct_m1 ? topk_
+                                         : utq_cdiv(S, h16 ? kUtqMoeMmaRows : kUtqMoeRows) + (S < E_ ? S : E_);   // utq_moe_find
         p.x = x0 + m0 * H_ * x.element_size();
         p.ids = i0 + m0 * topk_ * ids.element_size();
         p.weights = w0 + m0 * topk_ * weights.element_size();
         p.out = o0 + m0 * H_ * out.element_size();
         p.m = static_cast<int>(rows);
-        utq_moe_route<<<route_blocks, kUtqThreads, 0, st>>>(p);
-        utq_launched(who);
+        if (!direct_m1)
+        {
+            utq_moe_route<<<route_blocks, kUtqThreads, 0, st>>>(p);
+            utq_launched(who);
+        }
         for (int stage = 0; stage < 2; ++stage)
         {
             if (h16)
