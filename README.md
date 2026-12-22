@@ -75,7 +75,7 @@ a plan refuses a device without matching native code.
 - Codeword: `h = s * 0x83DCD12D`, `z` the byte sum of `h`, `t = FMA16(0x6400 + z, 0x16EE, 0xC131)`,
   `C = RN16(t * FMA16(t, t, 1))`. Each kernel decodes in packed FP16 operations (`csrc/utq/utq_codeword.cuh`).
   The serving module is IEEE FP32: no fast math and no flush to zero (a subnormal product that `sv` restores stays exact).
-- `Utq1LinearPlan(trellises, su, sv, k2)`: 1 to 4 leaves of one input, each with its own scale dtype.
+- `Utq1LinearPlan(trellises, su, sv, k2, act=[])`: 1 to 4 leaves of one input, each with its own scale dtype.
   - `run_into(x, out, work, bias=None)`: `M <= 8` rows use mode F32 (`q = RN32(x * su)`, FP32 sums,
     `y = RN32(acc * sv)`). More rows use mode H16 (a power-of-two row exponent, FP16 operands, m16n8k16 or gfx12
     WMMA, FP32 sums, one exact rounding to the output). Up to `info()["tile_last_m"]` rows the fused tiles of
@@ -83,6 +83,15 @@ a plan refuses a device without matching native code.
     strip of the workspace. Both modes split K when the grid underfills the device (a stateless
     two-pass sum into the workspace, then `utq_splitk_reduce` in slice order); `info()` reports the factors
     (`ksplit_m1/m2/m4/m8`, `mma_ksplit_m16/m64/m512`). The bias is added to the rounded output and rounded again.
+  - `act` gives the prefill activation format of each leaf: `bf16` (A16, the default), `fp8_e4m3`, `int8`, `nvfp4` or `iu4`.
+    The trellis bytes do not change. Calls of more than 256 rows use the format; shorter calls run A16 (fused tiles).
+    Leaves of one low-bit format share one weight pass, one activation pass and one GEMM. An output of an A16 leaf has the
+    same bits as without `act`: a BLAS sum can depend on the operand width, so an A16 pass computes the whole span of adjacent
+    leaves with one `su`, and the low-bit passes then overwrite their columns.
+    `csrc/utq/utq_act.cuh` holds the arithmetic. Native tiles: `sm_121a` (E4M3, INT8 and NVFP4 MMAs) and `gfx1201` (E4M3, INT8
+    and INT4 WMMAs). A device without a tile for a format runs the leaf in A16, never in fewer bits.
+    `activation_formats(rows=-1)` returns the format that each leaf executes in a call of `rows` rows. An unknown name raises.
+    A row with a nonfinite `x * su` gives NaN in the outputs of the low-bit leaves.
   - `columns_into(x, ids, out, work, bias=None)`: selected output columns (mode F32). An invalid id gives -inf.
   - `decode_tiles_into(tile_ids, out)`: unscaled FP16 codewords `[G, K, 16]`, bit-exact. An invalid id gives zeros.
   - `workspace_bytes(rows, selected)`, `resident_tensors()`, `info()`. One checked int64 layout gives the workspace
@@ -107,7 +116,7 @@ a plan refuses a device without matching native code.
   waits for its own status word and raises.
 - Gates: `tools/ptxas_gate.py` (CUDA) and `tools/hip_resource_gate.py` (ROCm, gfx1201: 0 VGPR and SGPR spills, 0
   private segment, wave32, no `scratch_*`/`buffer_*` instructions), both against the exact per-module kernel roster
-  of `tools/kernel_rosters.json`. Tests: `tests/utq_oracle.py` (GPU), `tests/utq_v9_compare.py` and
+  of `tools/kernel_rosters.json`. Tests: `tests/utq_oracle.py` and `tests/utq_act_oracle.py` (GPU), `tests/utq_v9_compare.py` and
   `tests/utq_ring_host.cpp`.
 
 ## Fused BF16 decode helpers

@@ -418,6 +418,28 @@ __device__ __forceinline__ T pqx_shfl_up(T v, int delta)
 #endif
 }
 
+// Images with the FP8, INT8 and 4-bit matrix instructions that utq/utq_act.cuh uses: sm_121a and gfx1201. The bodies of the other
+// images trap; utq_has_act refuses there
+#if (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1210) || (PQX_HIP && defined(__gfx1201__))
+    #define PQX_ACT_NATIVE 1
+#else
+    #define PQX_ACT_NATIVE 0
+#endif
+
+__device__ __forceinline__ uint32_t pqx_cvt_fp8x2(float a, float b)    // two FP32 -> E4M3x2 in the low 16 bits, one RNE
+{
+#if PQX_ACT_NATIVE && PQX_HIP
+    return __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false);
+#elif PQX_ACT_NATIVE
+    uint16_t o;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(o) : "f"(b), "f"(a));      // the second source is the low byte
+    return o;
+#else
+    (void) a; (void) b;
+    return 0u;
+#endif
+}
+
 #if PQX_HIP
 typedef _Float16 pqx_v8h __attribute__((ext_vector_type(8)));
 typedef _Float16 pqx_v16h __attribute__((ext_vector_type(16)));
@@ -447,7 +469,61 @@ __device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v16h a, pqx_v16h b, pqx_v8f 
     return c;
 #endif
 }
+// gfx1201, the lanes of pqx_wmma_f16 on RDNA 4: k is 16 E4M3 or signed INT8, or 32 signed INT4
+typedef int pqx_v2i __attribute__((ext_vector_type(2)));
+typedef int pqx_v8i __attribute__((ext_vector_type(8)));
+#if PQX_ACT_NATIVE
+    #define PQX_WMMA_ACT(call) { return call; }
 #else
+    #define PQX_WMMA_ACT(call) { (void) a; (void) b; __builtin_trap(); return c; }
+#endif
+__device__ __forceinline__ pqx_v8f pqx_wmma_fp8(pqx_v2i a, pqx_v2i b, pqx_v8f c) PQX_WMMA_ACT(__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c))
+__device__ __forceinline__ pqx_v8i pqx_wmma_iu8(pqx_v2i a, pqx_v2i b, pqx_v8i c) PQX_WMMA_ACT(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false))
+__device__ __forceinline__ pqx_v8i pqx_wmma_iu4(pqx_v2i a, pqx_v2i b, pqx_v8i c) PQX_WMMA_ACT(__builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(true, a, true, b, c, false))
+#undef PQX_WMMA_ACT
+
+// A compiler fence, no instruction: without it the LDS loads of all K tiles of a step move ahead of the WMMAs (256 VGPRs and a spill)
+__device__ __forceinline__ void pqx_sched_barrier()
+{
+#if PQX_ACT_NATIVE
+    __builtin_amdgcn_sched_barrier(0);
+#endif
+}
+#else
+// sm_121a: d += a (16 rows) * b (8 columns) with k = 32 E4M3 or signed INT8, or 64 E2M1 with the UE4M3 block scales sa, sb
+__device__ __forceinline__ void pqx_mma_m16n8k32_s8(uint32_t (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2])
+{
+#if PQX_ACT_NATIVE
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void) d; (void) a; (void) b;
+    __trap();
+#endif
+}
+__device__ __forceinline__ void pqx_mma_m16n8k32_fp8(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2])
+{
+#if PQX_ACT_NATIVE
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void) d; (void) a; (void) b;
+    __trap();
+#endif
+}
+__device__ __forceinline__ void pqx_mma_m16n8k64_nvfp4(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sa, uint32_t sb)
+{
+#if PQX_ACT_NATIVE
+    asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
+#else
+    (void) d; (void) a; (void) b; (void) sa; (void) sb;
+    __trap();
+#endif
+}
+
 // 16 B global -> shared copy of the UTQ MMA ring, asynchronous (cp.async.cg); valid == false writes 16 zero bytes and
 // reads nothing. pqx_cp_commit closes a group of copies; pqx_cp_wait<N> returns when at most N groups are pending.
 __device__ __forceinline__ void pqx_cp16z(void* smem, const void* glob, bool valid)

@@ -239,9 +239,10 @@ __global__ UTQ_GEMV_BOUNDS void utq_gemv_r8(UtqLinearParams p) { utq_gemv_body<8
 // sv and row_exp issued ahead of the 8-slice scalar batch, low register count.
 constexpr int kUtqReduceThreads = 64;
 
-__device__ __forceinline__ void utq_splitk_one(const UtqLinearParams& p, int64_t row, int col, int64_t mn)
+__device__ __forceinline__ void utq_splitk_one(const UtqLinearParams& p, int64_t row, int col, int p_col0, int p_cols, int64_t mn)
 {
     const int64_t o = row * p.n_total + col;
+    const int64_t po = row * p_cols + (col - p_col0);
     const UtqLeaf L = utq_pick_leaf(p, utq_leaf_of_col(p, col));
     const float sv = utq_h2f(L.sv[col - L.col_offset], L.scale_bf16);
     const int e = p.h16 ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row] : 0;
@@ -250,7 +251,7 @@ __device__ __forceinline__ void utq_splitk_one(const UtqLinearParams& p, int64_t
     {
         float v[8];
         #pragma unroll
-        for (int j = 0; j < 8; ++j) v[j] = z0 + j < p.ksplit ? p.partials[(z0 + j) * mn + o] : 0.0f;
+        for (int j = 0; j < 8; ++j) v[j] = z0 + j < p.ksplit ? p.partials[(z0 + j) * mn + po] : 0.0f;
         #pragma unroll
         for (int j = 0; j < 8; ++j)
             if (z0 + j < p.ksplit) s = pqx_bf16_fadd(s, v[j]);
@@ -261,13 +262,15 @@ __device__ __forceinline__ void utq_splitk_one(const UtqLinearParams& p, int64_t
         utq_store_f32(p.out, o, pqx_bf16_fmul(s, sv), p.bias, col, p.out_fmt);
 }
 
-// Grid: x over columns, y over rows; both grid-stride
+// Grid: x over columns of the active leaves, y over rows; both grid-stride
 __global__ __launch_bounds__(kUtqReduceThreads)
 void utq_splitk_reduce(UtqLinearParams p)
 {
-    const int64_t mn = static_cast<int64_t>(p.m) * p.n_total;
+    const int p_col0 = p.leaf[0].col_offset;
+    const int p_cols = (p.leaf[p.num_leaves - 1].col_offset + p.leaf[p.num_leaves - 1].n) - p_col0;
+    const int64_t mn = static_cast<int64_t>(p.m) * p_cols;
     for (int64_t row = blockIdx.y; row < p.m; row += gridDim.y)
-        for (int64_t col = static_cast<int64_t>(blockIdx.x) * kUtqReduceThreads + threadIdx.x;
-             col < p.n_total; col += static_cast<int64_t>(gridDim.x) * kUtqReduceThreads)
-            utq_splitk_one(p, row, static_cast<int>(col), mn);
+        for (int64_t c = static_cast<int64_t>(blockIdx.x) * kUtqReduceThreads + threadIdx.x;
+             c < p_cols; c += static_cast<int64_t>(gridDim.x) * kUtqReduceThreads)
+            utq_splitk_one(p, row, p_col0 + static_cast<int>(c), p_col0, p_cols, mn);
 }

@@ -62,7 +62,10 @@ struct UtqTileEpi
             const float4 v4 = *reinterpret_cast<const float4*>(s + r * kUtqTileLd + cc);
             if (p.ksplit > 1)
             {
-                *reinterpret_cast<float4*>(p.partials + static_cast<int64_t>(blockIdx.z) * p.m * p.n_total + o) = v4;
+                const int p_col0 = p.leaf[0].col_offset;
+                const int p_cols = (p.leaf[p.num_leaves - 1].col_offset + p.leaf[p.num_leaves - 1].n) - p_col0;
+                const int64_t po = static_cast<int64_t>(row) * p_cols + (gc - p_col0);
+                *reinterpret_cast<float4*>(p.partials + static_cast<int64_t>(blockIdx.z) * p.m * p_cols + po) = v4;
                 continue;
             }
             const float v[4] = {v4.x, v4.y, v4.z, v4.w};

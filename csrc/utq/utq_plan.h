@@ -21,7 +21,10 @@ class Utq1LinearPlan
 {
 public:
     Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su,
-                    const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2);
+                    const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2, const std::vector<std::string>& act = {});
+    // The prefill activation format that each leaf executes in a call of `rows` rows: the requested one, or bf16 (A16) when this
+    // device has no kernel for it or the call has at most kUtqMBlas rows. rows = -1: a long call
+    std::vector<std::string> activation_formats(int64_t rows = -1) const;
     int64_t workspace_bytes(int64_t rows, int64_t selected) const;
     void run_into(const at::Tensor& x, const at::Tensor& out, const at::Tensor& work, const c10::optional<at::Tensor>& bias) const;
     void columns_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& out, const at::Tensor& work,
@@ -32,6 +35,20 @@ public:
 
 private:
     struct Call;                                    // the checked operands of one call (utq_host.cu)
+    // The leaves that one pass serves: all leaves of a low-bit format, or adjacent leaves with their own A16 plan `a16`. A BLAS sum
+    // can depend on the width of the operand, so an A16 pass computes every whole shared-su span that holds an A16 leaf. The A16
+    // passes come first, and the low-bit passes then overwrite their columns
+    struct Run { std::vector<int> leaves; int mode; std::vector<Utq1LinearPlan> a16; };
+    Utq1LinearPlan(const Utq1LinearPlan& whole, int first, int count);
+    void set_modes(const std::vector<std::string>& act);
+    int64_t low_bytes(const Run& r, int64_t rows) const;
+    void run_low(const Run& r, const Call& c, uint8_t* wb) const;
+    void run_a16(Call& c, uint8_t* wb, const UtqLayout& l) const;
+    std::vector<Run> runs_;                         // empty: every leaf is A16
+    int act_[kUtqMaxLeaves] = {};                   // UtqActMode (utq_act.cuh)
+    int32_t leaf_exp_[kUtqMaxLeaves] = {};           // el of the FP8 and NVFP4 leaves
+    int64_t stride_ = 0;                            // columns of an output row
+    int64_t split_tile_cols_ = 0;                   // whole-plan 128-col tile count for split-K parity on A16 sub-plans
     void prepare(Call& c, const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias, int64_t width) const;
     std::vector<at::Tensor> trellises_, su_, sv_;
     UtqShape shape_;

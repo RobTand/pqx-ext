@@ -129,6 +129,21 @@ int main()
             }
         }
     expect(mono, "workspace_bytes is monotone and bounds every layout up to its rows");
+    // Stage B: split_cols preserves whole-plan tile split-K factor on A16 sub-plans while sizing partials to sub-plan width
+    {
+        const UtqShape whole_s = shape(4096, 64, 8, 2, 2);
+        const UtqShape sub_s = shape(4096, 64, 8, 1, 1);
+        const int64_t whole_tc = utq_tile_cols(whole_s);
+        UtqLayout lw, ls;
+        const bool ok_sc =
+            utq_layout(whole_s, 400, s48, lw) == nullptr &&
+            utq_layout(sub_s, 400, s48, ls, whole_tc) == nullptr &&
+            lw.route == kUtqRouteTile && ls.route == kUtqRouteTile &&
+            ls.ksplit == lw.ksplit && ls.ksplit > 1 &&
+            (ls.total - ls.partials) == utq_align(static_cast<int64_t>(ls.ksplit) * 400 * 64 * 4) &&
+            utq_workspace_bytes(sub_s, 512, s48, &why, whole_tc) >= ls.total && why == nullptr;
+        expect(ok_sc, "Stage B: split_cols keeps whole-plan ksplit and exact sub-plan partials size");
+    }
     // R1 P0-1: the dequant-once workspace must bound every contiguous su_idx span even when n_total crosses kUtqDenseWCapBytes
     {
         UtqShape p01{};

@@ -336,7 +336,7 @@ struct UtqLayout
     int64_t row_blocks = 0, row_exp = 0, a16 = 0, partials = 0, w16 = 0, c32 = 0, blas_ws = 0, total = 0;   // byte offsets and total
 };
 
-static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlots& slots, UtqLayout& l)
+static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlots& slots, UtqLayout& l, int64_t split_cols = 0)
 {
     l = UtqLayout{};
     if (M < 0 || M > kUtqI32Max) return "M must be in [0, 2^31)";
@@ -373,11 +373,11 @@ static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlot
         else if (l.route == kUtqRouteTile)
         {
             const UtqTileSpec& t = utq_tiles(slots.target)[l.tile];
-            const int64_t cols = utq_tile_cols(s);
+            const int64_t cols = utq_tile_cols(s), scols = split_cols > 0 ? split_cols : cols;
             l.bm = t.bm;
             l.row_blocks = utq_cdiv(M, t.bm);
             if (cols > kUtqI32Max / l.row_blocks) return "the MMA grid does not fit int32 blocks";
-            l.ksplit = utq_tile_split(cols * l.row_blocks, tiles_k, t.wave * slots.sms, t.wave * t.waves * slots.sms);
+            l.ksplit = utq_tile_split(scols * l.row_blocks, tiles_k, t.wave * slots.sms, t.wave * t.waves * slots.sms);
         }
         else
         {
@@ -405,18 +405,19 @@ static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlot
 
 // Worst case over every M <= rows (monotone in rows): every M up to the point where no larger M splits; then each route
 // grows with M, so its last row count bounds it
-static inline int64_t utq_workspace_bytes(const UtqShape& s, int64_t rows, const UtqSlots& slots, const char** why)
+static inline int64_t utq_workspace_bytes(const UtqShape& s, int64_t rows, const UtqSlots& slots, const char** why, int64_t split_cols = 0)
 {
     const UtqTileSpec& t = utq_tiles(slots.target)[kUtqTiles - 1];
     const int64_t last = utq_tile_last_m(slots.target, s.K);
-    int64_t stop = t.bm * (2 * t.wave * t.waves * slots.sms / utq_tile_cols(s) + 1), best = 0;
+    const int64_t scols = split_cols > 0 ? split_cols : utq_tile_cols(s);
+    int64_t stop = t.bm * (2 * t.wave * t.waves * slots.sms / scols + 1), best = 0;
     if (stop < 1024) stop = 1024;                                     // past every tile change
     if (stop > last) stop = last;
     UtqLayout l;
     *why = nullptr;
     const auto grow = [&](int64_t M)
     {
-        if (*why || (*why = utq_layout(s, M, slots, l)) != nullptr) return;
+        if (*why || (*why = utq_layout(s, M, slots, l, split_cols)) != nullptr) return;
         best = l.total > best ? l.total : best;
     };
     for (int64_t M = 1; M <= rows && M <= stop; ++M) grow(M);
