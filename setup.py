@@ -1,9 +1,13 @@
-"""Build pqx_ext._C, pqx_ext._optionb and pqx_ext._ext_rates from the sources in manifest.json, on CUDA and on ROCm.
+"""Build pqx_ext._C, _optionb, _ext_rates, _utq, _utq_encode and _native_fp from the sources in manifest.json, on CUDA
+and on ROCm. The UTQ and native_fp modules (csrc/utq*, csrc/native_fp*) build with -DPQX_NO_VENDOR, the csrc include
+and the resource reports (-Xptxas=-v; ROCm -Rpass-analysis=kernel-resource-usage) that tools gate. The encoder
+(_utq_encode) builds without fast math and without contraction (-fmad=false; ROCm -ffp-contract=off, no denormal
+flush), so CUDA and ROCm give the same codes.
 A command that builds an extension imports torch: build against the installed torch with
 `pip install --no-build-isolation .`. sdist, egg_info, dist_info, check, clean and the display options (--version,
 --help, ...) import no torch and run no nvcc.
 CUDA: TORCH_CUDA_ARCH_LIST overrides the default list 8.0;8.6;8.9;9.0, plus 10.0;12.0 from nvcc 12.8 and 12.1a
-from nvcc 12.9 (nvcc 12.8 cannot build sm_121a). OPTB_L2_EVICT_FIRST=1 selects cp.async with L2::evict_first in
+from nvcc 12.9 (nvcc 12.8 cannot build sm_121a). The encoder takes only 12.0 and 12.1a of that list. OPTB_L2_EVICT_FIRST=1 selects cp.async with L2::evict_first in
 the Option B stage. ROCm: PYTORCH_ROCM_ARCH (default gfx1201;gfx1151; wave32 RDNA gfx10-gfx12 only), hipcc; the
 sources are staged in build/hip_src so hipify never writes into csrc/. Each ROCm module depends on its staged header
 closure, and a staged change touches every source that includes it, because Ninja has no ROCm depfile. Staging
@@ -13,7 +17,7 @@ PQX_FORCE_PORTABLE_BITOPS=1 (ROCm) selects the exact integer forms of csrc/pqx_c
 Host and device objects get -ffile-prefix-map for the source tree (/pqx-src) and the Python, torch and toolkit
 prefixes (/pqx-dep-N); the link drops run-time search paths into those prefixes (e.g. from the LDSHARED of a
 conda-built Python).
-PQX_EXT_MODULES: comma-separated subset of C,optionb,ext_rates (default: all three).
+PQX_EXT_MODULES: comma-separated subset of C,optionb,ext_rates,utq,utq_encode,native_fp (default: all).
 PQX_EXT_COMPRESS=0 stores device code uncompressed."""
 import contextlib
 import importlib.util
@@ -31,7 +35,7 @@ from setuptools import setup
 
 ROOT = Path(__file__).resolve().parent
 M = json.loads((ROOT / "manifest.json").read_text())
-MODULES = ("C", "optionb", "ext_rates")
+MODULES = ("C", "optionb", "ext_rates", "utq", "utq_encode", "native_fp")
 _META_CMDS = frozenset({"sdist", "egg_info", "dist_info", "check", "clean"})
 _SYSTEM = re.compile(r"/(usr|lib|lib64|etc|bin|sbin|opt/(rocm|cuda)[^/]*)(/.*)?|/(opt)?")
 INCLUDE = re.compile(r'^\s*#\s*include\s*(?:"([^"]+)"|<([^>]+)>)', re.M)
@@ -51,6 +55,25 @@ def rocm_arches(value: str) -> str:
     if bad or not arches:
         raise SystemExit(f"PYTORCH_ROCM_ARCH: {bad or value!r} is not a wave32 RDNA target (gfx10xx, gfx11xx, gfx12xx)")
     return ";".join(arches)
+
+
+def utq_rocm_arches(value: str) -> list:
+    """Wave32 RDNA 3 / 3.5 / 4 targets with native WMMA (gfx11xx, gfx12xx) from PYTORCH_ROCM_ARCH."""
+    arches = list(dict.fromkeys(a for a in rocm_arches(value).split(";") if re.fullmatch(r"gfx1[12]\d\d", a)))
+    if not arches:
+        raise SystemExit(
+            f"PYTORCH_ROCM_ARCH: {value!r} contains no UTQ wave32 WMMA target (gfx11xx or gfx12xx)"
+        )
+    return arches
+
+
+def utq_encode_cuda_arches(value: str) -> list:
+    """The CUDA targets of the encoder in TORCH_CUDA_ARCH_LIST: 12.0 and 12.1a. Its 1,024-thread kernels have 64 registers per
+    thread, and on sm_80 to sm_89 five rates spill; pqx_ext._utq_encode refuses every other CUDA device."""
+    arches = [a for a in dict.fromkeys(re.split(r"[;,\s]+", value)) if a in ("12.0", "12.1a")]
+    if not arches:
+        raise SystemExit(f"TORCH_CUDA_ARCH_LIST: {value!r} contains no UTQ encoder target (12.0 or 12.1a)")
+    return arches
 
 
 def parse_commands(argv: list):
@@ -281,16 +304,30 @@ def extensions(modules: list):
         if any("gpu-rdc" in f for f in fmap):
             dev += ["-fno-gpu-rdc"]
         inc = [str(base / d) for d in M["include_dirs"]]
-        srcs = {"C": M["sources"]["rocm"], "optionb": M["sources"]["optionb"], "ext_rates": M["sources"]["ext_rates"]}
+        srcs = {"C": M["sources"]["rocm"], **{m: M["sources"][m] for m in MODULES[1:]}}
         for s in sorted({s for v in srcs.values() for s in v}) if changed else ():   # every module: staging is shared
             if deleted_input or changed & {(base / s).resolve(), *((ROOT / h).resolve() for h in header_closure([s], base, dirs, force_inc))}:
                 for p in (base / s, base / hip_name(Path(s))):     # Ninja has no ROCm depfile: make it recompile s
                     if p.is_file():
                         os.utime(p)
-        built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]], include_dirs=inc.copy(),
-                        extra_compile_args={"cxx": ["-O3"] + force + fmap, "nvcc": list(dev)},
-                        depends=header_closure(srcs[m], base, dirs, force_inc) + ["setup.py"],
-                        libraries=["hipblas"] if m == "C" else []) for m in modules}
+        own = ["-O3", "-DUSE_ROCM=1", "-DPQX_NO_VENDOR", "-Rpass-analysis=kernel-resource-usage"]
+        own += fmap + (["--offload-compress"] if compress else [])
+        no_vendor = lambda m: m.startswith("utq") or m == "native_fp"
+        # No FP32 denormal flush in the UTQ and native_fp modules: a BF16-scaled FP32 product and FP8
+        # subnormals must stay exact (R1 P0-1); the encoder also needs no contraction.
+        # UTQ code objects honor PYTORCH_ROCM_ARCH filtered to wave32 WMMA targets (gfx11xx/gfx12xx; explicit
+        # --offload-arch flags keep cpp_extension from adding non-WMMA gfx10xx arches), and the HIP resource gate
+        # checks every compiled arch separately. native_fp targets all of PYTORCH_ROCM_ARCH.
+        archs = os.environ["PYTORCH_ROCM_ARCH"]
+        arches_of = lambda m: archs.split(";") if m == "native_fp" else utq_rocm_arches(archs)
+        own_of = lambda m: own + [f"--offload-arch={a}" for a in arches_of(m)] + (["-ffp-contract=off"] if m == "utq_encode" else [])
+        libs = {"C": ["hipblas"], "utq": ["hipblas", "hipblaslt"], "native_fp": ["hipblas", "hipblaslt"]}
+        built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]],
+                        include_dirs=[str(base / "csrc")] if no_vendor(m) else inc.copy(),
+                        extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if no_vendor(m) else force + fmap),
+                                            "nvcc": own_of(m) if no_vendor(m) else list(dev)},
+                        depends=(header_closure(srcs[m], base, ["csrc"]) if no_vendor(m) else header_closure(srcs[m], base, dirs, force_inc))
+                        + ["setup.py"], libraries=libs.get(m, [])) for m in modules}
     else:
         nvcc = subprocess.run([os.path.join(cpp_extension.CUDA_HOME, "bin", "nvcc"), "--version"],
                               capture_output=True, text=True, check=True).stdout
@@ -314,12 +351,36 @@ def extensions(modules: list):
         reglvl = ["-Xptxas=--register-usage-level=10"] if v >= (12, 2) else []
         optb = dev + hidden + reglvl
         optb += ["-DOPTB_L2_EVICT_FIRST=1"] if os.environ.get("OPTB_L2_EVICT_FIRST") == "1" else []
+        # Record exact native cubin tokens (excluding any +PTX token and preserving 'a'/'f' suffixes) for utq1_target().
+        # Macro name intentionally avoids the substring "arch" so torch's _get_cuda_arch_flags() is unaffected.
+        # Use ':' delimiter: nvcc splits comma-separated -D arguments into multiple macro definitions.
+        def cubin_def(arches):
+            toks = ["sm_" + a.replace(".", "") for a in dict.fromkeys(arches) if re.fullmatch(r"\d+\.\d+[af]?", a)]
+            return [f"-DPQX_UTQ_CUBIN_LIST={':'.join(toks)}"] if toks else []
+        utq_cubin_def = cubin_def(re.split(r"[;,\s]+", os.environ["TORCH_CUDA_ARCH_LIST"]))
+        ieee = [f for f in dev if f != "--use_fast_math"]
+        # Explicit -gencode flags keep torch from adding the rest of the list to the encoder.
+        enc_arches = utq_encode_cuda_arches(os.environ["TORCH_CUDA_ARCH_LIST"]) if "utq_encode" in modules else []
+        enc_dev = [f for f in ieee if "-gencode" not in f]
+        enc_dev += [f"-gencode=arch=compute_{n},code=sm_{n}" for n in (a.replace(".", "") for a in enc_arches)]
         args = {"C": {"cxx": ["-O3"] + fmap, "nvcc": dev},
                 "optionb": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": optb},
-                "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl}}
-        srcs = {"C": M["sources"]["cuda"], "optionb": M["sources"]["optionb"], "ext_rates": M["sources"]["ext_rates"]}
-        built = {m: ext(f"pqx_ext._{m}", srcs[m], include_dirs=inc.copy(), extra_compile_args=args[m],
-                        depends=["setup.py"]) for m in modules}
+                "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl},
+                "utq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + utq_cubin_def + fmap,     # IEEE: no fast math, no FTZ
+                         "nvcc": ieee + hidden + reglvl + ["-DPQX_NO_VENDOR"] + utq_cubin_def},
+                "utq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + cubin_def(enc_arches) + fmap,
+                                "nvcc": enc_dev + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"] + cubin_def(enc_arches)},
+                "native_fp": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,  # IEEE: exact FP8 subnormals
+                              "nvcc": ieee + hidden + reglvl + ["-DPQX_NO_VENDOR"]}}
+        srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}
+        def cuda_libs(m):
+            if m == "native_fp":
+                return ["cublas", "cublasLt"]
+            return ["cublas"] if m == "utq" else []
+        built = {m: ext(f"pqx_ext._{m}", srcs[m],
+                        include_dirs=[str(ROOT / "csrc")] if (m.startswith("utq") or m == "native_fp") else inc.copy(),
+                        extra_compile_args=args[m], depends=["setup.py"],
+                        libraries=cuda_libs(m)) for m in modules}
 
     class BuildExtension(cpp_extension.BuildExtension):
         def build_extensions(self):

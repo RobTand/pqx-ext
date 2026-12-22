@@ -181,7 +181,7 @@ static __device__ __forceinline__ void pqx_epi_block_gemv(const PqxStackedGemvDe
     PQX_EPI_UNROLL
     for (int i = 0; i < 2 * ROWS; ++i)
         acc[i] = 0.0f;
-    const uint32_t meta = pqx_epi_lane_meta(L.k2, lane);
+    const uint32_t meta = pqx_ring_lane_meta(L.k2, lane);
     const int tn = gl * 8 + warp, tiles_n = L.n_pad >> 4;
     switch (L.k2)
     {

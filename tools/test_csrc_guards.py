@@ -1858,7 +1858,7 @@ __attribute__((noinline)) static void dev_centered(std::vector<float>& out, floa
     dev_mode();
     for (uint32_t w = 0; w < 65536; ++w)
         out[w] = magic_f == kPqxEpiMagicF ? pqx_epi_centered(w)
-                                          : pqx_bf16_fadd_hw(pqx_bf16_ffrom(pqx_epi_bytesum_add(w * kPqxMul1M, kPqxEpiMagicU)), -magic_f);
+                                          : pqx_bf16_fadd_hw(pqx_bf16_ffrom(pqx_ring_bytesum_add(w * kPqxMul1M, kPqxEpiMagicU)), -magic_f);
     ieee_mode();
 }
 static void test_magic() {
@@ -1908,7 +1908,7 @@ static uint32_t ref_window_dq(const uint32_t* tile, int k2, int t) {
     return (tt >> pos[J & 3]) & 0xFFFFu;
 }
 static float ref_centered(uint32_t w) { return static_cast<float>(oracle_sum(w) - 510); }
-template <int K2> static void ext(const uint32_t* tile, int lane, uint32_t (&w)[8]) { pqx_epi_extract8<K2>(tile, pqx_epi_lane_meta(K2, lane), w); }
+template <int K2> static void ext(const uint32_t* tile, int lane, uint32_t (&w)[8]) { pqx_ring_extract8<K2>(tile, pqx_ring_lane_meta(K2, lane), w); }
 static void ext_rt(int k2, const uint32_t* tile, int lane, uint32_t (&w)[8]) {
     switch (k2) {
         case 3: ext<3>(tile, lane, w); break;   case 4: ext<4>(tile, lane, w); break;
@@ -2028,7 +2028,7 @@ __attribute__((noinline)) static void emu_rescale_had(const PqxRescaleHadParams&
 }
 template <int K2, int ROWS>
 static void lane_gemv(const PqxStackedLeaf& L, int tn, int kt_beg, int kt_end, int lane, const float* const (&a)[ROWS], float (&acc)[2 * ROWS]) {
-    pqx_epi_gemv_range<K2, ROWS>(L.trellis, tn, L.n_pad >> 4, kt_beg, kt_end, pqx_epi_lane_meta(K2, lane), a, acc);
+    pqx_epi_gemv_range<K2, ROWS>(L.trellis, tn, L.n_pad >> 4, kt_beg, kt_end, pqx_ring_lane_meta(K2, lane), a, acc);
 }
 // pqx_epi_block_gemv: s_y[q][c] of one block over the k tiles [kt_beg, kt_end)
 template <int ROWS>

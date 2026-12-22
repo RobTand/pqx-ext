@@ -13,7 +13,9 @@
 //                                                           (aliases OPTB_STAGE_BUFS, XR_STAGE_BUFS)
 //   pqx_dp4a_uu      dp4a.u32.u32 / v_dot4_u32_u8
 //   pqx_bytesum_add  dp4a.u32.u32 against 0x01010101 / v_dot4_u32_u8
+//   pqx_bytesum2     two byte sums in the 16-bit halves of one word: v_sad_u8 + v_sad_hi_u8 / two dp4a + prmt
 //   pqx_fshr         shf.r.wrap.b32 (__funnelshift_r) / v_alignbit_b32
+//   pqx_cp16z        cp.async.cg 16 B with zero fill, pqx_cp_commit / pqx_cp_wait<N> (CUDA only: the UTQ MMA ring)
 //   pqx_ldcs         streaming global load (ld.global.cs / word-by-word nontemporal load)
 //   pqx_d2f_rn       cvt.rn.f32.f64 / integer IEEE-754 rounding (immune to -fgpu-flush-denormals-to-zero)
 //   PQX_TRAP         trap
@@ -122,7 +124,9 @@ PQX_REF_FN float pqx_d2f_rn_ref(double x)
 #if !defined(PQX_COMPAT_HOST_TEST)
 
 #include <cuda_fp16.h>
+#if !defined(PQX_NO_VENDOR)    // the UTQ modules (csrc/utq*) build without any file of csrc/vendor/
 #include "exllamav3_ext/ptx.cuh"
+#endif
 
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     #define PQX_NATIVE_PTX 1
@@ -170,6 +174,19 @@ __device__ __forceinline__ uint32_t pqx_bytesum_add(uint32_t a, uint32_t c)
 #endif
 }
 
+// c + (byte sum of a0) + (byte sum of a1) << 16: two byte sums (each <= 1020) packed into the halves of c, which must
+// leave room for them (no carry between the halves). AMD: v_sad_u8 and v_sad_hi_u8 (full rate, no packing op).
+__device__ __forceinline__ uint32_t pqx_bytesum2(uint32_t a0, uint32_t a1, uint32_t c)
+{
+#if PQX_AMD_BUILTINS
+    return __builtin_amdgcn_sad_hi_u8(a1, 0u, __builtin_amdgcn_sad_u8(a0, 0u, c));
+#elif PQX_NATIVE_PTX
+    return __byte_perm(pqx_bytesum_add(a0, c & 0xFFFFu), pqx_bytesum_add(a1, c >> 16), 0x5410u);
+#else
+    return pqx_bytesum_add(a0, c & 0xFFFFu) | (pqx_bytesum_add(a1, c >> 16) << 16);
+#endif
+}
+
 // Low 32 bits of hi:lo >> (n mod 32)
 __device__ __forceinline__ uint32_t pqx_fshr(uint32_t lo, uint32_t hi, uint32_t n)
 {
@@ -182,6 +199,7 @@ __device__ __forceinline__ uint32_t pqx_fshr(uint32_t lo, uint32_t hi, uint32_t 
 #endif
 }
 
+#if !(PQX_HIP && defined(PQX_NO_VENDOR))    // HIP __ldcs comes from the vendored compat header
 // Streaming global load. HIP vector types are structs, and a nontemporal load takes a scalar pointer:
 // load word by word there.
 template <typename T>
@@ -198,6 +216,35 @@ __device__ __forceinline__ T pqx_ldcs(const T* p)
     return __ldcs(p);
 #endif
 }
+#endif
+
+#if !PQX_HIP
+__device__ __forceinline__ uint4 pqx_stream_load_u4(const void* p)
+{
+    return __ldcs(reinterpret_cast<const uint4*>(p));
+}
+__device__ __forceinline__ void pqx_stream_store_u4(void* p, uint4 v)
+{
+    __stcs(reinterpret_cast<uint4*>(p), v);
+}
+__device__ __forceinline__ void pqx_stream_store_u2(void* p, uint2 v)
+{
+    __stcs(reinterpret_cast<uint2*>(p), v);
+}
+#else
+__device__ __forceinline__ uint4 pqx_stream_load_u4(const void* p)
+{
+    return *reinterpret_cast<const uint4*>(p);
+}
+__device__ __forceinline__ void pqx_stream_store_u4(void* p, uint4 v)
+{
+    *reinterpret_cast<uint4*>(p) = v;
+}
+__device__ __forceinline__ void pqx_stream_store_u2(void* p, uint2 v)
+{
+    *reinterpret_cast<uint2*>(p) = v;
+}
+#endif
 
 // Round double -> float (RN) without flushing representable FP32 subnormals under --use_fast_math (-ftz=true)
 // on CUDA, and under -fgpu-flush-denormals-to-zero on HIP, where v_cvt_f32_f64 follows the FP32 denorm mode.
@@ -256,6 +303,7 @@ __device__ __forceinline__ uint32_t xr_fsr(uint32_t lo, uint32_t hi, uint32_t n)
 __device__ __forceinline__ uint32_t xr_bytesum_add(uint32_t a, uint32_t c) { return pqx_bytesum_add(a, c); }
 __device__ __forceinline__ float xr_d2f_rn(double x) { return pqx_d2f_rn(x); }
 
+#if !defined(PQX_NO_VENDOR)
 // 16 B global -> shared copy. Asynchronous on CUDA; a plain copy elsewhere, where commit and wait
 // are no-ops and the __syncwarp() that follows every wait gives the ordering.
 __device__ __forceinline__ void xr_cp16(void* smem, const void* glob)
@@ -281,6 +329,7 @@ __device__ __forceinline__ void xr_cp_wait()
     cp_async_wait<N>();
 #endif
 }
+#endif
 
 #if !PQX_HIP
 // One m16n8k16 step, c += A (16 x 16 fp16) * B (16 x 8 fp16). Every operand is a register: no
@@ -302,5 +351,239 @@ __device__ __forceinline__ void xr_mma16816(uint32_t a0, uint32_t a1, uint32_t a
 #endif
 
 }  // namespace ext_rates
+
+// Warp primitives and RDNA wave32 WMMA (gfx11 / gfx12) of the UTQ kernels (csrc/utq*), which include no vendored compat header.
+__device__ __forceinline__ void pqx_syncwarp()
+{
+#if PQX_HIP
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+#else
+    __syncwarp();
+#endif
+}
+
+// Compiler fences: no instruction. pqx_reg_fence keeps the values live in registers at this point; pqx_sched_fence is
+// the same on CUDA, and on AMD it stops the scheduler from moving work across this point.
+__device__ __forceinline__ void pqx_reg_fence() {}
+__device__ __forceinline__ void pqx_reg_fence(uint32_t& a) { asm volatile("" : "+r"(a)); }
+__device__ __forceinline__ void pqx_reg_fence(uint32_t& a, uint32_t& b) { asm volatile("" : "+r"(a), "+r"(b)); }
+template <typename... T>
+__device__ __forceinline__ void pqx_sched_fence(T&... v)
+{
+#if PQX_HIP
+    __builtin_amdgcn_sched_barrier(0);
+#else
+    pqx_reg_fence(v...);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T pqx_shfl(T v, int src_lane)
+{
+#if PQX_HIP
+    return __shfl(v, src_lane);
+#else
+    return __shfl_sync(0xffffffffu, v, src_lane);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pqx_ballot(bool pred)
+{
+#if PQX_HIP
+    return static_cast<uint32_t>(__ballot(pred));
+#else
+    return __ballot_sync(0xffffffffu, pred);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T pqx_shfl_xor(T v, int mask)
+{
+#if PQX_HIP
+    return __shfl_xor(v, mask);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, mask);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T pqx_shfl_up(T v, int delta)
+{
+#if PQX_HIP
+    return __shfl_up(v, delta);
+#else
+    return __shfl_up_sync(0xffffffffu, v, delta);
+#endif
+}
+
+// Images with the FP8, INT8 and 4-bit matrix instructions that utq/utq_act.cuh uses: sm_121a and gfx1201. The bodies of the other
+// images trap; utq_has_act refuses there
+#if (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1210) || (PQX_HIP && defined(__gfx1201__))
+    #define PQX_ACT_NATIVE 1
+#else
+    #define PQX_ACT_NATIVE 0
+#endif
+
+__device__ __forceinline__ uint32_t pqx_cvt_fp8x2(float a, float b)    // two FP32 -> E4M3x2 in the low 16 bits, one RNE
+{
+#if PQX_ACT_NATIVE && PQX_HIP
+    return __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0u, false);
+#elif PQX_ACT_NATIVE
+    uint16_t o;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(o) : "f"(b), "f"(a));      // the second source is the low byte
+    return o;
+#else
+    (void) a; (void) b;
+    return 0u;
+#endif
+}
+
+#if PQX_HIP
+typedef _Float16 pqx_v8h __attribute__((ext_vector_type(8)));
+typedef _Float16 pqx_v16h __attribute__((ext_vector_type(16)));
+typedef float pqx_v8f __attribute__((ext_vector_type(8)));
+// RDNA 4 (gfx12): d = a (16 x 16, lane l: row l % 16, k 8 (l / 16) .. + 7) * b (lane l: column l % 16, the same k)
+// + c (lane l: column l % 16, rows 8 (l / 16) .. + 7). Non-gfx12 targets trap (utq1_target refuses unsupported archs).
+__device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v8h a, pqx_v8h b, pqx_v8f c)
+{
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+// RDNA 3 / 3.5 (gfx11, e.g. gfx1151 Strix Halo & gfx1100): d = a (16 x 16, lane l: row l % 16, k 0..15 in both
+// half-waves) * b (lane l: column l % 16, k 0..15 in both half-waves) + c (lane l: column l % 16, interleaved rows
+// 2 j + (l / 16) for j = 0..7). Non-gfx11 targets trap.
+__device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v16h a, pqx_v16h b, pqx_v8f c)
+{
+#if defined(__GFX11__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+// gfx1201, the lanes of pqx_wmma_f16 on RDNA 4: k is 16 E4M3 or signed INT8, or 32 signed INT4
+typedef int pqx_v2i __attribute__((ext_vector_type(2)));
+typedef int pqx_v8i __attribute__((ext_vector_type(8)));
+#if PQX_ACT_NATIVE
+    #define PQX_WMMA_ACT(call) { return call; }
+#else
+    #define PQX_WMMA_ACT(call) { (void) a; (void) b; __builtin_trap(); return c; }
+#endif
+__device__ __forceinline__ pqx_v8f pqx_wmma_fp8(pqx_v2i a, pqx_v2i b, pqx_v8f c) PQX_WMMA_ACT(__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c))
+__device__ __forceinline__ pqx_v8i pqx_wmma_iu8(pqx_v2i a, pqx_v2i b, pqx_v8i c) PQX_WMMA_ACT(__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false))
+__device__ __forceinline__ pqx_v8i pqx_wmma_iu4(pqx_v2i a, pqx_v2i b, pqx_v8i c) PQX_WMMA_ACT(__builtin_amdgcn_wmma_i32_16x16x32_iu4_w32_gfx12(true, a, true, b, c, false))
+#undef PQX_WMMA_ACT
+
+// A compiler fence, no instruction: without it the LDS loads of all K tiles of a step move ahead of the WMMAs (256 VGPRs and a spill)
+__device__ __forceinline__ void pqx_sched_barrier()
+{
+#if PQX_ACT_NATIVE
+    __builtin_amdgcn_sched_barrier(0);
+#endif
+}
+#else
+// sm_121a: d += a (16 rows) * b (8 columns) with k = 32 E4M3 or signed INT8, or 64 E2M1 with the UE4M3 block scales sa, sb
+__device__ __forceinline__ void pqx_mma_m16n8k32_s8(uint32_t (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2])
+{
+#if PQX_ACT_NATIVE
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void) d; (void) a; (void) b;
+    __trap();
+#endif
+}
+__device__ __forceinline__ void pqx_mma_m16n8k32_fp8(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2])
+{
+#if PQX_ACT_NATIVE
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    (void) d; (void) a; (void) b;
+    __trap();
+#endif
+}
+__device__ __forceinline__ void pqx_mma_m16n8k64_nvfp4(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sa, uint32_t sb)
+{
+#if PQX_ACT_NATIVE
+    asm volatile("mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0, 0}, %11, {0, 0};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb));
+#else
+    (void) d; (void) a; (void) b; (void) sa; (void) sb;
+    __trap();
+#endif
+}
+
+// 16 B global -> shared copy of the UTQ MMA ring, asynchronous (cp.async.cg); valid == false writes 16 zero bytes and
+// reads nothing. pqx_cp_commit closes a group of copies; pqx_cp_wait<N> returns when at most N groups are pending.
+__device__ __forceinline__ void pqx_cp16z(void* smem, const void* glob, bool valid)
+{
+#if PQX_NATIVE_PTX
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(glob), "r"(valid ? 16u : 0u) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void pqx_cp16z_u32(uint32_t s, const void* glob, bool valid)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(glob), "r"(valid ? 16u : 0u) : "memory");
+#endif
+}
+
+// The same copy under a predicate, without a branch: the scheduler can then mix it with the MMAs around it
+__device__ __forceinline__ void pqx_cp16z_if(uint32_t s, const void* glob, bool valid, bool on)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("{\n .reg .pred p;\n setp.ne.u32 p, %3, 0;\n @p cp.async.cg.shared.global [%0], [%1], 16, %2;\n}\n"
+                 :: "r"(s), "l"(glob), "r"(valid ? 16u : 0u), "r"(on ? 1u : 0u) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void pqx_ldmatrix_x4_u32(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t s)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(s));
+#endif
+}
+
+__device__ __forceinline__ void pqx_mma_m16n8k16_f32(float& d0, float& d1, float& d2, float& d3,
+                                                     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                     uint32_t b0, uint32_t b1)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+__device__ __forceinline__ void pqx_cp_commit()
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void pqx_cp_wait()
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+#endif
+}
+#endif
 
 #endif

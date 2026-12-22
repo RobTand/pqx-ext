@@ -1,22 +1,36 @@
 # pqx-ext
 
-`pqx_ext` 0.2.0 is a standalone CUDA and ROCm native extension with EXL3 and
-PQX inference kernels. It has no build or runtime dependency on `exllamav3`.
-The kernels it adapts from `exllamav3` are compiled from the copies in `csrc/`.
+`pqx_ext` 0.3.0.dev0 is the standalone CUDA and ROCm native extension of PQX v1.0.
+It has the serving kernels of UTQ1 (`utq1_cubic`, a cubic trellis codec with 14 rates
+from 1 to 8 bits), the kernels of native FP8 E4M3 weights, and the UTQ1 encoder.
+It also has the `mul1_ring` and n-gram sidecar kernels of PQX checkpoints and the
+kernels of the legacy trellis formats. At run time it needs only PyTorch.
 
 ## Modules
 
+### PQX v1.0
+
 | Module | Contents |
 |---|---|
-| `pqx_ext._C` | Dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, fused BF16 decode helpers, `mul1_ring` and n-gram, uniform-K MoE (on ROCm also `rdna_moe`) |
-| `pqx_ext._optionb` | `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2`: mixed-K MoE decode |
-| `pqx_ext._ext_rates` | `ExtRatesPlan` and `is_serving_k2`: extended half rates (`gemv`, `mma`, `reconstruct`) |
+| `pqx_ext._utq` | UTQ1 serving ABI v1: `UTQ1_ABI_VERSION`, `utq1_target`, `Utq1LinearPlan`, `Utq1MoePlan`. A prefill activation can be BF16, FP8 E4M3, INT8, NVFP4 or IU4 |
+| `pqx_ext._native_fp` | Native FP8 E4M3 weights with channel or 128 x 128 block scales, used through `pqx_ext.native_fp`: `native_fp_linear`, `native_fp_dequant`, `NativeFpMoePlan`, `native_fp_capabilities`. It has no FP4 weight format |
+| `pqx_ext._utq_encode` | UTQ1 encoder, imported only through `pqx_ext.encode` (vLLM does not load it). CUDA: `sm_120` and `sm_121a` only; other CUDA devices are refused |
 
-`import pqx_ext` re-exports the public names of the three modules. It also
+### Ring sidecars and legacy trellis formats
+
+| Module | Contents |
+|---|---|
+| `pqx_ext._C` | The `mul1_ring` and n-gram sidecars of PQX checkpoints, and the fused BF16 helpers. For the legacy trellis formats: dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, uniform-K MoE (on ROCm also `rdna_moe`) |
+| `pqx_ext._optionb` | Legacy `mul1` mixed-K MoE decode: `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2` |
+| `pqx_ext._ext_rates` | Legacy extended half rates: `ExtRatesPlan` and `is_serving_k2` (`gemv`, `mma`, `reconstruct`) |
+
+`import pqx_ext` re-exports the public names of `_utq`, `native_fp`, `_C`, `_optionb` and `_ext_rates`. It also
 adds `pqx_ext.info()`, which returns the build facts of each module, and
-`pqx_ext.recommend_moe_backend(is_mixed_k)`. That function returns
+`pqx_ext.recommend_moe_backend(is_mixed_k)` for the legacy formats. That function returns
 `"optionb"` for mixed per-expert K. For uniform K, it returns `"stock_coop"`
 on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
+
+Rules of the legacy modules:
 
 - `ExtRatesPlan.mma` is CUDA only. It refuses on HIP.
 - An `ExtRatesPlan` with `max_rows=0`, or with `k2` 3, 5 or 7, is
@@ -60,6 +74,66 @@ on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
   capturing stream.
 - The parameter block is one per device, not one per stream. Do not run
   two `rdna_moe` calls on two streams of one device at the same time.
+
+## UTQ1 (`utq1_cubic`) kernels
+
+The UTQ modules have no file of `csrc/vendor/` in their source closure (`-DPQX_NO_VENDOR`). They serve the 14 rates
+`k2 = 2 * bits` in 2..14 and 16 (1 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
+`sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`). `utq1_target(device)` returns the matched native target
+string or `""`; a plan refuses a device without matching native code.
+
+UTQ1 is a trellis-coded quantizer (Marcellin and Fischer, IEEE Trans. Commun. 38(1), 1990) on a bitshift trellis (Tseng et al.,
+arXiv:2406.11235). The serving kernels compute each codeword from its 16-bit state with one integer hash and one cubic
+polynomial. They read no codebook table.
+
+- Wire: `trellis` I16 `[K/16, N/16, 8*k2]`, `su` `[K]` and `sv` `[N]` (F16 or BF16, one dtype per leaf), `K` and
+  `N` multiples of 16. The 16-bit window of a weight ends at ring bit `((p+1)*k2)//2` (`csrc/trellis_ring.cuh`).
+- Codeword: `h = s * 0x83DCD12D`, `z` the byte sum of `h`, `t = FMA16(0x6400 + z, 0x16EE, 0xC131)`,
+  `C = RN16(t * FMA16(t, t, 1))`. Each kernel decodes in packed FP16 operations (`csrc/utq/utq_codeword.cuh`).
+  The serving module is IEEE FP32: no fast math and no flush to zero (a subnormal product that `sv` restores stays exact).
+- `Utq1LinearPlan(trellises, su, sv, k2, act=[])`: 1 to 4 leaves of one input, each with its own scale dtype.
+  - `run_into(x, out, work, bias=None)`: `M <= 8` rows use mode F32 (`q = RN32(x * su)`, FP32 sums,
+    `y = RN32(acc * sv)`). More rows use mode H16 (a power-of-two row exponent, FP16 operands, m16n8k16 or gfx12
+    WMMA, FP32 sums, one exact rounding to the output). Up to `info()["tile_last_m"]` rows the fused tiles of
+    `csrc/utq/utq_tile.cuh` decode, multiply and store in one launch; more rows decode the weights once into a
+    strip of the workspace. Both modes split K when the grid underfills the device (a stateless
+    two-pass sum into the workspace, then `utq_splitk_reduce` in slice order); `info()` reports the factors
+    (`ksplit_m1/m2/m4/m8`, `mma_ksplit_m16/m64/m512`). The bias is added to the rounded output and rounded again.
+  - `act` gives the prefill activation format of each leaf: `bf16` (A16, the default), `fp8_e4m3`, `int8`, `nvfp4` or `iu4`.
+    The trellis bytes do not change. Calls of more than 256 rows use the format; shorter calls run A16 (fused tiles).
+    Leaves of one low-bit format share one weight pass, one activation pass and one GEMM. An output of an A16 leaf has the
+    same bits as without `act`: a BLAS sum can depend on the operand width, so an A16 pass computes the whole span of adjacent
+    leaves with one `su`, and the low-bit passes then overwrite their columns.
+    `csrc/utq/utq_act.cuh` holds the arithmetic. Native tiles: `sm_121a` (E4M3, INT8 and NVFP4 MMAs) and `gfx1201` (E4M3, INT8
+    and INT4 WMMAs). A device without a tile for a format runs the leaf in A16, never in fewer bits.
+    `activation_formats(rows=-1)` returns the format that each leaf executes in a call of `rows` rows. An unknown name raises.
+    A row with a nonfinite `x * su` gives NaN in the outputs of the low-bit leaves.
+  - `columns_into(x, ids, out, work, bias=None)`: selected output columns (mode F32). An invalid id gives -inf.
+  - `decode_tiles_into(tile_ids, out)`: unscaled FP16 codewords `[G, K, 16]`, bit-exact. An invalid id gives zeros.
+  - `workspace_bytes(rows, selected)`, `resident_tensors()`, `info()`. One checked int64 layout gives the workspace
+    query and the launch; every dimension and product is checked before a launch, and grids split at 65,535 rows.
+- `Utq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit)`: routed experts. A role
+  is `codec=1` (UTQ, rotation 0) or `codec=0` (legacy mul1/rtq1 on the 128-padded shape, rotation 0..3 with Had128),
+  each at k2 2..14 or 16. `run_into(x, ids, weights, out, work)` routes on the device: `M <= 8` rows, and sparse
+  calls of `M * topk <= 4 * E` slots for the `E` local experts, run mode F32 (`utq_moe_gu`, `utq_moe_down`); more
+  rows run mode H16 (`utq_moe_rowexp`, `utq_moe_gu_mma`, `utq_moe_down_mma`;
+  a legacy weight enters the FP16 MMA as `RN16(mul1)`, as in the legacy GEMM). The device table is exactly
+  `48 * E * R + 4 * E` bytes; `g2l` is checked for range and uniqueness at construction.
+- Every `*_into` call takes caller workspace (one written span, disjoint from every buffer, 256 B aligned; operands
+  16 B aligned), allocates nothing, never synchronizes and can be captured in a CUDA graph or HIP graph. The plans
+  are constructed outside capture.
+- `pqx_ext.encode`: `utq_trellis_search(x, gain, k2, codes_out, values_out, work, *, prev=None, cut=0,
+  affine=False, status=None)`, `utq_trellis_search_workspace_bytes(tiles, k2)`, `utq_pack(windows, k2, out, *,
+  status=None)` and `utq_codeword_table(device)`. The search uses FP16 path metrics and one tie-break on CUDA and
+  ROCm, built without fast math and without contraction, so both targets give the same codes. `status` (I32 `[1]`,
+  zeroed by the caller) collects violation bits without a host wait: `0x1` nonfinite `x` or `gain`, `0x2` an FP16
+  overflow on any candidate (as the reference encoder) or an unreachable boundary, `0x4` an invalid `prev` or ring,
+  `0x8` a broken window overlap in `utq_pack`; a failed search tile has NaN values. With `status=None` the call
+  waits for its own status word and raises.
+- Gates: `tools/ptxas_gate.py` (CUDA) and `tools/hip_resource_gate.py` (ROCm, `gfx1201`, `gfx1151` and `gfx1100`: 0 VGPR
+  and SGPR spills, 0 private segment, wave32, no `scratch_*`/`buffer_*` instructions), both against the exact per-module
+  kernel roster of `tools/kernel_rosters.json`. Tests: `tests/utq_oracle.py`, `tests/utq_act_oracle.py` and
+  `tests/test_utq_moe_ws21.py` (GPU), `tests/utq_v9_compare.py` and `tests/utq_ring_host.cpp`.
 
 ## Fused BF16 decode helpers
 
@@ -280,8 +354,8 @@ through `import torch`.
 
 | Variable | Effect |
 |---|---|
-| `PQX_EXT_MODULES` | Comma-separated subset of `C,optionb,ext_rates` (default: all three). A subset is allowed only with `build_ext`. |
-| `TORCH_CUDA_ARCH_LIST` | CUDA targets. The default is `8.0;8.6;8.9;9.0`, plus `10.0;12.0` with nvcc >= 12.8 and `12.1a` with nvcc >= 12.9. |
+| `PQX_EXT_MODULES` | Comma-separated subset of `C,optionb,ext_rates,utq,utq_encode,native_fp` (default: all six). A subset is allowed only with `build_ext`. |
+| `TORCH_CUDA_ARCH_LIST` | CUDA targets. The default is `8.0;8.6;8.9;9.0`, plus `10.0;12.0` with nvcc >= 12.8 and `12.1a` with nvcc >= 12.9. `_utq_encode` takes `12.0` and `12.1a` only. |
 | `PYTORCH_ROCM_ARCH` | ROCm targets (default `gfx1201;gfx1151`). Only wave32 RDNA targets `gfx10xx` to `gfx12xx` are accepted. |
 | `PQX_FORCE_PORTABLE_BITOPS` | `1` (ROCm) uses the exact integer forms in `csrc/pqx_compat.cuh` instead of the AMD builtins. |
 | `OPTB_L2_EVICT_FIRST` | `1` (CUDA) uses `cp.async` with `L2::evict_first` in the Option B stage. |
@@ -319,7 +393,8 @@ wheels only when a dispatch sets `include_arm64`.
 `tools/` is not part of the sdist or the wheel. `tools/audit_repo.py` checks
 the manifest, the sources, the license files, the sdist and the wheels.
 `tools/ptxas_gate.py` refuses a CUDA module with register spills, stack
-frames or local memory instructions. `tools/test_csrc_guards.py` compiles
+frames, local memory instructions or an entry set other than its exact roster
+in `tools/kernel_rosters.json`. `tools/test_csrc_guards.py` compiles
 slices of `csrc/`, all of `csrc/pqx_bf16_fused.cuh`, `csrc/pqx_gemv_bf16_epilogue.cuh` and
 `csrc/pqx_moe_bf16_swiglu.cuh` (with `tools/test_moe_bf16_swiglu.cpp`) with `g++` and tests
 the guards and the host forms of the math. `tools/test_pqx_compat_ref.cpp` tests

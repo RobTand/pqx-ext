@@ -149,9 +149,9 @@ def sdist_egg_info_and_version_never_import_torch():
                                 text=True, env={k: v for k, v in os.environ.items() if k not in ("CUDA_HOME", "ROCM_HOME")})
             assert cp.returncode == 0, (argv, cp.stderr[-1500:])
         (rel,) = S.hip_stage_patches()   # the sdist ships the vendored source unchanged; only ROCm staging rewrites it
-        with tarfile.open(out / "pqx_ext-0.2.0.tar.gz") as tf:
+        with tarfile.open(out / "pqx_ext-0.3.0.dev0.tar.gz") as tf:
             names = [m.name.split("/", 1)[1] for m in tf.getmembers() if m.isfile()]
-            assert tf.extractfile(f"pqx_ext-0.2.0/csrc/{rel.as_posix()}").read() == (ROOT / "csrc" / rel).read_bytes()
+            assert tf.extractfile(f"pqx_ext-0.3.0.dev0/csrc/{rel.as_posix()}").read() == (ROOT / "csrc" / rel).read_bytes()
         csrc = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "csrc").rglob("*") if p.is_file())
         assert sorted(n for n in names if n.startswith("csrc/")) == csrc, "sdist csrc/ differs from the tree"
         assert {"setup.py", "manifest.json", "pqx_ext/__init__.py", "LICENSE"} <= set(names)
@@ -280,9 +280,12 @@ def rocm_extensions_depend_on_headers_and_recompile_includers():
         T = load_setup(tree)
         with env(ROCM_HOME=td, PQX_EXT_COMPRESS=None), fake_torch(hip=True):
             exts = {e.name: e for e in T.extensions(list(T.MODULES))[0]}
-        assert sorted(exts) == ["pqx_ext._C", "pqx_ext._ext_rates", "pqx_ext._optionb"]
+        assert sorted(exts) == ["pqx_ext._C", "pqx_ext._ext_rates", "pqx_ext._native_fp", "pqx_ext._optionb", "pqx_ext._utq", "pqx_ext._utq_encode"]
         for e in exts.values():
-            assert "build/hip_src/" + T.M["rocm_force_include"] in e.depends, e.name
+            if e.name.startswith("pqx_ext._utq") or e.name == "pqx_ext._native_fp":   # zero-vendor modules: no forced include and no vendored header
+                assert not any("/vendor/" in d for d in e.depends), e.name
+            else:
+                assert "build/hip_src/" + T.M["rocm_force_include"] in e.depends, e.name
             assert "setup.py" in e.depends, e.name
             assert "build/hip_src/csrc/pqx_compat.cuh" in e.depends or e.name == "pqx_ext._C", e.name
             assert not (set(e.depends) & set(e.sources)), e.name
@@ -414,8 +417,14 @@ def cuda_extensions_get_prefix_maps():
                 nv = e.extra_compile_args["nvcc"]
                 assert any("-ffile-prefix-map=" in f and "arch" in f for f in nv), (e.name, nv)
                 final = nv + cpp._get_cuda_arch_flags(nv)
-                assert final.count("-gencode=arch=compute_80,code=sm_80") == 1, (e.name, final)
+                assert final.count("-gencode=arch=compute_80,code=sm_80") == (e.name != "pqx_ext._utq_encode"), (e.name, final)
                 assert final.count("-gencode=arch=compute_121a,code=sm_121a") == 1, (e.name, final)
+            # The encoder has only the Blackwell targets of the list, and names them for its refusal of other devices
+            enc = next(e for e in built_a if e.name == "pqx_ext._utq_encode").extra_compile_args
+            assert "-DPQX_UTQ_CUBIN_LIST=sm_121a" in enc["cxx"] and "-DPQX_UTQ_CUBIN_LIST=sm_121a" in enc["nvcc"], enc
+        with env(TORCH_CUDA_ARCH_LIST="8.0;8.9"), fake_torch(hip=False, cuda_home=str(cuda_dir), arch_fn=real_arch_fn):
+            assert refused(S.extensions, ["utq_encode"], need="no UTQ encoder target")
+            assert len(S.extensions(["utq"])[0]) == 1
 
 
 @test
@@ -435,6 +444,19 @@ def rocm_extensions_get_prefix_maps():
         cxx_r, nv_r = exts_r[0].extra_compile_args["cxx"], exts_r[0].extra_compile_args["nvcc"]
         assert any("offload-arch" in f for f in cxx_r) and any("gpu-rdc" in f for f in cxx_r), cxx_r
         assert "--offload-arch=gfx1201" in nv_r and "-fno-gpu-rdc" in nv_r, nv_r
+        # UTQ modules honor PYTORCH_ROCM_ARCH (default gfx1201;gfx1151), filtering out non-WMMA gfx10xx
+        with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH=None), fake_torch(hip=True):
+            exts_d = {e.name: e for e in T.extensions(["utq", "utq_encode"])[0]}
+        for name, ext_obj in exts_d.items():
+            nv_u = ext_obj.extra_compile_args["nvcc"]
+            assert "--offload-arch=gfx1201" in nv_u and "--offload-arch=gfx1151" in nv_u, (name, nv_u)
+        with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1030;gfx1100;gfx1151;gfx1201;gfx1151"), fake_torch(hip=True):
+            exts_f = {e.name: e for e in T.extensions(["C", "utq"])[0]}
+        nv_u = exts_f["pqx_ext._utq"].extra_compile_args["nvcc"]
+        assert [f for f in nv_u if f.startswith("--offload-arch=")] == [
+            "--offload-arch=gfx1100", "--offload-arch=gfx1151", "--offload-arch=gfx1201"], nv_u
+        with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1030"), fake_torch(hip=True):
+            assert refused(T.extensions, ["utq"], need="no UTQ wave32 WMMA target")
 
 
 @test

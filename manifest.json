@@ -3,9 +3,15 @@
  "files": {
   "csrc/bindings.cpp": "da7ab3d8c4c1df6060da7c13e019571b32eb968dfd4cdc3903832363e37cf1a8",
   "csrc/ext_rates/ext_rates_bind.cpp": "7e8e53a52299aada0bb1897a59f871310001d264994584de10adba1b7ff11646",
-  "csrc/ext_rates/ext_rates_dev.cuh": "4265c08cde6ede7aeec6a1df887cd02acd154da200fc3202aa9061c09e54ebb8",
+  "csrc/ext_rates/ext_rates_dev.cuh": "1c9fb8e389c11edbd887579b69466e39cfd9e78da3008dcb548958b39edb57ea",
   "csrc/ext_rates/ext_rates_host.cu": "d4a897ddd38f4089eb457fed3a13874a8e8d1d5b4ec53884e81ad0dc838de729",
   "csrc/ext_rates/ext_rates_plan.h": "4463b4086d56b48c0d420371d6278ef70c753a6a35716b80e6cd00c0d5988356",
+  "csrc/native_fp/native_fp_bind.cpp": "e14549603763b89d054e9088b19735ec3618aaf621473a1a84ad03dbcb808cc0",
+  "csrc/native_fp/native_fp_guards.h": "39835f7971f8166c5a52768f064a313256b73c7bb09fdf09e4a13e2c162ddeff",
+  "csrc/native_fp/native_fp_host.cu": "8656bc23545da71e259c0730c4264288b4f9cdcc10b894535f283673978e2102",
+  "csrc/native_fp/native_fp_kernels.cuh": "c27f208936b1b6c376203ba68b6ad87831491daf7a17fc7a2aba0bc080adf44a",
+  "csrc/native_fp/native_fp_moe.cuh": "c4b0899253b648add002aa540a8580ab36994b44b1757cb12a5ea6b68c6b2739",
+  "csrc/native_fp/native_fp_plan.h": "3c88813897a8cc17a40a0becc21c362ed71b64e02df204953e15d1f77246b8d5",
   "csrc/optionb/optionb_dp4a_dev.cuh": "01af22bf9a5db61093e7cc251bda4eec0ea3a6bfce7d3b7a3305f1c55a9946be",
   "csrc/optionb/optionb_moe_bind.cpp": "450e5447132eda6e56c5c60b9c77751159b61f66a1745881ba1ae20e4de31523",
   "csrc/optionb/optionb_moe_dev.cuh": "f0d0be9f8dc70a409df130c912bb6d2e49a9018485103c4f9ee58b44d2466719",
@@ -20,11 +26,32 @@
   "csrc/pqx_bf16_fused.cu": "4af859cb96af37762eecd9dde365f6bc8bd34ea19eeb38746ba2acba181a3398",
   "csrc/pqx_bf16_fused.cuh": "7b23cf861aa2def8f350fc511b80f887b538f6133e41bee30e3d208a4d158955",
   "csrc/pqx_bf16_math.cuh": "e0ba6c14301960ff7f85c903a3f3ea61db24ecc344283727798854260722045e",
-  "csrc/pqx_compat.cuh": "ef48ae11d93642430b59810ae2b845e6ef434614c11f29a0ec7b76c53ca7de49",
-  "csrc/pqx_gemv_bf16_epilogue.cu": "0dd899a0dd79759d9de21853226675cd4a33c0f34964713a069e58fa840ca09e",
-  "csrc/pqx_gemv_bf16_epilogue.cuh": "bd56dfc1eae63b1867a743c0f7cc691117d3242327616e82bd9cb734048d3c22",
+  "csrc/pqx_compat.cuh": "b261495fe2d66e13f7b28867bf94766f1dba41f19d586d4bf186cd43731b4c28",
+  "csrc/pqx_gemv_bf16_epilogue.cu": "a82b87c6c4ea28f3903445f164e420c1fcf821fc07941819edc4726e722641a3",
+  "csrc/pqx_gemv_bf16_epilogue.cuh": "a0cfaf89a3b6466e00d29b53f744b124ad0949de4d01ad5a1ec360bbd1a3f857",
   "csrc/pqx_moe_bf16_swiglu.cu": "797a3518730818ee18a06cbf56f1785f84991de6c7748cdd8a2ba2cb2742149d",
   "csrc/pqx_moe_bf16_swiglu.cuh": "cf7baac259363331eae10400077bc4d629f0a13ef2a704d3c14e49541689953f",
+  "csrc/trellis_ring.cuh": "22c2bc8ce1f7b5402e0eac9392064775267743882aa3f1e5c2a1c7d289965b14",
+  "csrc/utq/utq_act.cuh": "926b1cd34751cd3f30769cb528ba5a1b22a66608581c3d56088951324052ec32",
+  "csrc/utq/utq_bind.cpp": "6a6e7eec624b67d1070bed7b449158a1b6f87dde7916981c045ee3303ccc5de4",
+  "csrc/utq/utq_codeword.cuh": "d0df6fa87868b31c73a170f5ba898b56b52cff141e0a43597d4ebf377a498621",
+  "csrc/utq/utq_columns.cuh": "a7931a2e0338383621aa00e3c33dcc36ccdc1438fc5940226689736c2f70b6dc",
+  "csrc/utq/utq_gemv.cuh": "74cbc2d4ede75fd1eff5df2b1d738078d6712e70bae62ade1393f914c5ed6710",
+  "csrc/utq/utq_guards.h": "9c4b77c87c5c414d8796ffb9637d0043622bb7f4619e0826397d9c887b3cc336",
+  "csrc/utq/utq_host.cu": "781742edd1388825a33b70fecdb70cc4b896fc2195d12a886fc40433f6c2ff5d",
+  "csrc/utq/utq_leaf.h": "c2328d3667083ff6bf064a1f8b54b1a22f5d04303d3dbefd236b9b60d2510a59",
+  "csrc/utq/utq_mma.cuh": "d09b4241c6a107111b5d99d0cacb7abad19989263c5bc2c41eb18808668741ae",
+  "csrc/utq/utq_moe.cuh": "f8e4c79292a10869655492fdcc3d9b770834d0c9118990388972a714ebcde624",
+  "csrc/utq/utq_params.cuh": "f2a246213ed52d43b3c4da821019a4d9075d44eb55e43c4896c2ef1b3b02951a",
+  "csrc/utq/utq_plan.h": "6aa1c23793b2af86bd4bcbd62bfc06b6d2418d2dc241e117874bd056fcf2bbe4",
+  "csrc/utq/utq_prefill.cuh": "19fa7ebed1550228591f4c2ce2b8dd0bbc7d165ba329ee3dce7283d167bd33b4",
+  "csrc/utq/utq_target.h": "2b4cdcb092b2f812c0a6e126693d182e49c2170a81fd9f1c551eb32de5aed34e",
+  "csrc/utq/utq_tile.cuh": "1ef1fccc3bda601cdddabc56ba7243d24f58416b7e53f340ba11e5d2ade74b4a",
+  "csrc/utq/utq_wmma_layout.h": "f2fec002766b923f0633bfb3bfcbc5106e8b555e62b898c862128dbe04da2cdc",
+  "csrc/utq_encode/utq_encode_bind.cpp": "23a647bde636dba2c2e6b288dd361c871cdb2578f3d552fb530964804b006782",
+  "csrc/utq_encode/utq_encode_host.cu": "17e413b78ab1bb235ea4b4e55c04294d793e589904bbfa1bedc02adfe184d910",
+  "csrc/utq_encode/utq_encode_plan.h": "34eed41cb697ce3a7406a688e5035e6666069a0c556a04ac7b021e2733da8e1e",
+  "csrc/utq_encode/utq_viterbi.cuh": "d3cf3dcd14d436c78325ab91f037cab3592ec91bf24b26507fc4b28360e50479",
   "csrc/vendor/LICENSE": "27a32b6263fcd96c79d3beeecf221c4366780bdf15ad51986f48650bd7369bff",
   "csrc/vendor/exllamav3_ext/arch.cuh": "02de42ead5036b863b088ff5eef1e2bc3ff00ef2a78c47b7e3c032641bb62b58",
   "csrc/vendor/exllamav3_ext/compat.cuh": "dd6038fa6eb8b28df56b184e358e5633421af76eeb40bad4abc522ce6ba54f57",
@@ -377,6 +404,10 @@
    "csrc/ext_rates/ext_rates_bind.cpp",
    "csrc/ext_rates/ext_rates_host.cu"
   ],
+  "native_fp": [
+   "csrc/native_fp/native_fp_bind.cpp",
+   "csrc/native_fp/native_fp_host.cu"
+  ],
   "optionb": [
    "csrc/optionb/optionb_moe_bind.cpp",
    "csrc/optionb/optionb_moe_dp4a_a.cu",
@@ -493,6 +524,14 @@
    "csrc/vendor/exllamav3_ext/rocm/wmma_gemm_inst1.cu",
    "csrc/vendor/exllamav3_ext/rocm/wmma_gemm_inst2.cu",
    "csrc/vendor/exllamav3_ext/rocm/wmma_gemm_inst3.cu"
+  ],
+  "utq": [
+   "csrc/utq/utq_bind.cpp",
+   "csrc/utq/utq_host.cu"
+  ],
+  "utq_encode": [
+   "csrc/utq_encode/utq_encode_bind.cpp",
+   "csrc/utq_encode/utq_encode_host.cu"
   ]
  },
  "stats": {
@@ -521,5 +560,5 @@
   "tag": "v1.7.4",
   "url": "https://github.com/turboderp-org/exllamav3"
  },
- "version": "0.2.0"
+ "version": "0.3.0.dev0"
 }
