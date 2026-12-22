@@ -57,18 +57,6 @@ struct UtqMoeParams
     int staged;                     // every role is UTQ: the decode kernels run the staged decode over 64-column groups
 };
 
-// BODY once per legacy rate (mul1 / rtq1: k2 2..14 and 16), with constexpr int K2 bound
-#define UTQ_K2_SWITCH_LEGACY(k2, ...)                                                                       \
-    switch (k2)                                                                                            \
-    {                                                                                                      \
-        UTQ_K2_CASE(2, __VA_ARGS__) UTQ_K2_CASE(3, __VA_ARGS__) UTQ_K2_CASE(4, __VA_ARGS__)               \
-        UTQ_K2_CASE(5, __VA_ARGS__) UTQ_K2_CASE(6, __VA_ARGS__) UTQ_K2_CASE(7, __VA_ARGS__)               \
-        UTQ_K2_CASE(8, __VA_ARGS__) UTQ_K2_CASE(9, __VA_ARGS__) UTQ_K2_CASE(10, __VA_ARGS__)              \
-        UTQ_K2_CASE(11, __VA_ARGS__) UTQ_K2_CASE(12, __VA_ARGS__) UTQ_K2_CASE(13, __VA_ARGS__)            \
-        UTQ_K2_CASE(14, __VA_ARGS__) UTQ_K2_CASE(16, __VA_ARGS__)                                          \
-        default: break;                                                                                    \
-    }
-
 // The legacy mul1 weight of a state: (1774 (z - 510) - 476) / 2^18, exact in FP32
 __device__ __forceinline__ float utq_mul1_w(uint32_t s)
 {
@@ -284,7 +272,7 @@ __device__ __forceinline__ void utq_moe_role(const UtqMoeParams& p, const UtqMoe
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     float acc[ROWS][2][2] = {};
     if (E.codec) { UTQ_K2_SWITCH(E.k2, (utq_moe_accumulate<K2, true, GU, ROWS>(p, E, slot, g, klog, sm, acc))); }
-    else { UTQ_K2_SWITCH_LEGACY(E.k2, (utq_moe_accumulate<K2, false, GU, ROWS>(p, E, slot, g, klog, sm, acc))); }
+    else { UTQ_K2_SWITCH(E.k2, (utq_moe_accumulate<K2, false, GU, ROWS>(p, E, slot, g, klog, sm, acc))); }
     const int c = lane & 7, t = lane >> 3;
     #pragma unroll
     for (int r = 0; r < ROWS; ++r)
@@ -964,7 +952,7 @@ __device__ __forceinline__ void utq_moe_mma_kloop(const UtqMoeEntry& E, const ui
 __device__ __forceinline__ void utq_moe_mma_role(const UtqMoeEntry& E, const uint16_t* arow, int g, UtqMoeMmaSmem& sm, float (&acc)[2][8])
 {
     if (E.codec) { UTQ_K2_SWITCH(E.k2, (utq_moe_mma_kloop<K2, true>(E, arow, g, sm, acc))); }
-    else { UTQ_K2_SWITCH_LEGACY(E.k2, (utq_moe_mma_kloop<K2, false>(E, arow, g, sm, acc))); }
+    else { UTQ_K2_SWITCH(E.k2, (utq_moe_mma_kloop<K2, false>(E, arow, g, sm, acc))); }
 }
 
 // acc (the lane's FP32 sums) -> the role output RN32(ldexp(FP64(sum) * FP64(sv), e)) of each element, 0 past Np; a

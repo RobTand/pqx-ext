@@ -18,7 +18,7 @@
 int utq_encode_is_hip() { return PQX_HIP; }
 
 constexpr int64_t kUtqEncGrid = int64_t(1) << 20;       // blocks per launch for utq_pack_words (HIP: grid*threads < 2^32)
-constexpr int64_t kUtqEncPersistMax = 256;              // max resident persistent blocks (<= 256 MiB workspace cap)
+constexpr int64_t kUtqEncPersistMax = 256;              // max resident persistent blocks (<= 257 MiB workspace cap)
 
 static cudaStream_t enc_stream(const at::Tensor& t) { return at::cuda::getCurrentCUDAStream(t.device().index()).stream(); }
 
@@ -109,10 +109,10 @@ static int64_t enc_persist_grid_cap(int dev_idx, int64_t k2, const void* fn, siz
 
 int64_t utq_trellis_search_workspace_bytes(int64_t tiles, int64_t k2)
 {
-    TORCH_CHECK(utq_valid_k2(k2), "utq_trellis_search_workspace_bytes: k2 must be in 4..14 or 16");
+    TORCH_CHECK(utq_valid_k2(k2), "utq_trellis_search_workspace_bytes: k2 must be in 2..14 or 16");
     TORCH_CHECK(tiles >= 0 && tiles <= (int64_t(1) << 31) - 1, "utq_trellis_search_workspace_bytes: tiles must be in [0, 2^31)");
     const int64_t blocks = tiles < kUtqEncPersistMax ? tiles : kUtqEncPersistMax;
-    return blocks * 256 * kUtqVitHistStep;
+    return blocks * utq_vit_block_bytes(k2);
 }
 
 void utq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2, const at::Tensor& codes_out,
@@ -120,7 +120,7 @@ void utq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2,
                          int64_t cut, bool affine, const c10::optional<at::Tensor>& status)
 {
     const char* who = "utq_trellis_search";
-    TORCH_CHECK(utq_valid_k2(k2), who, ": k2 must be in 4..14 or 16 (2 to 8 bits; 7.5 is not a rate)");
+    TORCH_CHECK(utq_valid_k2(k2), who, ": k2 must be in 2..14 or 16 (1 to 8 bits; 7.5 is not a rate)");
     TORCH_CHECK(cut == 0 || cut == 32 || cut == 64 || cut == 128 || cut == 256, who, ": cut must be 0, 32, 64, 128 or 256");
     TORCH_CHECK(x.defined() && x.is_cuda() && x.dim() == 2, who, ": x must be a device F32 [T, 256] tensor");
     const c10::Device dev = x.device();
@@ -148,10 +148,10 @@ void utq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2,
     const at::cuda::CUDAGuard guard(dev);
     const at::Tensor word = enc_status(status, who, dev);
     using VitKernel = void (*)(UtqVitParams);
-    const VitKernel kernels[17] = {nullptr, nullptr, nullptr, nullptr, utq_viterbi_k4, utq_viterbi_k5, utq_viterbi_k6,
+    const VitKernel kernels[17] = {nullptr, nullptr, utq_viterbi_k2, utq_viterbi_k3, utq_viterbi_k4, utq_viterbi_k5, utq_viterbi_k6,
                                    utq_viterbi_k7, utq_viterbi_k8, utq_viterbi_k9, utq_viterbi_k10, utq_viterbi_k11,
                                    utq_viterbi_k12, utq_viterbi_k13, utq_viterbi_k14, nullptr, utq_viterbi_k16};
-    const size_t dyn_smems[17] = {0, 0, 0, 0,
+    const size_t dyn_smems[17] = {0, 0, utq_vit_dyn_smem_bytes<2>(), utq_vit_dyn_smem_bytes<3>(),
                                   utq_vit_dyn_smem_bytes<4>(), utq_vit_dyn_smem_bytes<5>(), utq_vit_dyn_smem_bytes<6>(),
                                   utq_vit_dyn_smem_bytes<7>(), utq_vit_dyn_smem_bytes<8>(), utq_vit_dyn_smem_bytes<9>(),
                                   utq_vit_dyn_smem_bytes<10>(), utq_vit_dyn_smem_bytes<11>(), utq_vit_dyn_smem_bytes<12>(),
@@ -174,7 +174,7 @@ void utq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2,
 void utq_pack(const at::Tensor& windows, int64_t k2, const at::Tensor& out, const c10::optional<at::Tensor>& status)
 {
     const char* who = "utq_pack";
-    TORCH_CHECK(utq_valid_k2(k2), who, ": k2 must be in 4..14 or 16");
+    TORCH_CHECK(utq_valid_k2(k2), who, ": k2 must be in 2..14 or 16");
     TORCH_CHECK(windows.defined() && windows.is_cuda() && windows.dim() == 2, who, ": windows must be a device I16 [T, 256] tensor");
     const c10::Device dev = windows.device();
     const int64_t T = windows.size(0);

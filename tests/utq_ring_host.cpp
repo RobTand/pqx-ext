@@ -93,10 +93,11 @@ int main()
 {
     std::mt19937 rng(20261220u);
     long fail = 0, checked = 0;
+    fail += run_rate<2>(rng, checked);  fail += run_rate<3>(rng, checked);
     fail += run_rate<4>(rng, checked);  fail += run_rate<5>(rng, checked);  fail += run_rate<6>(rng, checked);
     fail += run_rate<7>(rng, checked);  fail += run_rate<8>(rng, checked);  fail += run_rate<9>(rng, checked);
     fail += run_rate<10>(rng, checked); fail += run_rate<11>(rng, checked); fail += run_rate<12>(rng, checked);
     fail += run_rate<13>(rng, checked); fail += run_rate<14>(rng, checked); fail += run_rate<16>(rng, checked);
-    std::printf("UTQ_RING_HOST rates=12 windows_checked=%ld fail=%ld\n", checked, fail);
+    std::printf("UTQ_RING_HOST rates=14 windows_checked=%ld fail=%ld\n", checked, fail);
     return fail == 0 ? 0 : 1;
 }

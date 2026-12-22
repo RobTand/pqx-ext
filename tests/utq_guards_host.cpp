@@ -38,6 +38,8 @@ int main()
     UtqLayout l;
     const char* why;
     const UtqSlots s48 = utq_slots_uniform(48, 2);   // 48 SMs, two blocks per SM
+    for (int64_t k2 = -1; k2 <= 18; ++k2)
+        expect((utq_check_shape(shape(64, 64, k2)) == nullptr) == (k2 >= 2 && k2 <= 16 && k2 != 15), "k2 2..14 and 16 are the rates");
     // R1: K = 2,147,483,632, N = 16, k2 = 4 has 2,147,483,632 words: accepted, and every row count has a layout
     const UtqShape big_k = shape(2147483632, 16, 4);
     expect(utq_check_shape(big_k) == nullptr, "K 2147483632 N 16 k2 4 accepted (words fit int32)");

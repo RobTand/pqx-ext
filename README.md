@@ -65,8 +65,8 @@ on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
 
 ## UTQ1 (`utq1_cubic`) kernels
 
-The UTQ modules have no file of `csrc/vendor/` in their source closure (`-DPQX_NO_VENDOR`). They serve the 12 rates
-`k2 = 2 * bits` in 4..14 and 16 (2 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
+The UTQ modules have no file of `csrc/vendor/` in their source closure (`-DPQX_NO_VENDOR`). They serve the 14 rates
+`k2 = 2 * bits` in 2..14 and 16 (1 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
 `sm_120`, `sm_121a`) and ROCm (`gfx1201`). `utq1_target(device)` returns the matched native target string or `""`;
 a plan refuses a device without matching native code.
 
@@ -86,8 +86,8 @@ a plan refuses a device without matching native code.
   - `workspace_bytes(rows, selected)`, `resident_tensors()`, `info()`. One checked int64 layout gives the workspace
     query and the launch; every dimension and product is checked before a launch, and grids split at 65,535 rows.
 - `Utq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit)`: routed experts. A role
-  is `codec=1` (UTQ k2 4..14, 16, rotation 0) or `codec=0` (legacy mul1/rtq1 k2 2..14, 16 on the 128-padded shape,
-  rotation 0..3 with Had128). `run_into(x, ids, weights, out, work)` routes on the device: `M <= 8` rows, and sparse
+  is `codec=1` (UTQ, rotation 0) or `codec=0` (legacy mul1/rtq1 on the 128-padded shape, rotation 0..3 with Had128),
+  each at k2 2..14 or 16. `run_into(x, ids, weights, out, work)` routes on the device: `M <= 8` rows, and sparse
   calls of `M * topk <= 4 * E` slots for the `E` local experts, run mode F32 (`utq_moe_gu`, `utq_moe_down`); more
   rows run mode H16 (`utq_moe_rowexp`, `utq_moe_gu_mma`, `utq_moe_down_mma`;
   a legacy weight enters the FP16 MMA as `RN16(mul1)`, as in the legacy GEMM). The device table is exactly

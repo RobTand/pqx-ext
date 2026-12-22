@@ -25,6 +25,8 @@
  ],
  "utq_encode": [
   "_Z14utq_pack_wordsPKtPjS1_lli",
+  "_Z14utq_viterbi_k212UtqVitParams",
+  "_Z14utq_viterbi_k312UtqVitParams",
   "_Z14utq_viterbi_k412UtqVitParams",
   "_Z14utq_viterbi_k512UtqVitParams",
   "_Z14utq_viterbi_k612UtqVitParams",

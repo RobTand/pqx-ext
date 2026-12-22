@@ -848,8 +848,6 @@ std::map<std::string, int64_t> Utq1LinearPlan::info() const
 }
 
 // ---------------------------------------------------------------- Utq1MoePlan
-// Legacy mul1 / rtq1 rates of the routed plan: k2 2..14 and 16 (1 to 8 bits, with the 1.5 .. 6.5 half rates)
-static bool legacy_k2(int64_t k2) { return k2 >= 2 && k2 <= 16 && k2 != 15; }
 static int64_t ceil_to(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
 
 Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
@@ -902,8 +900,8 @@ Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::ve
         const bool down = role == R_ - 1, utq = codec[i] == 1;
         TORCH_CHECK(codec[i] == 0 || codec[i] == 1, who, ": codec must be 1 (utq1) or 0 (legacy mul1 / rtq1)");
         staged_ = staged_ && utq;
-        TORCH_CHECK(utq ? (utq_valid_k2(k2[i]) && rotation[i] == 0) : (legacy_k2(k2[i]) && rotation[i] >= 0 && rotation[i] <= 3), who,
-                    ": entry ", i, ": utq1 needs k2 in 4..14, 16 and rotation 0; legacy needs k2 in 2..14, 16 and rotation 0..3");
+        TORCH_CHECK(utq_valid_k2(k2[i]) && rotation[i] >= 0 && rotation[i] <= (utq ? 0 : 3), who,
+                    ": entry ", i, ": k2 must be in 2..14 or 16, rotation 0 for utq1 and 0..3 for legacy");
         const int64_t K = down ? I : H, N = down ? H : I;
         const int64_t Kp = utq ? K : ceil_to(K, 128), Np = utq ? N : ceil_to(N, 128);
         TORCH_CHECK(!utq || (K % 16 == 0 && N % 16 == 0), who, ": utq1 experts need H and I to be multiples of 16");

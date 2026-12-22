@@ -99,8 +99,8 @@ static inline int utq_target_code(const char* t)
     return kUtqTargetNone;
 }
 
-// k2 = 2 * bits: 4..14 and 16 (2 to 8 bits; 7.5 is not a rate)
-static inline bool utq_valid_k2(int64_t k2) { return k2 >= 4 && k2 <= 16 && k2 != 15; }
+// k2 = 2 * bits: 2..14 and 16 (1 to 8 bits; 7.5 is not a rate), the rates of UTQ and of the legacy codecs
+static inline bool utq_valid_k2(int64_t k2) { return k2 >= 2 && k2 <= 16 && k2 != 15; }
 
 static inline int64_t utq_align(int64_t b) { return (b + kUtqWorkAlign - 1) / kUtqWorkAlign * kUtqWorkAlign; }
 static inline int64_t utq_cdiv(int64_t a, int64_t b) { return (a + b - 1) / b; }
@@ -132,7 +132,7 @@ static inline const char* utq_check_shape(const UtqShape& s)
     int64_t total = 0;
     for (int i = 0; i < s.num_leaves; ++i)
     {
-        if (!utq_valid_k2(s.k2[i])) return "k2 must be in 4..14 or 16 (2 to 8 bits; 7.5 is not a rate)";
+        if (!utq_valid_k2(s.k2[i])) return "k2 must be in 2..14 or 16 (1 to 8 bits; 7.5 is not a rate)";
         if (s.n[i] <= 0 || s.n[i] % 16 != 0 || s.n[i] > kUtqI32Max - 15) return "every N must be a positive multiple of 16";
         if (s.K / 16 > kUtqI32Max / (s.n[i] / 16) / (4 * s.k2[i])) return "a trellis word count must fit int32";
         total += s.n[i];

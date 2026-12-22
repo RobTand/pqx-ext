@@ -4,7 +4,7 @@
 // Kernel F (M3 optimized) of pqx_ext._utq_encode: bit-exact canonical UTQ trellis search.
 // Preserves 100% bit-identical FP16 metric arithmetic, tie-break, cut modes, and ABI Amendment B integrity
 // status bits (0x1 nonfinite, 0x2 exact FP16 cost overflow / unreachable boundary, 0x4 ring/prev overlap, 0x8 pack)
-// on both CUDA sm_121a and ROCm gfx1201, across all 12 frozen rates (k4..k14, k16) and the frozen 14-kernel roster.
+// on both CUDA sm_121a and ROCm gfx1201, across the 14 rates (k2..k14, k16) and the 16-kernel roster.
 //
 // M3 throughput optimizations (all strictly bit-preserving):
 //   1. Middle-bit shared-predecessor thread layout for k4..k10:
@@ -16,7 +16,9 @@
 //   3. Ping-pong metric buffers (m_even, m_odd): cuts __syncthreads() 2x (1 barrier/slot instead of 2) and enables
 //      register-reusing half-passes on k4/k5 odd (<= 8 key regs live -> fits <= 64 regs with 0 spills on sm_121a).
 //      (On ROCm gfx1201 where workgroup LDS <= 64 KiB, k5..k16 fit static ping-pong <= 50 KiB; k4 uses 32 KiB in-place.)
-//   4. Cold exact overflow scan (utq_vit_overflows): __forceinline__ (0 stack frame, exact 14-kernel roster).
+//      k2 and k3 have 2^15 metrics (64 KiB) after an odd slot. sm_121a: k3 ping-pongs in 96 KiB, k2 runs in place in 64 KiB.
+//      gfx1201: both run in place in the full 64 KiB of LDS, so the block's scratch is a 4 KiB slice of the workspace.
+//   4. Cold exact overflow scan (utq_vit_overflows): __forceinline__ (0 stack frame, exact 16-kernel roster).
 //   5. Persistent grid over tiles: gridDim.x <= resident blocks, history indexed by blockIdx.x (<= ~48-64 MiB active
 //      footprint stays hot in L2 / Infinity Cache) while keeping ABI workspace contract 100% monotone and backward-compatible.
 
@@ -60,15 +62,25 @@ __device__ __forceinline__ __half2 utq_bits_to_h2(uint32_t bits)
     return h;
 }
 
-// Whether K2 uses ping-pong metric buffers vs in-place (on HIP, k4 needs 64 KiB + 1.9 KiB > 64 KiB LDS limit).
+// Whether K2 uses ping-pong metric buffers vs in-place (on HIP, k4 needs 64 KiB + 1.9 KiB > 64 KiB LDS limit; on CUDA,
+// k2 needs 128 KiB > the 99 KiB opt-in limit).
 template <int K2>
 constexpr bool utq_use_pingpong()
 {
 #if PQX_HIP
     return K2 >= 5;
 #else
-    return true;
+    return K2 >= 3;
 #endif
+}
+
+// On HIP the metrics of k2 and k3 fill the 64 KiB of LDS: their scratch is a slice of the workspace after the history.
+constexpr bool utq_scratch_in_work(int64_t k2) { return PQX_HIP && k2 <= 3; }
+
+constexpr int64_t kUtqVitHistBytes = 256 * kUtqVitHistStep;
+constexpr int64_t utq_vit_block_bytes(int64_t k2)
+{
+    return kUtqVitHistBytes + (utq_scratch_in_work(k2) ? kUtqVitHistStep : 0);
 }
 
 // How many of the 32 packed half2 codewords stay in registers vs bank-conflict-free dynamic SMEM.
@@ -85,7 +97,7 @@ constexpr int utq_cw_reg_count()
 #endif
 }
 
-// Whether K2 places metric buffers in dynamic shared memory (CUDA k4=64 KiB, k5=48 KiB > 48 KiB static limit).
+// Whether K2 places metric buffers in dynamic shared memory (CUDA k2=64 KiB, k3=96 KiB, k4=64 KiB, k5=48 KiB > 48 KiB static limit).
 template <int K2>
 constexpr bool utq_use_dyn_metric()
 {
@@ -96,25 +108,22 @@ constexpr bool utq_use_dyn_metric()
 #endif
 }
 
+// Bytes of the metrics in dynamic shared memory; the codewords cw[CW_REG..31] of the 1024 threads follow them.
+template <int K2>
+constexpr size_t utq_vit_dyn_metric_bytes()
+{
+    constexpr int A = K2 / 2, B = K2 - A;
+    return utq_use_dyn_metric<K2>() ? sizeof(__half) * ((size_t(1) << (16 - A)) + (utq_use_pingpong<K2>() ? size_t(1) << (16 - B) : 0)) : 0;
+}
+
 template <int K2>
 constexpr size_t utq_vit_dyn_smem_bytes()
 {
-    if constexpr (utq_use_dyn_metric<K2>())
-    {
-        constexpr int A = K2 / 2, B = K2 - A;
-        constexpr size_t na = size_t(1) << (16 - A);
-        constexpr size_t nb = size_t(1) << (16 - B);
-        return (na + nb) * sizeof(__half);
-    }
-    else if constexpr (utq_cw_reg_count<K2>() < 32)
-    {
-        return static_cast<size_t>(32 - utq_cw_reg_count<K2>()) * kUtqVitThreads * sizeof(uint32_t);
-    }
-    return 0;
+    return utq_vit_dyn_metric_bytes<K2>() + size_t(32 - utq_cw_reg_count<K2>()) * kUtqVitThreads * sizeof(uint32_t);
 }
 
 // Exact cold overflow scan of all 65,536 states for one slot (called ONLY when risk[r] == 1).
-// Must be __forceinline__ to preserve 0 stack frames on CUDA and the exact 14-kernel disassembly roster on ROCm.
+// Must be __forceinline__ to preserve 0 stack frames on CUDA and the exact 16-kernel disassembly roster on ROCm.
 // Note: m_even is initialized at step == 0 before calling this, so metric[p] already holds 0/+Inf for starting states.
 template <int IN>
 __device__ __forceinline__ bool utq_vit_overflows(uint32_t g, __half target, __half gain, const __half* metric)
@@ -358,6 +367,79 @@ __device__ __forceinline__ void utq_vit_step_mid(uint32_t t, const uint32_t (&cw
     }
 }
 
+// Step of k2 and k3 (L = 5, 4; 32 codeword registers). A thread owns the destinations e = dbit << (10 + L) | t << L | lo
+// in blocks of 8 contiguous ones, s = cand << (16 - OUT) | e and the predecessors s >> IN. In place on gfx1201 the packed
+// metrics wait in registers until every thread has read the slot. In place on sm_121a (k2) 16 of them would spill, so the
+// slot has two read phases: blocks 0 and 1 of all threads read only what blocks 0 and 2 overwrite, blocks 2 and 3 the rest.
+template <int H, int L, int IN, int OUT, bool PINGPONG>
+__device__ __forceinline__ void utq_vit_step_low(uint32_t t, const uint32_t (&cw_reg)[32], __half target, __half gain,
+                                                 const __half* m_src, __half* m_dst, uint32_t* hist_word, bool record)
+{
+    static_assert(H + L == 6 && L >= 4 && IN <= 2 && OUT <= H && H - OUT <= 1);
+    constexpr int BLOCKS = 1 << (3 - OUT), CANDS = 1 << OUT, SRC = 4 >> IN;     // SRC: words of the 8 >> IN predecessors
+    constexpr bool PHASED = !PQX_HIP && !PINGPONG;
+    static_assert(!PHASED || (L == 5 && IN == 1 && OUT == 1));
+    const __half2 gn = __half2half2(gain), nt = __half2half2(__hneg(target));
+    const auto dst = [&] (int blk) {
+        return reinterpret_cast<uint4*>(m_dst + ((static_cast<uint32_t>(blk >> (L - 3)) << (10 + L)) | (t << L) | ((blk << 3) & ((1 << L) - 1))));
+    };
+    uint4 held[BLOCKS];
+    uint32_t word = 0u;
+    #pragma unroll
+    for (int blk = 0; blk < BLOCKS; ++blk)
+    {
+        const int dbit = blk >> (L - 3), lo = (blk << 3) & ((1 << L) - 1);
+        uint32_t src[CANDS][SRC], v[4];
+        #pragma unroll
+        for (int cand = 0; cand < CANDS; ++cand)
+        {
+            const __half* p = m_src + (((static_cast<uint32_t>((cand << (H - OUT)) | dbit) << (10 + L)) | (t << L) | lo) >> IN);
+            if constexpr (SRC == 2)
+            {
+                const uint2 w = *reinterpret_cast<const uint2*>(p);
+                src[cand][0] = w.x; src[cand][1] = w.y;
+            }
+            else src[cand][0] = *reinterpret_cast<const uint32_t*>(p);
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)                    // the destinations lo + 2j, lo + 2j + 1
+        {
+            uint32_t k0 = 0xFFFFFFFFu, k1 = 0xFFFFFFFFu;
+            #pragma unroll
+            for (int cand = 0; cand < CANDS; ++cand)
+            {
+                const int q = (2 * j) >> IN;
+                const __half2 m = utq_bits_to_h2(src[cand][q >> 1]);
+                utq_eval_pair(cw_reg[(((cand << (H - OUT)) | dbit) << (L - 1)) | (lo >> 1) | j], gn, nt,
+                              (q & 1) ? __high2half2(m) : __low2half2(m), cand, k0, k1);
+            }
+            v[j] = (k0 >> 16) | (k1 & 0xFFFF0000u);
+            word |= ((k0 & (CANDS - 1)) | ((k1 & (CANDS - 1)) << OUT)) << ((8 * blk + 2 * j) * OUT);
+        }
+        held[blk] = make_uint4(v[0], v[1], v[2], v[3]);
+        if constexpr (PINGPONG) *dst(blk) = held[blk];
+        else if (blk == BLOCKS - 1 || (PHASED && blk == 1)) __syncthreads();      // every thread has read what follows
+        if (PHASED && (blk == 1 || blk == 2)) *dst(blk == 1 ? 0 : 2) = held[blk == 1 ? 0 : 2];
+    }
+    if constexpr (PHASED) { *dst(1) = held[1]; *dst(3) = held[3]; }
+    else if constexpr (!PINGPONG)
+    {
+        #pragma unroll
+        for (int blk = 0; blk < BLOCKS; ++blk) *dst(blk) = held[blk];
+    }
+    if (record) *hist_word = word;
+    __syncthreads();
+}
+
+// One slot of the middle-bit layout (L >= 1)
+template <int K2, int H, int L, int IN, int OUT, bool PINGPONG, int CW_REG>
+__device__ __forceinline__ void utq_vit_step(uint32_t t, const uint32_t (&cw_reg)[CW_REG], const uint32_t* cw_sh, __half target,
+                                             __half gain, const __half* m_src, __half* m_dst, uint32_t* hist_word, bool record)
+{
+    if constexpr (K2 <= 3) utq_vit_step_low<H, L, IN, OUT, PINGPONG>(t, cw_reg, target, gain, m_src, m_dst, hist_word, record);
+    else utq_vit_step_mid<H, L, IN, OUT, PINGPONG, CW_REG>(t, cw_reg, cw_sh, target, gain, m_src, m_dst, hist_word, record);
+}
+
 // Fast step for high-rate layout (L == 0, H == 6: k11..k16) with precomputed cw and ping-pong SMEM.
 template <int IN, int OUT, int CW_REG>
 __device__ __forceinline__ void utq_vit_step_hi(uint32_t t, uint32_t g, int lane, const uint32_t (&cw_reg)[CW_REG],
@@ -458,16 +540,16 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
     constexpr bool DYN_METRIC = utq_use_dyn_metric<K2>();
     constexpr int CW_REG = utq_cw_reg_count<K2>();
 
-    extern __shared__ uint32_t dyn_smem[];
+    extern __shared__ __align__(16) uint32_t dyn_smem[];
     __shared__ __half static_metric[DYN_METRIC ? 1 : (PP ? (N_A + N_B) : N_A)];
     __half* const m_even = DYN_METRIC ? reinterpret_cast<__half*>(dyn_smem) : static_metric;
     __half* const m_odd = PP ? (m_even + N_A) : m_even;
-    uint32_t* const cw_sh = (CW_REG < 32) ? dyn_smem : nullptr;
+    uint32_t* const cw_sh = (CW_REG < 32) ? dyn_smem + utq_vit_dyn_metric_bytes<K2>() / sizeof(uint32_t) : nullptr;
 
-    __shared__ __half data[256], gain[256];
-    __shared__ uint32_t red[32];
-    __shared__ uint16_t ring[256];
-    __shared__ uint8_t risk[256];
+    __shared__ __half sh_data[256], sh_gain[256];
+    __shared__ uint32_t sh_red[32];
+    __shared__ uint16_t sh_ring[256];
+    __shared__ uint8_t sh_risk[256];
     __shared__ int sh_pre;
     __shared__ uint32_t sh_bad;
 
@@ -480,35 +562,13 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
     uint32_t cw_reg[CW_REG];
     if constexpr (L >= 1)
     {
-        if constexpr (CW_REG == 32)
+        #pragma unroll
+        for (int c = 0; c < 32; ++c)                   // the pair c = hi << (L - 1) | j: s = hi << (10 + L) | t << L | 2 j
         {
-            constexpr int PAIRS_PER_HI = 1 << (L - 1);
-            #pragma unroll
-            for (int hi = 0; hi < (1 << H); ++hi)
-            {
-                #pragma unroll
-                for (int j = 0; j < PAIRS_PER_HI; ++j)
-                {
-                    const uint32_t s0 = (static_cast<uint32_t>(hi) << (10 + L)) | (t << L) | static_cast<uint32_t>(2 * j);
-                    cw_reg[(hi << (L - 1)) | j] = utq_h2bits(utq_cw2(s0, s0 | 1u));
-                }
-            }
-        }
-        else
-        {
-            static_assert(H == 5 && L == 1 && CW_REG == 16);
-            #pragma unroll
-            for (int hi = 0; hi < 16; ++hi)
-            {
-                const uint32_t s0 = (static_cast<uint32_t>(hi) << 11) | (t << 1);
-                cw_reg[hi] = utq_h2bits(utq_cw2(s0, s0 | 1u));
-            }
-            #pragma unroll
-            for (int hi = 16; hi < 32; ++hi)
-            {
-                const uint32_t s0 = (static_cast<uint32_t>(hi) << 11) | (t << 1);
-                cw_sh[(hi - 16) * kUtqVitThreads + t] = utq_h2bits(utq_cw2(s0, s0 | 1u));
-            }
+            const uint32_t s0 = (static_cast<uint32_t>(c >> (L - 1)) << (10 + L)) | (t << L) | ((2u * c) & ((1u << L) - 1u));
+            const uint32_t cw = utq_h2bits(utq_cw2(s0, s0 | 1u));
+            if (c < CW_REG) cw_reg[c < CW_REG ? c : 0] = cw;
+            else cw_sh[(c - CW_REG) * kUtqVitThreads + t] = cw;
         }
     }
     else
@@ -530,8 +590,17 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
         }
     }
 
-    // Persistent history slice per resident block (stays hot in L2 / Infinity Cache!).
-    uint8_t* const hist = p.hist + static_cast<int64_t>(blockIdx.x) * 256 * kUtqVitHistStep;
+    // This block's slice of the workspace: the history (stays hot in L2 / Infinity Cache), then the scratch when LDS is full
+    uint8_t* const hist = p.hist + static_cast<int64_t>(blockIdx.x) * utq_vit_block_bytes(K2);
+    constexpr bool SW = utq_scratch_in_work(K2);
+    uint8_t* const work = hist + kUtqVitHistBytes;
+    __half* const data = SW ? reinterpret_cast<__half*>(work) : sh_data;
+    __half* const gain = SW ? reinterpret_cast<__half*>(work + 512) : sh_gain;
+    uint16_t* const ring = SW ? reinterpret_cast<uint16_t*>(work + 1024) : sh_ring;
+    uint8_t* const risk = SW ? work + 1536 : sh_risk;
+    uint32_t* const red = SW ? reinterpret_cast<uint32_t*>(work + 1792) : sh_red;
+    uint32_t* const bad_bits = SW ? red + 32 : &sh_bad;
+    int* const last_pre = SW ? reinterpret_cast<int*>(red + 33) : &sh_pre;
 
     for (int64_t b = blockIdx.x; b < p.n_tiles; b += gridDim.x)
     {
@@ -539,7 +608,7 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
         const int16_t* prev = p.prev ? p.prev + tile * 256 : nullptr;
         const auto boundary = [&] (int r) { return static_cast<uint32_t>(static_cast<uint16_t>(prev[r])) & (N_A - 1); };
 
-        if (t == 0u) sh_bad = 0u;
+        if (t == 0u) *bad_bits = 0u;
         __syncthreads();
         if (t < 256u)
         {
@@ -552,7 +621,7 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
             else if (utq_half_nonfinite(__half_as_ushort(data[t]))) b_init |= kUtqEncCost;
             if (prev && !utq_ring_link(static_cast<uint16_t>(prev[t]), static_cast<uint16_t>(prev[(t + 255u) & 255u]), width(static_cast<int>(t))))
                 b_init |= kUtqEncRing;
-            if (b_init) atomicOr(&sh_bad, b_init);
+            if (b_init) atomicOr(bad_bits, b_init);
         }
         __syncthreads();
 
@@ -584,7 +653,7 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
                     if (p.cut)
                     {
                         pre = static_cast<int>(boundary((i + 255) & 255));
-                        if (i > 0 && t == 0u && __half_as_ushort(m_even[pre]) >= kUtqHalfInf) atomicOr(&sh_bad, kUtqEncCost);
+                        if (i > 0 && t == 0u && __half_as_ushort(m_even[pre]) >= kUtqHalfInf) atomicOr(bad_bits, kUtqEncCost);
                     }
                     __syncthreads();
                     const __half zero = __ushort_as_half((unsigned short) 0u);
@@ -598,10 +667,10 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
                 uint8_t* h1 = hist + ((r + 1) & 255) * kUtqVitHistStep;
 
                 if (risk[r] && utq_vit_overflows<A>(g, data[r], gain[r], m_even))
-                    atomicOr(&sh_bad, kUtqEncCost);
+                    atomicOr(bad_bits, kUtqEncCost);
                 if constexpr (L >= 1)
                 {
-                    utq_vit_step_mid<H, L, A, B, PP, CW_REG>(t, cw_reg, cw_sh, data[r], gain[r], m_even, m_odd,
+                    utq_vit_step<K2, H, L, A, B, PP, CW_REG>(t, cw_reg, cw_sh, data[r], gain[r], m_even, m_odd,
                                                              reinterpret_cast<uint32_t*>(h0) + t, rec);
                 }
                 else
@@ -611,10 +680,10 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
                 }
 
                 if (risk[r + 1] && utq_vit_overflows<B>(g, data[r + 1], gain[r + 1], m_odd))
-                    atomicOr(&sh_bad, kUtqEncCost);
+                    atomicOr(bad_bits, kUtqEncCost);
                 if constexpr (L >= 1)
                 {
-                    utq_vit_step_mid<H, L, B, A, PP, CW_REG>(t, cw_reg, cw_sh, data[r + 1], gain[r + 1], m_odd, m_even,
+                    utq_vit_step<K2, H, L, B, A, PP, CW_REG>(t, cw_reg, cw_sh, data[r + 1], gain[r + 1], m_odd, m_even,
                                                              reinterpret_cast<uint32_t*>(h1) + t, rec);
                 }
                 else
@@ -647,7 +716,7 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
                     if (t == 0u)
                     {
                         pre = static_cast<int>(((rank & 31u) << 10) | vv);
-                        if ((bval >> 16) >= kUtqHalfInf) atomicOr(&sh_bad, kUtqEncCost);
+                        if ((bval >> 16) >= kUtqHalfInf) atomicOr(bad_bits, kUtqEncCost);
                     }
                 }
                 __syncthreads();
@@ -655,7 +724,7 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
             if (t == 0u)
             {
                 uint32_t e = static_cast<uint32_t>(pre);
-                if (!roll && __half_as_ushort(m_even[p.cut ? boundary(255) : e]) >= kUtqHalfInf) atomicOr(&sh_bad, kUtqEncCost);
+                if (!roll && __half_as_ushort(m_even[p.cut ? boundary(255) : e]) >= kUtqHalfInf) atomicOr(bad_bits, kUtqEncCost);
                 for (int i = 255; i >= roll; --i)
                 {
                     const int r = (i + roll) & 255;
@@ -664,13 +733,13 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
                     const uint32_t s = e | (utq_vit_cand_fast<L>(hist, r, e, out) << (16 - out));
                     e = s >> in;
                     if (!roll) ring[r] = static_cast<uint16_t>(s);
-                    if (!roll && p.cut && r % p.cut == 0 && e != boundary((r + 255) & 255)) atomicOr(&sh_bad, kUtqEncRing);
+                    if (!roll && p.cut && r % p.cut == 0 && e != boundary((r + 255) & 255)) atomicOr(bad_bits, kUtqEncRing);
                 }
-                if (!roll && !p.cut && e != static_cast<uint32_t>(pre)) atomicOr(&sh_bad, kUtqEncRing);
-                sh_pre = static_cast<int>(e);
+                if (!roll && !p.cut && e != static_cast<uint32_t>(pre)) atomicOr(bad_bits, kUtqEncRing);
+                *last_pre = static_cast<int>(e);
             }
             __syncthreads();
-            pre = sh_pre;
+            pre = *last_pre;
             __syncthreads();
         }
 
@@ -678,11 +747,11 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
         if (t < 256u)
         {
             const uint32_t s = ring[t];
-            if (!utq_ring_link(s, ring[(t + 255u) & 255u], width(static_cast<int>(t)))) atomicOr(&sh_bad, kUtqEncRing);
+            if (!utq_ring_link(s, ring[(t + 255u) & 255u], width(static_cast<int>(t)))) atomicOr(bad_bits, kUtqEncRing);
             v = __low2float(utq_cw2(s, s));
         }
         __syncthreads();
-        const uint32_t bad = sh_bad;
+        const uint32_t bad = *bad_bits;
         if (t < 256u)
         {
             p.codes[tile * 256 + t] = static_cast<int16_t>(ring[t]);
@@ -695,7 +764,7 @@ __device__ __forceinline__ void utq_vit_body(const UtqVitParams& p)
 
 #define UTQ_VITERBI(K2) \
     __global__ __launch_bounds__(kUtqVitThreads, 1) void utq_viterbi_k##K2(UtqVitParams p) { utq_vit_body<K2>(p); }
-UTQ_VITERBI(4) UTQ_VITERBI(5) UTQ_VITERBI(6) UTQ_VITERBI(7) UTQ_VITERBI(8) UTQ_VITERBI(9)
+UTQ_VITERBI(2) UTQ_VITERBI(3) UTQ_VITERBI(4) UTQ_VITERBI(5) UTQ_VITERBI(6) UTQ_VITERBI(7) UTQ_VITERBI(8) UTQ_VITERBI(9)
 UTQ_VITERBI(10) UTQ_VITERBI(11) UTQ_VITERBI(12) UTQ_VITERBI(13) UTQ_VITERBI(14) UTQ_VITERBI(16)
 #undef UTQ_VITERBI
 

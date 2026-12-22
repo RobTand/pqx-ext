@@ -17,7 +17,7 @@ import torch
 
 import pqx_ext
 
-RATES = (2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
+RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
 BOOK_SHA = "d0d291f668ab6bcbb2cabbccd99f262229078c37f5248d646d843372b3b6d01a"
 DEV = torch.device("cuda", 0)
 TESTS = {}
@@ -304,8 +304,8 @@ def v7(ref, fixtures):
     P = pqx_ext.Utq1LinearPlan
     wide = torch.from_numpy(rng.integers(-32768, 32768, (4, 3, 96), dtype=np.int16)).to(DEV)
     cases = {
-        "k2 15": (lambda: P([tr], [su], [sv], [15]), "k2 must be in 4..14 or 16"),
-        "k2 3": (lambda: P([tr], [su], [sv], [3]), "k2 must be in 4..14 or 16"),
+        "k2 15": (lambda: P([tr], [su], [sv], [15]), "k2 must be in 2..14 or 16"),
+        "k2 1": (lambda: P([tr], [su], [sv], [1]), "k2 must be in 2..14 or 16"),
         "trellis shape vs k2": (lambda: P([tr], [su], [sv], [7]), "trellis dim 2 is 48, want 56"),
         "N not 16-aligned": (lambda: P([tr], [su], [sv[:40].clone()], [6]), "every N must be a positive multiple of 16"),
         "su and sv dtypes differ within a leaf": (lambda: P([tr], [su], [sv.to(torch.bfloat16)], [6]), "sv has dtype"),
@@ -544,6 +544,7 @@ def v3(ref, fixtures):
         # per-leaf scale dtype (R1 P1-2): mixed F16 / BF16 leaves, and equal su bits in two dtypes (two su rows)
         (2048, [512, 256, 128], [6, 9, 12], [0, 1, 0], [torch.float16, torch.bfloat16, torch.float16]),
         (1024, [256, 256], [8, 8], [0, 0], [torch.bfloat16, torch.float16]),
+        (2048, [512], [2], False, None), (5120, [48], [3], False, None), (2560, [1024], [3], False, None), (1024, [256, 128, 64], [2, 3, 6], False, None),
     ]
     combos = [("f16", torch.float16, "f16"), ("bf16", torch.bfloat16, "bf16"), ("f16", torch.bfloat16, "f32"),
               ("bf16", torch.float16, "f32")]
@@ -583,7 +584,10 @@ def v4(ref, fixtures):
             (64, (2048, [1792, 1792], [5, 7]), ("f16", torch.float16, "f32")), (128, (1024, [256, 64], [14, 9]), ("bf16", torch.bfloat16, "bf16")),
             (33, (1024, [64, 64, 128, 32], [4, 6, 8, 16], [0, 0, 2, 3]), ("bf16", torch.float16, "bf16")),
             (512, (2048, [512], [10]), ("f16", torch.float16, "f16")), (2048, (1024, [128], [13]), ("bf16", torch.bfloat16, "f32")),
-            (65, (2048, [256, 256], [6, 11], [0, 0]), ("bf16", [torch.bfloat16, torch.float16], "f32"))]:
+            (65, (2048, [256, 256], [6, 11], [0, 0]), ("bf16", [torch.bfloat16, torch.float16], "f32")),
+            (9, (2048, [512], [2]), ("f16", torch.float16, "f16")), (16, (5120, [48], [3]), ("bf16", torch.bfloat16, "bf16")),
+            (64, (2048, [1792, 256], [2, 3]), ("bf16", torch.float16, "f32")), (128, (1024, [256], [3]), ("f16", torch.bfloat16, "f32")),
+            (512, (2048, [512], [2]), ("bf16", torch.bfloat16, "bf16"))]:
         lin = Linear(ref, rng, K, ns, k2s, sdt, share[0] if share else False)
         x = rand_x(rng, M, K, xdt)
         x[M // 2] *= 2.0 ** -12                                          # rows of different A: a per-row exponent each
@@ -1204,6 +1208,8 @@ def v6m(ref, fixtures):
         ("decode topk=8", dict(E=8, Eg=8, H=512, I=256, topk=8, act="silu", limit=10.0, codecs=[1], rots=[0], k2s=[5, 11, 16]), (1, 8), "bf16", {}),
         ("clamp boundary L=0.5", dict(E=4, Eg=4, H=256, I=256, topk=2, act="silu", limit=0.5, codecs=[1, 0, 1], rots=[0, 1, 0], k2s=[8, 6, 10]), (4, 12), "bf16", {"x_scale": 4.0}),
         ("cancellation (wide x range)", dict(E=4, Eg=6, H=256, I=256, topk=2, act="silu", limit=0.0, codecs=[1], rots=[0], k2s=[9]), (3, 20), "f16", {"x_scale": 2.0 ** -6}),
+        ("1 and 1.5 bits", dict(E=6, Eg=9, H=512, I=256, topk=4, act="silu", limit=10.0, codecs=[1], rots=[0], k2s=[2, 3, 4, 3, 2]), (1, 5, 40), "bf16", {}),
+        ("1 and 1.5 bits beside mul1", dict(E=4, Eg=6, H=256, I=384, topk=2, act="silu", limit=0.0, codecs=[1, 0], rots=[0, 3], k2s=[2, 3, 3, 2]), (3, 33), "f16", {}),
     ]
     for name, kw, Ms, xdt, extra in specs:
         case = MoeCase(ref, rng, **kw)
@@ -1233,7 +1239,7 @@ def v6m(ref, fixtures):
     table2 = MoeCase(ref, rng, E=3, Eg=5, H=128, I=128, topk=1, act="relu2_no_mul", limit=0.0, codecs=[1], rots=[0], k2s=[6]).exact_table_bytes()
     bad = {"rotation on utq1": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [1] * 3,
                                                               torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 1, "silu", 0.0),
-                                  "utq1 needs k2 in 4..14, 16 and rotation 0"),
+                                  "rotation 0 for utq1"),
            "limit with relu2": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 2 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 2, [8] * 2, [0] * 2,
                                                              torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 1, "relu2_no_mul", 1.0), "limit must be 0"),
            "topk 33": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
@@ -1253,7 +1259,7 @@ def v6l(ref, fixtures):
     H16 operand), and the layer passes the per-intermediate bounds in modes F32 (M = 4) and H16 (M = 12)."""
     rng = np.random.default_rng(66)
     rows, ok = {}, True
-    for k2 in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16):
+    for k2 in (int(2 * k) for k in RATES):
         case = MoeCase(ref, rng, E=2, Eg=3, H=256, I=256, topk=2, act="silu", limit=0.0, codecs=[0, 1, 0], rots=[3, 0, 2], k2s=[k2, 8, k2])
         dec = all(np.array_equal(legacy_decoder(r.tr, k2).view(np.uint16), r.W().astype(np.float16).view(np.uint16))
                   for r in case.roles if not r.codec)
@@ -1404,7 +1410,7 @@ def v9(ref, fixtures):
         ok = ok and fixt and vals_ok and st == 0 and pack_ok and trip and rand_ok
     res["rates"] = rows
     tb = {}                                                            # (d) tail-biting refinement
-    for k2, cut in ((4, 32), (9, 64), (13, 128), (16, 256)):
+    for k2, cut in ((2, 32), (2, 256), (3, 32), (3, 128), (4, 32), (9, 64), (13, 128), (16, 256)):
         x, gain = v9_inputs(64, k2, 77)
         c0, _ = encode(x, gain, k2)
         gz = gain.copy()
@@ -1416,12 +1422,12 @@ def v9(ref, fixtures):
     res["tail_biting"] = tb
     one = lambda: (torch.zeros(1, 256, device=DEV), torch.ones(1, 256, dtype=torch.float16, device=DEV), torch.empty(1, 256, dtype=torch.int16, device=DEV),
                    torch.empty(1, 256, device=DEV))
-    E2 = {"k2 15": (lambda: encode(*v9_inputs(1, 4, 1), 15), "k2 must be in 4..14 or 16"),
+    E2 = {"k2 15": (lambda: encode(*v9_inputs(1, 4, 1), 15), "k2 must be in 2..14 or 16"),
           "cut 48": (lambda: encode(*v9_inputs(1, 8, 1), 8, prev=np.zeros((1, 256), np.uint16), cut=48), "cut must be 0, 32, 64, 128 or 256"),
           "cut without prev": (lambda: E.utq_trellis_search(*one()[:2], 8, *one()[2:], torch.empty(1 << 20, dtype=torch.uint8, device=DEV), cut=32),
                                "prev is required with cut > 0"),
-          "work too small": (lambda: E.utq_trellis_search(*one()[:2], 8, *one()[2:], torch.empty(1000, dtype=torch.uint8, device=DEV)),
-                             "the search needs"),
+          **{f"k2={k} work too small": (lambda k=k: E.utq_trellis_search(*one()[:2], k, *one()[2:], torch.empty(
+              E.utq_trellis_search_workspace_bytes(1, k) - 256, dtype=torch.uint8, device=DEV)), "the search needs") for k in (2, 3, 8)},
           "codeword table: device 99": (lambda: E.utq_codeword_table(99), "is not one of the"),
           "codeword table: device -1": (lambda: E.utq_codeword_table(-1), "is not one of the")}
     res["refusals"] = {k: refused(fn, m) for k, (fn, m) in E2.items()}
@@ -1449,7 +1455,7 @@ def v9s(ref, fixtures):
                                                                    prev=ones, cut=32), "encoder integrity status")
     # 0x2 = the reference decision: one slot near the FP16 limit (255: 155 of 65,536 candidates overflow, off the path)
     agree = {}
-    for k2 in (4, 9, 16):
+    for k2 in (2, 3, 4, 9, 16):
         for v0 in (250.0, 254.0, 255.0, 256.0, 300.0):
             x = np.zeros((1, 256), np.float32)
             x[0, 100] = v0
@@ -1472,16 +1478,17 @@ def v9s(ref, fixtures):
         res[f"{name}: 0x{bit}, tile 1 NaN only"] = bool(st & bit) and failed_tiles(v) == [False, True, False] and \
             bool(np.array_equal(v[0], allbook[c[0]].astype(np.float32)))
     # an inconsistent prev ring (0x4); a consistent prev of other codes does not fail
-    x, gain = v9_inputs(2, 6, 9)
-    prev = np.random.default_rng(3).integers(0, 65536, (2, 256)).astype(np.uint16)
-    c, v, st = encode(x, gain, 6, prev=prev, cut=64, status=True)
-    res["random prev: 0x4"] = bool(st & 4) and failed_tiles(v) == [True, True]
-    c0, _ = encode(x, gain, 6)
-    c, v, st = encode(-x, gain, 6, prev=c0, cut=64, status=True)
-    res["valid prev: status 0"] = st == 0 and ring_ok(c, 6)
+    for k2 in (2, 3, 6):
+        x, gain = v9_inputs(2, k2, 9)
+        prev = np.random.default_rng(3).integers(0, 65536, (2, 256)).astype(np.uint16)
+        c, v, st = encode(x, gain, k2, prev=prev, cut=64, status=True)
+        res[f"k2={k2} random prev: 0x4"] = bool(st & 4) and failed_tiles(v) == [True, True]
+        c0, _ = encode(x, gain, k2)
+        c, v, st = encode(-x, gain, k2, prev=c0, cut=64, status=True)
+        res[f"k2={k2} valid prev: status 0"] = st == 0 and ring_ok(c, k2)
     # finite ties: gain 0 (every score equal) and x 0 (equal codewords tie); the reference at cut 0, a valid ring at all cuts
     ties = {}
-    for k2 in (4, 7, 12, 16):
+    for k2 in (2, 3, 4, 7, 12, 16):
         for name, (x, gain) in {"gain 0": (v9_inputs(2, k2, 11)[0], np.zeros((2, 256), np.float16)),
                                 "x 0": (np.zeros((2, 256), np.float32), v9_inputs(2, k2, 12)[1])}.items():
             c, v, st = encode(x, gain, k2, status=True)
@@ -1495,10 +1502,11 @@ def v9s(ref, fixtures):
             ties[f"k2={k2} {name}"] = bool(okc)
     res["ties: reference at cut 0, valid rings at cuts 32..256"] = ties
     # the packer: inconsistent windows (0x8), and the raise without status
-    bad = encode(*v9_inputs(2, 10, 13), 10)[0].copy()
-    bad[1, 0] ^= 0x8000                                                # slot 0 disagrees with slot 255 (the seam)
-    _, pst = pack(bad, 10, status=True)
-    res["pack: broken seam 0x8"] = pst == 8
+    for k2 in (2, 3, 10):
+        bad = encode(*v9_inputs(2, k2, 13), k2)[0].copy()
+        bad[1, 0] ^= 0x8000                                            # slot 0 disagrees with slot 255 (the seam)
+        _, pst = pack(bad, k2, status=True)
+        res[f"k2={k2} pack: broken seam 0x8"] = pst == 8
     res["pack: status=None raises"] = refused(lambda: pack(bad, 10), "encoder integrity status")
     # status modes: no synchronization with a status tensor, one (and the raise path) without
     x, gain = v9_inputs(2, 8, 21)
@@ -1593,7 +1601,7 @@ def v9x(ref, fixtures, out_dir=None):
     path = Path(V9X_DIR or ".") / f"v9_codes_{target}.npz"
     np.savez_compressed(path, **arrays)
     return {"file": str(path), "target": target, "inputs_sha256": digests,
-            "codes_sha256": {k: hashlib.sha256(v.tobytes()).hexdigest() for k, v in arrays.items()}, "pass": bool(ok and len(arrays) == 24)}
+            "codes_sha256": {k: hashlib.sha256(v.tobytes()).hexdigest() for k, v in arrays.items()}, "pass": bool(ok and len(arrays) == 2 * len(RATES))}
 
 
 @test("V9b")

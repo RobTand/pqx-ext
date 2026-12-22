@@ -66,7 +66,8 @@ __device__ __forceinline__ void utq_lane_cw(const uint32_t* tile, int lane, __ha
 #define UTQ_K2_SWITCH(k2, ...)                                                                              \
     switch (k2)                                                                                            \
     {                                                                                                      \
-        UTQ_K2_CASE(4, __VA_ARGS__) UTQ_K2_CASE(5, __VA_ARGS__) UTQ_K2_CASE(6, __VA_ARGS__)               \
+        UTQ_K2_CASE(2, __VA_ARGS__) UTQ_K2_CASE(3, __VA_ARGS__) UTQ_K2_CASE(4, __VA_ARGS__)               \
+        UTQ_K2_CASE(5, __VA_ARGS__) UTQ_K2_CASE(6, __VA_ARGS__)                                            \
         UTQ_K2_CASE(7, __VA_ARGS__) UTQ_K2_CASE(8, __VA_ARGS__) UTQ_K2_CASE(9, __VA_ARGS__)               \
         UTQ_K2_CASE(10, __VA_ARGS__) UTQ_K2_CASE(11, __VA_ARGS__) UTQ_K2_CASE(12, __VA_ARGS__)            \
         UTQ_K2_CASE(13, __VA_ARGS__) UTQ_K2_CASE(14, __VA_ARGS__) UTQ_K2_CASE(16, __VA_ARGS__)            \
