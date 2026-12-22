@@ -131,7 +131,7 @@ __device__ __forceinline__ float nfp_moe_warp_dot_one(const NativeFpExpertEntry&
         } else {
             for (int64_t k = lane; k < k_dim; k += 32) {
                 if (blk_s_row) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
-                acc += (nfp_e4m3fn_to_f32(w_row[k]) * sc) * (nfp_load_f16_or_bf16(x_row, k, x_is_bf16) * lo);
+                acc += ((nfp_e4m3fn_to_f32(w_row[k]) * sc) * nfp_load_f16_or_bf16(x_row, k, x_is_bf16)) * lo;
             }
         }
     } else {
@@ -167,7 +167,7 @@ __device__ __forceinline__ float nfp_moe_warp_dot_one_f32(const NativeFpExpertEn
         } else {
             for (int64_t k = lane; k < k_dim; k += 32) {
                 if (blk_s_row) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
-                acc += (nfp_e4m3fn_to_f32(w_row[k]) * sc) * (x_row[k] * lo);
+                acc += ((nfp_e4m3fn_to_f32(w_row[k]) * sc) * x_row[k]) * lo;
             }
         }
     } else {

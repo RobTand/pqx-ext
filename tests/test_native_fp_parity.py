@@ -209,6 +209,17 @@ def test_linear_decode_gemv(device: torch.device) -> None:
                     x_o[:, 0] = 2.0 ** x_e
                     got_o = native_fp_linear(x_o, w_o.to(torch.float8_e4m3fn), s_o, fmt, backend="gemv")
                     assert (got_o.float() == want).all(), f"{fmt} k={k} m={m} scale 2^{s_e}: {got_o[0, 0].item()} != {want}"
+    # PR #21 P3-1: a zero weight stays zero when scale >= 2^100 and |x| >= 2^64 (vector path, scalar path, both formats)
+    for fmt in ("fp8_e4m3_channel", "fp8_e4m3_block"):
+        for k in (32, 33):
+            w_z = torch.zeros((16, k), device=device)
+            w_z[:, 1] = 1.0
+            s_z = torch.full((16, 1) if fmt == "fp8_e4m3_channel" else (1, 1), 2.0 ** 100, dtype=torch.float32, device=device)
+            for m in (1, 8):
+                x_z = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+                x_z[:, 0], x_z[:, 1] = 2.0 ** 65, 2.0 ** -90
+                got_z = native_fp_linear(x_z, w_z.to(torch.float8_e4m3fn), s_z, fmt, backend="gemv")
+                assert (got_z.float() == 1024.0).all(), f"zero weight {fmt} k={k} m={m}: {got_z[0, 0].item()} != 1024"
     print("[PASS] decode GEMV (M=1,2,4,8, split-K, bias, non-aligned, exponent-safe in both directions, both formats)")
 
 
@@ -256,6 +267,36 @@ def test_linear_prefill_streaming_and_hw(device: torch.device, caps: dict) -> No
                     f"HW FP8 quantized-oracle M={m} {dt}: rel_l2={err_q:.5f} > {tol_q}"
                 )
         print(f"[PASS] native HW FP8 tensor-core prefill on {caps['arch']} (ABI <= 0.035 + quantized-act oracle)")
+
+
+def test_hw_fp8_nonfinite_rows(device: torch.device, caps: dict) -> None:
+    """PR #21 P1-1: a row with an Inf or NaN activation gives only nonfinite outputs; the other rows keep their bits."""
+    if not caps["has_hw_fp8"]:
+        return
+    gen = torch.Generator().manual_seed(707)
+    bad = {0: float("inf"), 13: float("-inf"), 31: float("nan")}
+    keep = [r for r in range(32) if r not in bad]
+    for n, k in ((16, 16), (128, 256), (1024, 1024)):
+        for dt in (torch.bfloat16, torch.float16):
+            if k == 16:  # the exact trigger of the review: each weight, scale and finite activation is 1.0
+                w = torch.ones((n, k), device=device).to(torch.float8_e4m3fn)
+                s = torch.ones((n, 1), device=device)
+                x = torch.ones((32, k), dtype=dt, device=device)
+            else:
+                w, s = make_synthetic_weight("fp8_e4m3_channel", n, k, device, gen)
+                x = torch.randn((32, k), generator=gen).to(dt).to(device)
+            x_bad = x.clone()
+            for r, v in bad.items():
+                x_bad[r, 5 * r % k] = v
+            for bias in (None, torch.ones((n,), device=device)):
+                (ref, _), (got, be) = (native_fp_linear_with_backend(t, w, s, "fp8_e4m3_channel", bias=bias, backend="hw_fp8")
+                                       for t in (x, x_bad))
+                tag = f"HW FP8 nonfinite rows ({n},{k}) {dt} bias={bias is not None}"
+                assert be == "hw_fp8", tag
+                finite = [r for r in bad if torch.isfinite(got[r]).any()]
+                assert not finite, f"{tag}: finite outputs in rows {finite}, row 0 = {got[0, 0].item()}"
+                assert torch.isfinite(ref).all() and torch.equal(raw_bits(got[keep]), raw_bits(ref[keep])), f"{tag}: a finite row changed"
+    print("[PASS] native HW FP8 +Inf, -Inf and NaN rows (nonfinite outputs, all other rows bit-identical)")
 
 
 def moe_reference_f64(
@@ -409,6 +450,21 @@ def test_moe_homogeneous_heterogeneous_hybrid(device: torch.device) -> None:
     plan_odd.run_into(x_odd, ids_odd, wts_odd, out_odd, ws_odd, backend="decode")
     ref_odd = moe_reference_f64(x_odd, gu_o, gus_o, dn_o, dns_o, ["fp8_e4m3_channel"] * 3, ids_odd, wts_odd, "silu", 0.0)
     assert rel_l2_error(out_odd, ref_odd) < 2.0e-2, "P1-04 unaligned stacked FP8 MoE failed"
+
+    # PR #21 P3-1: zero weights stay zero in the gate (x = 2^65) and in the down projection (activation 2^80), scales of 2^100
+    for d in (32, 33):
+        w_z = torch.zeros((d, d), device=device)
+        w_z[:, 1] = 1.0
+        w_z, s_dn = w_z.to(torch.float8_e4m3fn), torch.full((d, 1), 2.0 ** 100, device=device)
+        s_gu = s_dn.clone()
+        s_gu[1:] = 2.0 ** 15
+        plan_z = NativeFpMoePlan([w_z], [s_gu], [w_z], [s_dn], expert_formats=["fp8_e4m3_channel"], activation="relu2")
+        x_z = torch.zeros((2, d), dtype=torch.bfloat16, device=device)
+        x_z[:, 0], x_z[:, 1] = 2.0 ** 65, 2.0 ** -60
+        out_z = torch.empty_like(x_z)
+        ws_z = torch.empty((max(plan_z.workspace_bytes(2, 1, 2), 512),), dtype=torch.uint8, device=device)
+        plan_z.run_into(x_z, torch.zeros((2, 1), dtype=torch.int32, device=device), torch.ones((2, 1), device=device), out_z, ws_z, backend="decode")
+        assert (out_z.float() == 1024.0).all(), f"zero weight MoE d={d}: {out_z[0, 0].item()} != 1024"
 
     # P0-11 regression: FP16 relu2 MoE underflow (gate=2^-13 -> relu2=2^-26 -> down*2^14 = 2^-12)
     h_u, i_u = 64, 64
@@ -736,6 +792,7 @@ def main() -> int:
     test_dequant_parity(device)
     test_linear_decode_gemv(device)
     test_linear_prefill_streaming_and_hw(device, caps)
+    test_hw_fp8_nonfinite_rows(device, caps)
     test_moe_homogeneous_heterogeneous_hybrid(device)
     test_cuda_graph_capture(device)
     test_negative_guards(device)

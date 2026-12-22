@@ -289,15 +289,15 @@ __device__ __forceinline__ void nfp_gemv_8bit_impl(const NfpGemvParams& p)
         for (int64_t k = k_beg + lane; k < k_end; k += 32) {
             if (FMT == kNfpFmtFp8Block) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
             const float wv = nfp_e4m3fn_to_f32(w_row[k]) * sc;
-            a0 += wv * (nfp_load_f16_or_bf16(x_base + 0 * p.k, k, p.x_is_bf16) * lo);
+            a0 += (wv * nfp_load_f16_or_bf16(x_base + 0 * p.k, k, p.x_is_bf16)) * lo;
             if (MULTI_ROW) {
-                if (p.m > 1) a1 += wv * (nfp_load_f16_or_bf16(x_base + 1 * p.k, k, p.x_is_bf16) * lo);
-                if (p.m > 2) a2 += wv * (nfp_load_f16_or_bf16(x_base + 2 * p.k, k, p.x_is_bf16) * lo);
-                if (p.m > 3) a3 += wv * (nfp_load_f16_or_bf16(x_base + 3 * p.k, k, p.x_is_bf16) * lo);
-                if (p.m > 4) a4 += wv * (nfp_load_f16_or_bf16(x_base + 4 * p.k, k, p.x_is_bf16) * lo);
-                if (p.m > 5) a5 += wv * (nfp_load_f16_or_bf16(x_base + 5 * p.k, k, p.x_is_bf16) * lo);
-                if (p.m > 6) a6 += wv * (nfp_load_f16_or_bf16(x_base + 6 * p.k, k, p.x_is_bf16) * lo);
-                if (p.m > 7) a7 += wv * (nfp_load_f16_or_bf16(x_base + 7 * p.k, k, p.x_is_bf16) * lo);
+                if (p.m > 1) a1 += (wv * nfp_load_f16_or_bf16(x_base + 1 * p.k, k, p.x_is_bf16)) * lo;
+                if (p.m > 2) a2 += (wv * nfp_load_f16_or_bf16(x_base + 2 * p.k, k, p.x_is_bf16)) * lo;
+                if (p.m > 3) a3 += (wv * nfp_load_f16_or_bf16(x_base + 3 * p.k, k, p.x_is_bf16)) * lo;
+                if (p.m > 4) a4 += (wv * nfp_load_f16_or_bf16(x_base + 4 * p.k, k, p.x_is_bf16)) * lo;
+                if (p.m > 5) a5 += (wv * nfp_load_f16_or_bf16(x_base + 5 * p.k, k, p.x_is_bf16)) * lo;
+                if (p.m > 6) a6 += (wv * nfp_load_f16_or_bf16(x_base + 6 * p.k, k, p.x_is_bf16)) * lo;
+                if (p.m > 7) a7 += (wv * nfp_load_f16_or_bf16(x_base + 7 * p.k, k, p.x_is_bf16)) * lo;
             }
         }
     }
@@ -395,8 +395,8 @@ __global__ void nfp_quant_act_fp8_rowwise(NfpActQuantParams p)
         if (m_all > 0.0f && isfinite(m_all)) {
             sc = m_all / 448.0f;
             if (!(sc > 0.0f)) sc = nfp_bits_to_f32(0x00000001u); // smallest positive FP32 subnormal (2^-149)
-        } else {
-            sc = 1.0f;
+        } else if (m_all > 0.0f) {
+            sc = nfp_bits_to_f32(0x7FC00000u); // Inf row: the encoder saturates Inf to 448, so a NaN scale makes each code of the row NaN
         }
         static_cast<float*>(p.scale_out)[row] = sc;
     }
