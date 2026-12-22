@@ -124,10 +124,12 @@ jobs:
           shopt -s nullglob
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
           : > /out/gated_so.sha256
+          ENC_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.utq_encode_cuda_arches(os.environ["ARCH_LIST"])))')
           for m in optionb ext_rates utq utq_encode native_fp; do       # the exact rosters of tools/kernel_rosters.json
             so=$(one build/lib*/pqx_ext/_${m}.*so)
+            arch="$ARCH_LIST"; [[ "$m" == "utq_encode" ]] && arch="$ENC_ARCH_LIST"
             python -I -B tools/ptxas_gate.py --ptxas-log "/out/${m}_ptxas.log" --so "$so" --roster "$m" \
-              --expected-arch "$ARCH_LIST" --out "/out/dist/${m}_gate.json"
+              --expected-arch "$arch" --out "/out/dist/${m}_gate.json"
             sha256sum "$so" >> /out/gated_so.sha256
           done
           python setup.py build_py

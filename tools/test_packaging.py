@@ -417,8 +417,14 @@ def cuda_extensions_get_prefix_maps():
                 nv = e.extra_compile_args["nvcc"]
                 assert any("-ffile-prefix-map=" in f and "arch" in f for f in nv), (e.name, nv)
                 final = nv + cpp._get_cuda_arch_flags(nv)
-                assert final.count("-gencode=arch=compute_80,code=sm_80") == 1, (e.name, final)
+                assert final.count("-gencode=arch=compute_80,code=sm_80") == (e.name != "pqx_ext._utq_encode"), (e.name, final)
                 assert final.count("-gencode=arch=compute_121a,code=sm_121a") == 1, (e.name, final)
+            # The encoder has only the Blackwell targets of the list, and names them for its refusal of other devices
+            enc = next(e for e in built_a if e.name == "pqx_ext._utq_encode").extra_compile_args
+            assert "-DPQX_UTQ_CUBIN_LIST=sm_121a" in enc["cxx"] and "-DPQX_UTQ_CUBIN_LIST=sm_121a" in enc["nvcc"], enc
+        with env(TORCH_CUDA_ARCH_LIST="8.0;8.9"), fake_torch(hip=False, cuda_home=str(cuda_dir), arch_fn=real_arch_fn):
+            assert refused(S.extensions, ["utq_encode"], need="no UTQ encoder target")
+            assert len(S.extensions(["utq"])[0]) == 1
 
 
 @test

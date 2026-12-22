@@ -13,7 +13,7 @@
 #include <ATen/ops/zeros.h>
 #include "utq_encode/utq_encode_plan.h"
 #include "utq_encode/utq_viterbi.cuh"
-#include "utq/utq_guards.h"
+#include "utq/utq_target.h"
 
 int utq_encode_is_hip() { return PQX_HIP; }
 
@@ -21,6 +21,17 @@ constexpr int64_t kUtqEncGrid = int64_t(1) << 20;       // blocks per launch for
 constexpr int64_t kUtqEncPersistMax = 256;              // max resident persistent blocks (<= 257 MiB workspace cap)
 
 static cudaStream_t enc_stream(const at::Tensor& t) { return at::cuda::getCurrentCUDAStream(t.device().index()).stream(); }
+
+// Refuses a device that this build has no native encoder code for, before the first launch (CUDA wheels hold sm_120 and sm_121a)
+static void enc_require_target(c10::Device dev, const char* who)
+{
+    static std::atomic<bool> native[64];
+    const int i = dev.index();
+    if (i < 64 && native[i].load(std::memory_order_acquire)) return;
+    TORCH_CHECK(!utq_native_target(i, reinterpret_cast<const void*>(&utq_pack_words)).empty(), who, ": this build has no native UTQ "
+                "encoder code for cuda:", i, " (compiled CUDA targets: ", kUtqCompiledCubins, "); the serving module pqx_ext._utq is separate");
+    if (i < 64) native[i].store(true, std::memory_order_release);
+}
 
 static void enc_launched(const char* who)
 {
@@ -144,6 +155,7 @@ void utq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2,
                              enc_span(prev.has_value() ? &*prev : nullptr, prev.has_value() ? bytes_of(*prev) : 0, 16, "prev")};
     const char* why = pqx_epi_check_spans(w, 4, r, 3);
     TORCH_CHECK(why == nullptr, who, ": ", why);
+    enc_require_target(dev, who);
     if (T == 0) return;
     const at::cuda::CUDAGuard guard(dev);
     const at::Tensor word = enc_status(status, who, dev);
@@ -186,6 +198,7 @@ void utq_pack(const at::Tensor& windows, int64_t k2, const at::Tensor& out, cons
     const PqxEpiSpan r[1] = {enc_span(&windows, bytes_of(windows), 16, "windows")};
     const char* why = pqx_epi_check_spans(w, 2, r, 1);
     TORCH_CHECK(why == nullptr, who, ": ", why);
+    enc_require_target(dev, who);
     if (T == 0) return;
     const at::cuda::CUDAGuard guard(dev);
     const at::Tensor word = enc_status(status, who, dev);
@@ -208,6 +221,7 @@ at::Tensor utq_codeword_table(int64_t device)
     if (!ok) (void) cudaGetLastError();
     TORCH_CHECK(ok && device >= 0 && device < count && device <= std::numeric_limits<c10::DeviceIndex>::max(),
                 "utq_codeword_table: device ", device, " is not one of the ", count, " visible devices");
+    enc_require_target(c10::Device(at::kCUDA, static_cast<c10::DeviceIndex>(device)), "utq_codeword_table");
     const at::Tensor out = at::empty({1021}, at::TensorOptions().dtype(at::kHalf).device(at::kCUDA, static_cast<c10::DeviceIndex>(device)));
     const at::cuda::CUDAGuard guard(out.device());
     utq_codeword_book<<<4, 256, 0, enc_stream(out)>>>(reinterpret_cast<uint16_t*>(out.data_ptr()));

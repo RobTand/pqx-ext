@@ -12,7 +12,7 @@ The kernels it adapts from `exllamav3` are compiled from the copies in `csrc/`.
 | `pqx_ext._optionb` | `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2`: mixed-K MoE decode |
 | `pqx_ext._ext_rates` | `ExtRatesPlan` and `is_serving_k2`: extended half rates (`gemv`, `mma`, `reconstruct`) |
 | `pqx_ext._utq` | UTQ1 serving ABI v1: `UTQ1_ABI_VERSION`, `utq1_target`, `Utq1LinearPlan`, `Utq1MoePlan` |
-| `pqx_ext._utq_encode` | UTQ encoder, imported only through `pqx_ext.encode` (vLLM does not load it) |
+| `pqx_ext._utq_encode` | UTQ encoder, imported only through `pqx_ext.encode` (vLLM does not load it). CUDA: `sm_120` and `sm_121a` only; other CUDA devices are refused |
 
 `import pqx_ext` re-exports the public names of `_C`, `_optionb`, `_ext_rates` and `_utq`. It also
 adds `pqx_ext.info()`, which returns the build facts of each module, and

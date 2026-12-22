@@ -7,7 +7,7 @@ A command that builds an extension imports torch: build against the installed to
 `pip install --no-build-isolation .`. sdist, egg_info, dist_info, check, clean and the display options (--version,
 --help, ...) import no torch and run no nvcc.
 CUDA: TORCH_CUDA_ARCH_LIST overrides the default list 8.0;8.6;8.9;9.0, plus 10.0;12.0 from nvcc 12.8 and 12.1a
-from nvcc 12.9 (nvcc 12.8 cannot build sm_121a). OPTB_L2_EVICT_FIRST=1 selects cp.async with L2::evict_first in
+from nvcc 12.9 (nvcc 12.8 cannot build sm_121a). The encoder takes only 12.0 and 12.1a of that list. OPTB_L2_EVICT_FIRST=1 selects cp.async with L2::evict_first in
 the Option B stage. ROCm: PYTORCH_ROCM_ARCH (default gfx1201;gfx1151; wave32 RDNA gfx10-gfx12 only), hipcc; the
 sources are staged in build/hip_src so hipify never writes into csrc/. Each ROCm module depends on its staged header
 closure, and a staged change touches every source that includes it, because Ninja has no ROCm depfile. Staging
@@ -64,6 +64,15 @@ def utq_rocm_arches(value: str) -> list:
         raise SystemExit(
             f"PYTORCH_ROCM_ARCH: {value!r} contains no UTQ wave32 WMMA target (gfx11xx or gfx12xx)"
         )
+    return arches
+
+
+def utq_encode_cuda_arches(value: str) -> list:
+    """The CUDA targets of the encoder in TORCH_CUDA_ARCH_LIST: 12.0 and 12.1a. Its 1,024-thread kernels have 64 registers per
+    thread, and on sm_80 to sm_89 five rates spill; pqx_ext._utq_encode refuses every other CUDA device."""
+    arches = [a for a in dict.fromkeys(re.split(r"[;,\s]+", value)) if a in ("12.0", "12.1a")]
+    if not arches:
+        raise SystemExit(f"TORCH_CUDA_ARCH_LIST: {value!r} contains no UTQ encoder target (12.0 or 12.1a)")
     return arches
 
 
@@ -344,25 +353,25 @@ def extensions(modules: list):
         optb += ["-DOPTB_L2_EVICT_FIRST=1"] if os.environ.get("OPTB_L2_EVICT_FIRST") == "1" else []
         # Record exact native cubin tokens (excluding any +PTX token and preserving 'a'/'f' suffixes) for utq1_target().
         # Macro name intentionally avoids the substring "arch" so torch's _get_cuda_arch_flags() is unaffected.
-        utq_cubin_toks = []
-        for raw_tok in re.split(r"[;,\s]+", os.environ.get("TORCH_CUDA_ARCH_LIST", "").strip()):
-            if not raw_tok or raw_tok.endswith("+PTX"):
-                continue
-            if re.fullmatch(r"\d+\.\d+[af]?", raw_tok):
-                sm_tok = "sm_" + raw_tok.replace(".", "")
-                if sm_tok not in utq_cubin_toks:
-                    utq_cubin_toks.append(sm_tok)
         # Use ':' delimiter: nvcc splits comma-separated -D arguments into multiple macro definitions.
-        utq_cubin_def = [f"-DPQX_UTQ_CUBIN_LIST={':'.join(utq_cubin_toks)}"] if utq_cubin_toks else []
+        def cubin_def(arches):
+            toks = ["sm_" + a.replace(".", "") for a in dict.fromkeys(arches) if re.fullmatch(r"\d+\.\d+[af]?", a)]
+            return [f"-DPQX_UTQ_CUBIN_LIST={':'.join(toks)}"] if toks else []
+        utq_cubin_def = cubin_def(re.split(r"[;,\s]+", os.environ["TORCH_CUDA_ARCH_LIST"]))
+        ieee = [f for f in dev if f != "--use_fast_math"]
+        # Explicit -gencode flags keep torch from adding the rest of the list to the encoder.
+        enc_arches = utq_encode_cuda_arches(os.environ["TORCH_CUDA_ARCH_LIST"]) if "utq_encode" in modules else []
+        enc_dev = [f for f in ieee if "-gencode" not in f]
+        enc_dev += [f"-gencode=arch=compute_{n},code=sm_{n}" for n in (a.replace(".", "") for a in enc_arches)]
         args = {"C": {"cxx": ["-O3"] + fmap, "nvcc": dev},
                 "optionb": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": optb},
                 "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl},
                 "utq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + utq_cubin_def + fmap,     # IEEE: no fast math, no FTZ
-                         "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + reglvl + ["-DPQX_NO_VENDOR"] + utq_cubin_def},
-                "utq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,
-                                "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"]},
+                         "nvcc": ieee + hidden + reglvl + ["-DPQX_NO_VENDOR"] + utq_cubin_def},
+                "utq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + cubin_def(enc_arches) + fmap,
+                                "nvcc": enc_dev + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"] + cubin_def(enc_arches)},
                 "native_fp": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,  # IEEE: exact FP8 subnormals
-                              "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + reglvl + ["-DPQX_NO_VENDOR"]}}
+                              "nvcc": ieee + hidden + reglvl + ["-DPQX_NO_VENDOR"]}}
         srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}
         def cuda_libs(m):
             if m == "native_fp":

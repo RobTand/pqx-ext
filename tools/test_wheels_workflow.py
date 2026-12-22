@@ -328,6 +328,9 @@ def test_gates_and_audits():
                          r"\s*sha256sum \"\$so\" >> /out/gated_so\.sha256\n\s*done", post)
         if not loop or loop.group(1).split() != mods or not all(m in rosters for m in mods):
             bad.append(f"{j}: no {tool} roster loop over {mods} that hashes each gated .so")
+        if kind == "cuda" and not ("setup.utq_encode_cuda_arches" in post and '[[ "$m" == "utq_encode" ]] && arch="$ENC_ARCH_LIST"' in post
+                                   and re.search(r'ptxas_gate\.py [^\n]*--expected-arch "\$arch" ', post)):
+            bad.append(f"{j}: the encoder gate does not use setup.utq_encode_cuda_arches")
         if kind == "rocm":
             if "setup.utq_rocm_arches" not in post:
                 bad.append(f"{j}: UTQ_ARCH_LIST is not derived from setup.utq_rocm_arches")
