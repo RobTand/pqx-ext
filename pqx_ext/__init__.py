@@ -13,7 +13,7 @@ import torch
 
 from . import _C, _utq, _ext_rates, _optionb, _native_fp, native_fp
 
-__version__ = "0.3.0.dev0"
+__version__ = "0.3.0"
 
 for _m in (_C, _optionb, _ext_rates, _utq):
     globals().update({k: v for k, v in vars(_m).items() if not k.startswith("_") and k != "info"})

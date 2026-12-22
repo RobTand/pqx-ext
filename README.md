@@ -1,10 +1,21 @@
 # pqx-ext
 
-`pqx_ext` 0.3.0.dev0 is the standalone CUDA and ROCm native extension of PQX v1.0.
+`pqx_ext` 0.3.0 is the standalone CUDA and ROCm native extension of PQX v1.0.
 It has the serving kernels of UTQ1 (`utq1_cubic`, a cubic trellis codec with 14 rates
 from 1 to 8 bits), the kernels of native FP8 E4M3 weights, and the UTQ1 encoder.
 It also has the `mul1_ring` and n-gram sidecar kernels of PQX checkpoints and the
 kernels of the legacy trellis formats. At run time it needs only PyTorch.
+
+## Install
+
+- **NVIDIA CUDA (`cu130`, Linux `x86_64` / `aarch64`):**
+  ```bash
+  pip install pqx-ext
+  ```
+- **AMD ROCm (RDNA 3 / 3.5 / 4, `rocm71`, Linux `x86_64`):**
+  ```bash
+  pip install pqx-ext --extra-index-url https://prismaquant.com/whl/rocm71
+  ```
 
 ## Modules
 
