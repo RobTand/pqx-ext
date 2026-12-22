@@ -1,6 +1,10 @@
 {
  "utq": [
   "_Z10utq_moe_gu12UtqMoeParams",
+  "_Z10utq_tile_l15UtqLinearParams",
+  "_Z10utq_tile_m15UtqLinearParams",
+  "_Z10utq_tile_s15UtqLinearParams",
+  "_Z10utq_tile_x15UtqLinearParams",
   "_Z11utq_columns16UtqColumnsParams",
   "_Z11utq_gemv_r115UtqLinearParams",
   "_Z11utq_gemv_r215UtqLinearParams",
@@ -17,8 +21,6 @@
   "_Z14utq_moe_rowexp12UtqMoeParams",
   "_Z16utq_decode_tiles14UtqTilesParams",
   "_Z16utq_h16_epilogue19UtqPrefillEpiParams",
-  "_Z16utq_mma_tiled_c115UtqLinearParams",
-  "_Z16utq_mma_tiled_c215UtqLinearParams",
   "_Z16utq_moe_down_mma12UtqMoeParams",
   "_Z16utq_prefill_gemm20UtqPrefillGemmParams",
   "_Z17utq_splitk_reduce15UtqLinearParams"

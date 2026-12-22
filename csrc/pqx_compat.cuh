@@ -465,6 +465,15 @@ __device__ __forceinline__ void pqx_cp16z_u32(uint32_t s, const void* glob, bool
 #endif
 }
 
+// The same copy under a predicate, without a branch: the scheduler can then mix it with the MMAs around it
+__device__ __forceinline__ void pqx_cp16z_if(uint32_t s, const void* glob, bool valid, bool on)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("{\n .reg .pred p;\n setp.ne.u32 p, %3, 0;\n @p cp.async.cg.shared.global [%0], [%1], 16, %2;\n}\n"
+                 :: "r"(s), "l"(glob), "r"(valid ? 16u : 0u), "r"(on ? 1u : 0u) : "memory");
+#endif
+}
+
 __device__ __forceinline__ void pqx_ldmatrix_x4_u32(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t s)
 {
 #if PQX_NATIVE_PTX

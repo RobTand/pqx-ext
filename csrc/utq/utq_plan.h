@@ -35,10 +35,11 @@ private:
     void prepare(Call& c, const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias, int64_t width) const;
     std::vector<at::Tensor> trellises_, su_, sv_;
     UtqShape shape_;
-    UtqLeaf leaf_[kUtqMaxLeaves] = {};            // the bound leaves, built once
+    UtqLeaf leaf_[kUtqMaxLeaves] = {};            // the bound leaves, built once (group_begin: 64-column groups)
+    UtqLeaf tile_leaf_[kUtqMaxLeaves] = {};       // the same with group_begin in 128-column tiles
     PqxEpiSpan planes_[kUtqMaxSpans] = {};         // their byte spans, checked once
-    int device_ = 0, num_sms_ = 0, target_ = kUtqTargetNone, total_groups_ = 0;
-    UtqSlots slots_;                               // concurrent blocks of each GEMV and MMA kernel (measured occupancy)
+    int device_ = 0, num_sms_ = 0, target_ = kUtqTargetNone, total_groups_ = 0, k2_max_ = 0;
+    UtqSlots slots_;                               // SMs and concurrent blocks of the GEMV and small-MMA kernels (occupancy)
 };
 
 class Utq1MoePlan

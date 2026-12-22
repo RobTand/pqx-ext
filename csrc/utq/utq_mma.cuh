@@ -6,12 +6,12 @@
 // kernels contract a = RN16(q * 2^-e) with the decoded FP16 codewords in FP32 (m16n8k16 on CUDA, RDNA wave32 WMMA on
 // HIP: gfx11 half16 / interleaved D and gfx12 half8 / contiguous D) and store ldexp(FP64(acc) * FP64(sv), e) with one rounding, then the bias; with split-K they write FP32 partials
 // that utq_splitk_reduce sums in slice order before the same epilogue.
-// Block: BM rows (16, 64, 128) x 64 columns (4 tiles of one leaf), 8 warps, k steps of 64 (4 k tiles). Warp w takes
-// column tile w % 4 and k half w / 4 (two k tiles of every step) over all BM rows (BM / 16 m16 tiles); its lanes decode
-// the warp's B fragments from the trellis words into registers (no decoded B in shared memory). A = RN16(q * 2^-e) of
-// utq_row_exp comes from shared memory, one barrier per step. CUDA at 16 and 64 rows: A and the tiles' words of three
-// k steps in a cp.async ring (two steps in flight); otherwise A double-buffered through registers, with the words in
-// registers, one step ahead (CUDA 128 rows: two). The two k halves meet in shared memory.
+// utq_mma_small serves 9 to 16 rows, the fused tiles of utq_tile.cuh the rest. Block: BM = 16 rows x 64 columns (4 tiles
+// of one leaf), 8 warps, k steps of 64 (4 k tiles). Warp w takes column tile w % 4 and k half w / 4 (two k tiles of every
+// step) over all BM rows; its lanes decode the warp's B fragments from the trellis words into registers (no decoded B in
+// shared memory). A = RN16(q * 2^-e) of utq_row_exp comes from shared memory, one barrier per step. CUDA: A and the tiles'
+// words of three k steps in a cp.async ring (two steps in flight). HIP: A double-buffered through registers, with the
+// words in registers, one step ahead. The two k halves meet in shared memory.
 
 #include "utq/utq_gemv.cuh"
 #include "utq/utq_wmma_layout.h"
@@ -36,7 +36,7 @@ __device__ __forceinline__ float utq_pow2(int e) { return pqx_bf16_ffrom(static_
 
 // One row m across all distinct su rows s = 0 .. num_su - 1: the row exponent e, then the FP16 operands
 // a = RN16(RN32(x * su) * 2^-e) of the whole row (the scale as two normal powers of two, exact; one RN16 rounding),
-// so the MMA/BLAS loads A instead of converting it per strip.
+// so the tiles and BLAS load A instead of converting it per strip. a16 null: the exponents only.
 // Single-load-x staging: x[row] is read once from global memory and reused across all distinct su rows (saves 3x on QKV,
 // 2x on gate_up). K <= 4096 holds x in registers (0 smem), 4096 < K <= 16384 holds raw uint4 x in bank-conflict-free
 // dynamic smem (<= 32 KB: 20 KB for K=9728 -> 3-4 blocks/SM/CU), and K > 16384 falls back to the 2-pass global read.
@@ -168,7 +168,7 @@ __device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_
         {
             const int e = s_e, e1 = -e < 127 ? -e : 127;                    // -e >= -114: e1 normal, -e - e1 in 0..35
             const float s1 = utq_pow2(e1), s2 = utq_pow2(-e - e1);
-            uint4* ar = reinterpret_cast<uint4*>(p.a16 + (static_cast<int64_t>(s) * p.m + row) * p.k);
+            uint4* ar = reinterpret_cast<uint4*>(p.a16 + (static_cast<int64_t>(s) * p.m + row) * p.lda);
             if (p.k <= 4096)
             {
                 if (v0 < nvec) ar[v0] = utq_pack_q8(q0, s1, s2);
@@ -217,18 +217,13 @@ void utq_row_exp(UtqLinearParams p)
         utq_row_exp_row(p, row, s_beg, s_end, use_q_smem, use_x_smem, lane, warp, s_max, s_bad, s_e, s_x);
 }
 
-// CUDA at 16 and 64 rows: A and the trellis tiles of 3 k steps in a cp.async ring (utq_mma_kloop_ring); otherwise A
-// double-buffered from registers (utq_mma_kloop)
-template <int BM>
-constexpr bool utq_mma_ring() { return !PQX_HIP && BM <= 64; }
-
 template <int BM>
 union UtqMmaSmem
 {
     struct
     {
-        __half a[utq_mma_ring<BM>() ? 3 : 2][BM][kUtqMmaLd];     // RN16(q * 2^-e), [row][k] of a k step
-        uint4 tw[utq_mma_ring<BM>() ? 3 : 1][16][16];              // ring: tile wn + 4 kk of a k step, 16 B chunks (k2 <= 16)
+        __half a[PQX_HIP ? 2 : 3][BM][kUtqMmaLd];  // RN16(q * 2^-e), [row][k] of a k step
+        uint4 tw[PQX_HIP ? 1 : 3][16][16];         // CUDA ring: tile wn + 4 kk of a k step, 16 B chunks (k2 <= 16)
     } s;
     float red[BM][kUtqGroupCols];                  // the k-half 1 sums, after the K loop
 };
@@ -339,14 +334,14 @@ __device__ __forceinline__ void utq_mma_fetch(const UtqLinearParams& p, const Ut
                                                UtqMmaStage<BM, K2>& st)
 {
     const int64_t kbase = 16 * static_cast<int64_t>(kt0) + 8 * (threadIdx.x & 7);
-    const uint16_t* arow = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.k + kbase;
+    const uint16_t* arow = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.lda + kbase;
     #pragma unroll
     for (int i = 0; i < UtqMmaStage<BM, K2>::kRowsPerThread; ++i)
     {
         const int r = (threadIdx.x >> 3) + (kUtqThreads / 8) * i;
         st.a[i] = make_uint4(0, 0, 0, 0);
         if (r < BM && row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end))
-            st.a[i] = *reinterpret_cast<const uint4*>(arow + utq_a16_row_offset(r, p.k));
+            st.a[i] = *reinterpret_cast<const uint4*>(arow + utq_a16_row_offset(r, p.lda));
     }
     if (wn < ntiles)
         #pragma unroll
@@ -441,19 +436,19 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
 }
 
 #if !PQX_HIP
-// The K loop at 16 and 64 rows on CUDA: k step j's A rows (BM x 8 chunks of 16 B) and the 16 tiles (wn, kk) are copied
+// The K loop at 16 rows on CUDA: k step j's A rows (BM x 8 chunks of 16 B) and the 16 tiles (wn, kk) are copied
 // by cp.async into ring slot j % 3, two steps ahead; zero chunks past M and past the slice. One barrier per step: the
-// copies of step j have landed and slot (j - 1) % 3 is free for step j + 2. The MMA order is that of utq_mma_kloop.
+// copies of step j have landed and slot (j - 1) % S is read.
 template <int BM, int K2>
-__device__ __forceinline__ void utq_mma_kloop_ring(const UtqLinearParams& p, const UtqLeaf& L, UtqMmaSmem<BM>& sm, int64_t row0,
-                                                    int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
-                                                    float (&acc)[BM / 16][8])
+__device__ __forceinline__ void utq_mma_kloop(const UtqLinearParams& p, const UtqLeaf& L, UtqMmaSmem<BM>& sm, int64_t row0,
+                                               int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
+                                               float (&acc)[BM / 16][8])
 {
     constexpr int S = 3;
     const int lane = threadIdx.x & 31;
     const UtqMmaMeta<K2> mt(lane);
     const int steps = (kt_end - kt_beg + 3) / 4;
-    const uint16_t* arows = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.k;
+    const uint16_t* arows = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.lda;
     const auto issue = [&](int j)
     {
         const int slot = j % S, kt0 = kt_beg + 4 * j;
@@ -463,7 +458,7 @@ __device__ __forceinline__ void utq_mma_kloop_ring(const UtqLinearParams& p, con
             const int r = c >> 3;
             const int64_t k = 16 * static_cast<int64_t>(kt0) + 8 * (c & 7);
             const bool ok = row0 + r < p.m && k < 16 * static_cast<int64_t>(kt_end);
-            pqx_cp16z(&sm.s.a[slot][r][8 * (c & 7)], ok ? arows + utq_a16_row_offset(r, p.k) + k : p.a16, ok);
+            pqx_cp16z(&sm.s.a[slot][r][8 * (c & 7)], ok ? arows + utq_a16_row_offset(r, p.lda) + k : p.a16, ok);
         }
         if (threadIdx.x < 16 * K2)
         {
@@ -495,24 +490,19 @@ __device__ __forceinline__ void utq_mma_kloop_ring(const UtqLinearParams& p, con
     }
     pqx_cp_wait<0>();                                                 // no copy in flight when red reuses the ring
 }
-#endif
-
+#else
 template <int BM, int K2>
 __device__ __forceinline__ void utq_mma_kloop(const UtqLinearParams& p, const UtqLeaf& L, UtqMmaSmem<BM>& sm, int64_t row0,
                                                int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
                                                float (&acc)[BM / 16][8])
 {
-    constexpr int AHEAD = 4 * (utq_mma_stages<BM>() - 1);         // k tiles between a step and its loads
     const int lane = threadIdx.x & 31;
     const UtqMmaMeta<K2> mt(lane);
     if (kt_beg >= kt_end) return;
-    // one k step from stage cur (A already in shared buffer buf): the loads of step kt0 + AHEAD into stage far, then
-    // the MMAs, then the next step's A (stage nxt) into buffer buf ^ 1. Stages rotate by name (no stage is copied: a
-    // copied 128 B stage went to scratch at 128 rows on gfx1201)
-    const auto step = [&](int kt0, int buf, UtqMmaStage<BM, K2>& cur, UtqMmaStage<BM, K2>& nxt, UtqMmaStage<BM, K2>& far) -> bool
+    const auto step = [&](int kt0, int buf, UtqMmaStage<BM, K2>& cur, UtqMmaStage<BM, K2>& nxt) -> bool
     {
         const bool more = kt0 + 4 < kt_end;
-        if (kt0 + AHEAD < kt_end) utq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt0 + AHEAD, kt_end, wn, wk, mt, far);
+        if (more) utq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt0 + 4, kt_end, wn, wk, mt, nxt);
         if (wn < ntiles)
             #pragma unroll
             for (int h = 0; h < 2; ++h)
@@ -526,33 +516,15 @@ __device__ __forceinline__ void utq_mma_kloop(const UtqLinearParams& p, const Ut
     };
     UtqMmaStage<BM, K2> s0{}, s1{};
     utq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, mt, s0);
-    if constexpr (utq_mma_stages<BM>() == 3)
+    utq_mma_stage_a<BM, K2>(sm, 0, s0);
+    __syncthreads();
+    for (int kt0 = kt_beg; ; kt0 += 8)
     {
-        UtqMmaStage<BM, K2> s2{};
-        if (kt_beg + 4 < kt_end) utq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt_beg + 4, kt_end, wn, wk, mt, s1);
-        utq_mma_stage_a<BM, K2>(sm, 0, s0);
-        __syncthreads();
-        for (int kt0 = kt_beg; ; kt0 += 24)                            // 6 steps: 3 stages by name, 2 buffers
-        {
-            if (!step(kt0, 0, s0, s1, s2)) break;
-            if (!step(kt0 + 4, 1, s1, s2, s0)) break;
-            if (!step(kt0 + 8, 0, s2, s0, s1)) break;
-            if (!step(kt0 + 12, 1, s0, s1, s2)) break;
-            if (!step(kt0 + 16, 0, s1, s2, s0)) break;
-            if (!step(kt0 + 20, 1, s2, s0, s1)) break;
-        }
-    }
-    else
-    {
-        utq_mma_stage_a<BM, K2>(sm, 0, s0);
-        __syncthreads();
-        for (int kt0 = kt_beg; ; kt0 += 8)
-        {
-            if (!step(kt0, 0, s0, s1, s1)) break;
-            if (!step(kt0 + 4, 1, s1, s0, s0)) break;
-        }
+        if (!step(kt0, 0, s0, s1)) break;
+        if (!step(kt0 + 4, 1, s1, s0)) break;
     }
 }
+#endif
 
 // BM rows from row0 of the call
 template <int BM>
@@ -576,16 +548,7 @@ __device__ __forceinline__ void utq_mma_body(const UtqLinearParams& p, int64_t r
     for (int m = 0; m < MT; ++m)
         #pragma unroll
         for (int j = 0; j < 8; ++j) acc[m][j] = 0.0f;
-#if !PQX_HIP
-    if constexpr (utq_mma_ring<BM>())
-    {
-        UTQ_K2_SWITCH(L.k2, (utq_mma_kloop_ring<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, acc)));
-    }
-    else
-#endif
-    {
-        UTQ_K2_SWITCH(L.k2, (utq_mma_kloop<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, acc)));
-    }
+    UTQ_K2_SWITCH(L.k2, (utq_mma_kloop<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, acc)));
     __syncthreads();                                                  // the K loop's A reads are done: red reuses a
     if (wk == 1)
         #pragma unroll
@@ -606,36 +569,24 @@ __device__ __forceinline__ void utq_mma_body(const UtqLinearParams& p, int64_t r
         {
             int r, c;
             utq_acc_pos(lane, j, r, c);
-            const int rr = 16 * m + r;
-            const float s = acc[m][j] + sm.red[rr][16 * wn + c];      // k half 0, then k half 1
-            const int64_t row = row0 + rr;
-            const int lc = col0 + 16 * wn + c;
-            if (row >= p.m || lc >= L.n) continue;
-            const int64_t o = row * p.n_total + L.col_offset + lc;
-            if (p.ksplit > 1)
-                p.partials[static_cast<int64_t>(z) * p.m * p.n_total + o] = s;
-            else
-            {
-                const double y = ldexp(static_cast<double>(s) * static_cast<double>(utq_h2f(L.sv[lc], L.scale_bf16)), s_e[rr]);
-                utq_store_f64(p.out, o, y, p.bias, L.col_offset + lc, p.out_fmt);
-            }
+            float& s = sm.red[16 * m + r][16 * wn + c];
+            s = acc[m][j] + s;                                        // k half 0, then k half 1; this lane alone reads it back
         }
+    #pragma unroll 1
+    for (int i = 0; i < 8 * MT; ++i)                                  // one copy of the exact epilogue
+    {
+        int r, c;
+        utq_acc_pos(lane, i & 7, r, c);
+        const int rr = 16 * (i >> 3) + r, lc = col0 + 16 * wn + c;
+        const float s = sm.red[rr][16 * wn + c];
+        const int64_t row = row0 + rr;
+        if (row >= p.m || lc >= L.n) continue;
+        const int64_t o = row * p.n_total + L.col_offset + lc;
+        if (p.ksplit > 1)
+            p.partials[static_cast<int64_t>(z) * p.m * p.n_total + o] = s;
+        else
+            utq_store_h16(p.out, o, s, utq_h2f(L.sv[lc], L.scale_bf16), s_e[rr], p.bias, L.col_offset + lc, p.out_fmt);
+    }
 }
 
-#define UTQ_MMA_ROW0(BM) (p.row_base + static_cast<int64_t>(blockIdx.y) * (BM))
-__global__ __launch_bounds__(kUtqThreads, 2) void utq_mma_small(UtqLinearParams p) { utq_mma_body<16>(p, UTQ_MMA_ROW0(16)); }
-__global__ __launch_bounds__(kUtqThreads, 2) void utq_mma_tiled_c2(UtqLinearParams p) { utq_mma_body<64>(p, UTQ_MMA_ROW0(64)); }
-// 128 rows. CUDA: 64 accumulators per lane and two k steps of A in flight need the register file of one block per SM
-// (at 2 per SM, 128 registers, it spilled). gfx1201: the 128-row body kept 272 B of scratch at any bound, so the block
-// runs its rows as two 64-row passes.
-#if PQX_HIP
-__global__ __launch_bounds__(kUtqThreads, 2) void utq_mma_tiled_c1(UtqLinearParams p)
-{
-    utq_mma_body<64>(p, UTQ_MMA_ROW0(128));
-    __syncthreads();                                                  // the second pass reuses the shared memory
-    utq_mma_body<64>(p, UTQ_MMA_ROW0(128) + 64);
-}
-#else
-__global__ __launch_bounds__(kUtqThreads, 1) void utq_mma_tiled_c1(UtqLinearParams p) { utq_mma_body<128>(p, UTQ_MMA_ROW0(128)); }
-#endif
-#undef UTQ_MMA_ROW0
+__global__ __launch_bounds__(kUtqThreads, 2) void utq_mma_small(UtqLinearParams p) { utq_mma_body<kUtqMSmall>(p, 0); }

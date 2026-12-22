@@ -4,6 +4,7 @@
 // its rule before any launch. Build: g++ -O2 -std=c++17 -DPQX_COMPAT_HOST_TEST -DPQX_BF16_HOST_TEST -I csrc tests/utq_guards_host.cpp
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include "utq/utq_guards.h"
 
 static int fails = 0;
@@ -30,7 +31,7 @@ static bool fits(const UtqShape& s, int64_t M, const UtqLayout& l)
 {
     const int64_t groups = utq_groups(s);
     return groups <= kUtqGrid1D && l.ksplit >= 1 && l.ksplit <= kUtqMaxSplit && l.total >= 0 &&
-           (l.rows ? M <= kUtqMGemv : (l.row_blocks >= 1 && l.bm * l.row_blocks >= M));
+           (l.rows ? M <= kUtqMGemv : l.route >= kUtqRouteDense || (l.row_blocks >= 1 && l.bm * l.row_blocks >= M));
 }
 
 int main()
@@ -70,6 +71,28 @@ int main()
     const UtqShape four = shape(1024, 64, 8, 4, 4);
     expect(utq_check_shape(four) == nullptr && refuses(utq_layout(four, 1LL << 30, s48, l), "num_su * M must fit int32"),
            "num_su 4 x M 2^30 refused");
+    // the route of a row count on both targets (including RDNA 3 / 3.5 via utq_target_is_hip), and the parts each route has
+    const UtqSlots r32 = utq_slots_uniform(32, 2, kUtqTargetGfx1201);
+    const UtqSlots r1151 = utq_slots_uniform(20, 2, kUtqTargetGfx1151);
+    const UtqSlots r1100 = utq_slots_uniform(48, 2, kUtqTargetGfx1100);
+    const auto route = [&](const UtqSlots& t, int64_t K, int64_t M) { UtqLayout r; utq_layout(shape(K, 2560, 8), M, t, r); return r.route * 10 + r.tile; };
+    const int tile = 10 * kUtqRouteTile, dense = 10 * kUtqRouteDense, blas = 10 * kUtqRouteBlas;
+    expect(route(s48, 2560, 16) / 10 == kUtqRouteSmall && route(s48, 2560, 17) == tile && route(s48, 2560, 33) == tile + 1 &&
+           route(s48, 2560, 65) == tile + 2 && route(s48, 2560, 160) == tile + 1 && route(s48, 2560, 256) == tile + 2 && route(s48, 2560, 384) == tile + 2 &&
+           route(s48, 2560, 385) == tile + 3 && route(s48, 2560, 2560) == tile + 3 && route(s48, 2560, 2561) / 10 * 10 == dense &&
+           route(s48, 9728, 4096) == tile + 3 && route(s48, 128, 256) == tile + 2 && route(s48, 128, 257) / 10 * 10 == dense,
+           "sm_121a routes: tiles while M <= K, then dequant-once");
+    expect(route(r32, 9728, 32) == tile && route(r32, 9728, 128) == tile + 2 && route(r32, 9728, 256) == tile + 3 &&
+           route(r32, 9728, 384) == tile + 2 && route(r32, 9728, 512) == tile + 3 && route(r32, 9728, 513) / 10 * 10 == blas &&
+           route(r1151, 9728, 512) == tile + 3 && route(r1151, 9728, 513) / 10 * 10 == blas &&
+           route(r1100, 9728, 512) == tile + 3 && route(r1100, 9728, 513) / 10 * 10 == blas,
+           "HIP (gfx1201/gfx1151/gfx1100) routes: tiles to 512 rows, then hipBLASLt");
+    expect(utq_layout(shape(4096, 2560, 8), 32, s48, l) == nullptr && l.a16 == 0 && utq_layout(shape(4096, 2560, 8), 64, s48, l) == nullptr &&
+           l.partials - l.a16 == utq_align(64 * 4224 * 2), "17 to 32 rows: no a16; K 4096: a16 rows of 4,224");
+    // fused tile splits: 5 loaded CU pairs on gfx1201, one wave on sm_121a; none past two fills, or past one but for a very deep K
+    expect(utq_tile_split(20, 256, 96, 96) == 4 && utq_tile_split(48, 160, 96, 96) == 2 && utq_tile_split(40, 608, 48, 48) == 1 &&
+           utq_tile_split(20, 256, 32, 160) == 8 && utq_tile_split(48, 160, 32, 160) == 2 && utq_tile_split(152, 160, 32, 160) == 1 &&
+           utq_tile_split(192, 100000, 96, 96) == 1, "tile_split values");
     // split-K without a byte floor (Amendment D): the narrow 5120 x 48 projection splits in both routes
     const UtqShape narrow = shape(5120, 48, 12);
     expect(utq_layout(narrow, 1, s48, l) == nullptr && l.ksplit > 1 && l.partials >= 0 && l.total > 0, "5120x48 GEMV M=1 splits");
@@ -94,18 +117,19 @@ int main()
     }
     // the workspace query bounds every layout up to its rows (monotone) on narrow and wide shapes
     bool mono = true;
-    for (const UtqShape& s : {narrow, control, shape(2560, 9728, 6), shape(1024, 64, 4, 4, 2)})
-    {
-        int64_t prev = 0;
-        for (int64_t rows = 0; rows <= 700; ++rows)
+    for (const UtqSlots& t : {s48, r32, r1151})
+        for (const UtqShape& s : {narrow, control, shape(2560, 9728, 6), shape(1024, 64, 4, 4, 2)})
         {
-            const int64_t w = utq_workspace_bytes(s, rows, s48, &why);
-            mono = mono && w >= prev && (rows == 0 || (utq_layout(s, rows, s48, l) == nullptr && l.total <= w));
-            prev = w;
+            int64_t prev = 0;
+            for (int64_t rows = 0; rows <= 5200; rows += rows < 700 ? 1 : 37)
+            {
+                const int64_t w = utq_workspace_bytes(s, rows, t, &why);
+                mono = mono && w >= prev && (rows == 0 || (utq_layout(s, rows, t, l) == nullptr && l.total <= w));
+                prev = w;
+            }
         }
-    }
     expect(mono, "workspace_bytes is monotone and bounds every layout up to its rows");
-    // R1 P0-1: BLAS workspace must bound every contiguous su_idx span even when n_total crosses kUtqBlasWCapBytes
+    // R1 P0-1: the dequant-once workspace must bound every contiguous su_idx span even when n_total crosses kUtqDenseWCapBytes
     {
         UtqShape p01{};
         p01.K = 4096;
@@ -113,22 +137,22 @@ int main()
         p01.num_su = 2;
         p01.n[0] = 6144; p01.k2[0] = 8;
         p01.n[1] = 16;   p01.k2[1] = 8;
+        const int64_t lda = utq_lda(p01.K);
         bool p01_ok = utq_check_shape(p01) == nullptr;
-        for (int64_t M : {257, 512, 1024, 4096})
+        for (const auto& [t, M] : {std::make_pair(s48, 4097), std::make_pair(r32, 513), std::make_pair(r32, 1024), std::make_pair(r32, 4096)})
         {
-            p01_ok = p01_ok && utq_layout(p01, M, s48, l) == nullptr && l.blas == 1;
-            const int64_t w_cap = l.c32 - l.w16;
-            const int64_t c_cap = l.blas_ws - l.c32;
-            const int64_t ws_cap = l.total - l.blas_ws;
-            p01_ok = p01_ok && ws_cap >= kUtqBlasWsBytes;
+            p01_ok = p01_ok && utq_layout(p01, M, t, l) == nullptr && l.route >= kUtqRouteDense;
+            const bool b = l.route == kUtqRouteBlas;
+            const int64_t w_cap = (b ? l.c32 : l.total) - l.w16, c_cap = l.blas_ws - l.c32;
+            p01_ok = p01_ok && (!b || l.total - l.blas_ws >= kUtqBlasWsBytes);
             for (int64_t n_span : {16LL, 256LL, 3088LL, 6144LL, 6160LL})
             {
                 int64_t ns = 0, ms = 0;
-                utq_blas_strips(M, p01.K, n_span, ns, ms);
-                p01_ok = p01_ok && utq_align(ns * p01.K * 2) <= w_cap && utq_align(ms * ns * 4) <= c_cap;
+                utq_dense_strips(M, p01.K, n_span, ns, ms);
+                p01_ok = p01_ok && utq_align(ns * lda * 2) <= w_cap && (!b || utq_align(ms * ns * 4) <= c_cap);
             }
         }
-        expect(p01_ok, "R1 P0-1: BLAS workspace bounds every su_idx span across the 48 MiB W16 cap");
+        expect(p01_ok, "R1 P0-1: dequant-once workspace bounds every su_idx span across the 48 MiB W16 cap");
     }
     // WS-13: fail-closed CUDA target matching across Ampere/Ada/Hopper/Blackwell + native cubin provenance + target code mapping
     {

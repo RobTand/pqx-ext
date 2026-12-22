@@ -225,6 +225,9 @@ __device__ __forceinline__ void utq_gemv_body(const UtqLinearParams& p)
 // Two blocks of 256 per SM / CU and no spills (ptxas and HIP gates). Eight rows too: r8 ran at 126 registers on
 // sm_121a uncapped (ncu f9f9bjiuBmq), and the cap keeps a larger span from dropping it to one block per SM unseen.
 #define UTQ_GEMV_BOUNDS __launch_bounds__(kUtqThreads, 2)
+#if PQX_HIP
+__attribute__((aligned(4096)))   // gfx1201 ran the same r1 code 2 to 4 % slower when it did not start on a page
+#endif
 __global__ UTQ_GEMV_BOUNDS void utq_gemv_r1(UtqLinearParams p) { utq_gemv_body<1>(p); }
 __global__ UTQ_GEMV_BOUNDS void utq_gemv_r2(UtqLinearParams p) { utq_gemv_body<2>(p); }
 __global__ UTQ_GEMV_BOUNDS void utq_gemv_r4(UtqLinearParams p) { utq_gemv_body<4>(p); }
@@ -253,7 +256,7 @@ __device__ __forceinline__ void utq_splitk_one(const UtqLinearParams& p, int64_t
             if (z0 + j < p.ksplit) s = pqx_bf16_fadd(s, v[j]);
     }
     if (p.h16)
-        utq_store_f64(p.out, o, ldexp(static_cast<double>(s) * static_cast<double>(sv), e), p.bias, col, p.out_fmt);
+        utq_store_h16(p.out, o, s, sv, e, p.bias, col, p.out_fmt);
     else
         utq_store_f32(p.out, o, pqx_bf16_fmul(s, sv), p.bias, col, p.out_fmt);
 }

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT
 // Launch parameter blocks of the UTQ kernels and the scalar epilogue math they share (device code).
 //   Mode F32 (GEMV, columns, routed decode): q = RN32(x * su), FP32 sum of C * q, y = RN32(acc * sv), output cast, bias.
-//   Mode H16 (MMA/WMMA): a = RN16(q * 2^-e), FP32 MMA sum, y = ldexp(FP64(acc) * FP64(sv), e) rounded once to the output.
+//   Mode H16 (MMA/WMMA): a = RN16(q * 2^-e), FP32 MMA sum, y = ldexp(FP64(acc) * FP64(sv), e) rounded once to the output
+//   (utq_h16_elem_*: the same bits without the FP64 pipe).
 //   Bias: out = RN_out(RN_out(y) + bias), each step one rounded operation, as vLLM adds the bias after the cast.
 
 #include "pqx_bf16_math.cuh"
@@ -19,9 +20,9 @@ struct UtqLinearParams
     void* out;                      // [M, n_total]
     float* partials;                // [ksplit, M, n_total] (ksplit > 1), else null
     int32_t* row_exp;               // [num_su, M] (MMA), else null
-    uint16_t* a16;                  // [num_su, M, K] FP16 operands RN16(RN32(x * su) * 2^-e) (MMA), else null
+    uint16_t* a16;                  // [num_su, M, lda] FP16 operands RN16(RN32(x * su) * 2^-e) (H16), else null
     int m, k, num_leaves, num_su, ksplit, x_bf16, out_fmt, n_total, total_groups;
-    int row_base, h16;              // first row of this launch (row-chunked MMA grids); h16: the reduce applies mode H16
+    int lda, row_base, h16;         // row stride of a16; first row of this launch (row-chunked tile grids); h16: the reduce applies mode H16
 };
 
 struct UtqColumnsParams
@@ -147,21 +148,139 @@ __device__ __forceinline__ void utq_store_f32(void* out, int64_t i, float y, con
     static_cast<uint16_t*>(out)[i] = v;
 }
 
-// y (exact FP64 value) to the output format with one rounding, then the bias rule
-__device__ __forceinline__ void utq_store_f64(void* out, int64_t i, double y, const void* bias, int64_t bi, int fmt)
+// Exact bit-identical Mode H16 scale+round for finite nonzero FP32 operands s and sv, using zero FP64 instructions.
+// Computes the exact 48-bit product of mantissas and performs one RNE rounding to a binary format with EB exponent
+// bits, P fraction bits, and exponent bias BIAS (F16: 5, 10, 15; BF16: 8, 7, 127; F32: 8, 23, 127).
+template <int EB, int P, int BIAS>
+__device__ __forceinline__ uint32_t utq_h16_exact_finite(uint32_t sb, uint32_t vb, int row_e)
+{
+    constexpr uint32_t EMAX = (1u << EB) - 1u;
+    const uint32_t sign = ((sb ^ vb) >> 31) << (EB + P);
+    const uint32_t s_abs = sb & 0x7FFFFFFFu;
+    const uint32_t v_abs = vb & 0x7FFFFFFFu;
+    const uint32_t s_exp = s_abs >> 23;
+    const uint32_t v_exp = v_abs >> 23;
+    int es = static_cast<int>(s_exp) - 127;
+    uint32_t ms = (s_abs & 0x7FFFFFu) | 0x800000u;
+    if (s_exp == 0u)
+    {
+        const uint32_t sm = s_abs & 0x7FFFFFu;
+        const int lz = __clz(sm) - 8;
+        es = -126 - lz;
+        ms = sm << lz;
+    }
+    int ev = static_cast<int>(v_exp) - 127;
+    uint32_t mv = (v_abs & 0x7FFFFFu) | 0x800000u;
+    if (v_exp == 0u)
+    {
+        const uint32_t vm = v_abs & 0x7FFFFFu;
+        const int lz = __clz(vm) - 8;
+        ev = -126 - lz;
+        mv = vm << lz;
+    }
+    uint64_t prod = static_cast<uint64_t>(ms) * static_cast<uint64_t>(mv);  // [2^46, 2^48 - 1]
+    int e_tot = es + ev + row_e;
+    if (prod >= (1ull << 47)) { ++e_tot; }
+    else { prod <<= 1; }
+    const int te = e_tot + BIAS;
+    if (te >= static_cast<int>(EMAX)) return sign | (EMAX << P);
+    uint64_t sig;
+    int shift;
+    uint32_t base;
+    if (te < 1)
+    {
+        sig = prod;
+        shift = (47 - P) + (1 - te);
+        base = 0u;
+        if (shift >= 49) return sign;
+    }
+    else
+    {
+        sig = prod & ((1ull << 47) - 1ull);
+        shift = 47 - P;
+        base = static_cast<uint32_t>(te) << P;
+    }
+    const uint64_t half = 1ull << (shift - 1);
+    const uint64_t rem = sig & ((half << 1) - 1ull);
+    uint32_t r = base + static_cast<uint32_t>(sig >> shift);
+    r += (rem > half || (rem == half && (r & 1u))) ? 1u : 0u;
+    return sign | r;
+}
+
+__device__ __forceinline__ uint16_t utq_h16_elem_16(float s, float sv, int row_e, bool bf16)
+{
+    const uint32_t vb = pqx_bf16_fbits(sv);
+    const uint32_t ve = (vb >> 23) & 0xFFu;
+    const int ne = static_cast<int>(ve) + row_e;
+    if (ve != 0u && ve != 255u && ne >= 1 && ne <= 254)
+    {
+        const float sv_sc = pqx_bf16_ffrom((vb & 0x807FFFFFu) | (static_cast<uint32_t>(ne) << 23));
+        const float p = pqx_bf16_fmul_hw(s, sv_sc);
+        const uint32_t pb = pqx_bf16_fbits(p);
+        const uint32_t pa = pb & 0x7FFFFFFFu;
+        if (bf16)
+        {
+            if (pa >= 0x00800000u && pa < 0x7F800000u && (pb & 0xFFFFu) != 0x8000u)
+                return static_cast<uint16_t>((pb + 0x7FFFu + ((pb >> 16) & 1u)) >> 16);
+        }
+        else
+        {
+            if (pa >= 0x38800000u && pa < 0x7F800000u && (pb & 0x1FFFu) != 0x1000u)
+            {
+                const uint32_t sign = (pb >> 16) & 0x8000u;
+                if (pa >= 0x477FF000u) return static_cast<uint16_t>(sign | 0x7C00u);
+                const uint32_t r = pa - 0x38000000u;
+                return static_cast<uint16_t>(sign | ((r + 0x0FFFu + ((r >> 13) & 1u)) >> 13));
+            }
+        }
+    }
+    const uint32_t sb = pqx_bf16_fbits(s);
+    const uint32_t sa = sb & 0x7FFFFFFFu;
+    const uint32_t va = vb & 0x7FFFFFFFu;
+    if (sa != 0u && va != 0u && sa < 0x7F800000u && va < 0x7F800000u)
+    {
+        return bf16 ? static_cast<uint16_t>(utq_h16_exact_finite<8, 7, 127>(sb, vb, row_e))
+                    : static_cast<uint16_t>(utq_h16_exact_finite<5, 10, 15>(sb, vb, row_e));
+    }
+    const double y = ldexp(static_cast<double>(s) * static_cast<double>(sv), row_e);
+    return bf16 ? utq_d2n<7, 127>(y) : utq_d2n<10, 15>(y);
+}
+
+__device__ __forceinline__ float utq_h16_elem_f32(float s, float sv, int row_e)
+{
+    const uint32_t vb = pqx_bf16_fbits(sv);
+    const uint32_t ve = (vb >> 23) & 0xFFu;
+    const int ne = static_cast<int>(ve) + row_e;
+    if (ve != 0u && ve != 255u && ne >= 1 && ne <= 254)
+    {
+        const float sv_sc = pqx_bf16_ffrom((vb & 0x807FFFFFu) | (static_cast<uint32_t>(ne) << 23));
+        const float p = pqx_bf16_fmul_hw(s, sv_sc);
+        const uint32_t pa = pqx_bf16_fbits(p) & 0x7FFFFFFFu;
+        if (pa >= 0x00800000u && pa < 0x7F800000u) return p;
+    }
+    const uint32_t sb = pqx_bf16_fbits(s);
+    const uint32_t sa = sb & 0x7FFFFFFFu;
+    const uint32_t va = vb & 0x7FFFFFFFu;
+    if (sa != 0u && va != 0u && sa < 0x7F800000u && va < 0x7F800000u)
+        return pqx_bf16_ffrom(utq_h16_exact_finite<8, 23, 127>(sb, vb, row_e));
+    return pqx_d2f_rn(ldexp(static_cast<double>(s) * static_cast<double>(sv), row_e));
+}
+
+// Mode H16: ldexp(FP64(s) * FP64(sv), e) to the output format with one rounding, then the bias rule
+__device__ __forceinline__ void utq_store_h16(void* out, int64_t i, float s, float sv, int e, const void* bias, int64_t bi, int fmt)
 {
     if (fmt == kUtqOutF32)
     {
-        const float v = pqx_d2f_rn(y);
+        const float v = utq_h16_elem_f32(s, sv, e);
         static_cast<float*>(out)[i] = bias ? pqx_bf16_fadd(v, static_cast<const float*>(bias)[bi]) : v;
         return;
     }
     const bool bf = fmt == kUtqOutBF16;
-    uint16_t v = bf ? utq_d2n<7, 127>(y) : utq_d2n<10, 15>(y);
+    uint16_t v = utq_h16_elem_16(s, sv, e, bf);
     if (bias)
     {
-        const float s = pqx_bf16_fadd(utq_h2f(v, bf), utq_h2f(static_cast<const uint16_t*>(bias)[bi], bf));
-        v = bf ? pqx_f32_to_bf16(s) : pqx_f32_to_f16(s);
+        const float b = pqx_bf16_fadd(utq_h2f(v, bf), utq_h2f(static_cast<const uint16_t*>(bias)[bi], bf));
+        v = bf ? pqx_f32_to_bf16(b) : pqx_f32_to_f16(b);
     }
     static_cast<uint16_t*>(out)[i] = v;
 }

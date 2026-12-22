@@ -78,7 +78,9 @@ a plan refuses a device without matching native code.
 - `Utq1LinearPlan(trellises, su, sv, k2)`: 1 to 4 leaves of one input, each with its own scale dtype.
   - `run_into(x, out, work, bias=None)`: `M <= 8` rows use mode F32 (`q = RN32(x * su)`, FP32 sums,
     `y = RN32(acc * sv)`). More rows use mode H16 (a power-of-two row exponent, FP16 operands, m16n8k16 or gfx12
-    WMMA, FP32 sums, one FP64-to-output rounding). Both modes split K when the grid underfills the device (a stateless
+    WMMA, FP32 sums, one exact rounding to the output). Up to `info()["tile_last_m"]` rows the fused tiles of
+    `csrc/utq/utq_tile.cuh` decode, multiply and store in one launch; more rows decode the weights once into a
+    strip of the workspace. Both modes split K when the grid underfills the device (a stateless
     two-pass sum into the workspace, then `utq_splitk_reduce` in slice order); `info()` reports the factors
     (`ksplit_m1/m2/m4/m8`, `mma_ksplit_m16/m64/m512`). The bias is added to the rounded output and rounded again.
   - `columns_into(x, ids, out, work, bias=None)`: selected output columns (mode F32). An invalid id gives -inf.

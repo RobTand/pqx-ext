@@ -38,6 +38,7 @@ static void utq_launched(const char* who)
 }
 
 using UtqKernel = void (*)(UtqLinearParams);
+static const UtqKernel kUtqTileKernels[kUtqTiles] = {utq_tile_x, utq_tile_s, utq_tile_m, utq_tile_l};
 
 static cudaStream_t utq_stream(int device) { return at::cuda::getCurrentCUDAStream(device).stream(); }
 
@@ -102,7 +103,7 @@ static void utq_blas_set_workspace(cublasHandle_t h, void* ws, size_t bytes)
 }
 // Plan-construction-time (outside graph capture) hipblasLt heuristic selector for large prefill shapes.
 // On gfx1201, heur[0] can pick a suboptimal tile (e.g. MT64x64x64 at 108 TF vs heur[6] at 131 TF on down_proj).
-// Times up to 10 heuristic candidates once per unique (n_strip, m_strip, k) per device using an RAII temporary buffer
+// Times up to 10 heuristic candidates per unique (n_strip, m_strip, k) and device using an RAII temporary buffer
 // and publishes a candidate in slot.lt_cache only after warmup, timed execution and event completion succeed.
 // run_into performs strictly read-only lookup and falls back to prepared hipBLAS with caller workspace on any miss.
 static void utq_hipblaslt_tune_shape(int device, int n_strip, int m_strip, int k)
@@ -114,14 +115,15 @@ static void utq_hipblaslt_tune_shape(int device, int n_strip, int m_strip, int k
     const UtqHipBlasLtKey key{n_strip, m_strip, k};
     if (slot.lt_cache.find(key) != slot.lt_cache.end()) return;
 
+    const int lda = static_cast<int>(utq_lda(k));
     UtqHipBlasLtEntry e{};
     if (hipblasLtMatmulDescCreate(&e.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) return;
     hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
     const bool ok =
         hipblasLtMatmulDescSetAttribute(e.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == HIPBLAS_STATUS_SUCCESS &&
         hipblasLtMatmulDescSetAttribute(e.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == HIPBLAS_STATUS_SUCCESS &&
-        hipblasLtMatrixLayoutCreate(&e.a_layout, HIP_R_16F, k, n_strip, k) == HIPBLAS_STATUS_SUCCESS &&
-        hipblasLtMatrixLayoutCreate(&e.b_layout, HIP_R_16F, k, m_strip, k) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&e.a_layout, HIP_R_16F, k, n_strip, lda) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&e.b_layout, HIP_R_16F, k, m_strip, lda) == HIPBLAS_STATUS_SUCCESS &&
         hipblasLtMatrixLayoutCreate(&e.c_layout, HIP_R_32F, n_strip, m_strip, n_strip) == HIPBLAS_STATUS_SUCCESS;
     hipblasLtMatmulHeuristicResult_t heur[12]{};
     int returned = 0;
@@ -144,8 +146,8 @@ static void utq_hipblaslt_tune_shape(int device, int n_strip, int m_strip, int k
                 if (buf) (void) hipFree(buf);
             }
         } tg;
-        const size_t w_b = static_cast<size_t>(utq_align(static_cast<int64_t>(n_strip) * k * 2));
-        const size_t a_b = static_cast<size_t>(utq_align(static_cast<int64_t>(m_strip) * k * 2));
+        const size_t w_b = static_cast<size_t>(utq_align(static_cast<int64_t>(n_strip) * lda * 2));
+        const size_t a_b = static_cast<size_t>(utq_align(static_cast<int64_t>(m_strip) * lda * 2));
         const size_t c_b = static_cast<size_t>(utq_align(static_cast<int64_t>(m_strip) * n_strip * 4));
         const size_t ws_b = static_cast<size_t>(kUtqBlasWsBytes);
         if (hipStreamCreateWithFlags(&tg.st, hipStreamNonBlocking) == hipSuccess &&
@@ -162,8 +164,9 @@ static void utq_hipblaslt_tune_shape(int device, int n_strip, int m_strip, int k
             const float alpha = 1.0f, beta = 0.0f;
             float best_ms = 1e30f;
             const int n_try = returned < 10 ? returned : 10;
-            for (int h = 0; h < n_try; ++h)
+            for (int i = 0; i < 3 * n_try; ++i)                       // three rounds, the best time of each: the first one finds an idle clock
             {
+                const int h = i % n_try;
                 if (heur[h].state != HIPBLAS_STATUS_SUCCESS || heur[h].workspaceSize > ws_b) continue;
                 if (hipblasLtMatmul(slot.lt, e.desc, &alpha, w_p, e.a_layout, a_p, e.b_layout,
                                     &beta, c_p, e.c_layout, c_p, e.c_layout,
@@ -215,7 +218,9 @@ static void utq_blas_prepare_device(int device)
     std::lock_guard<std::mutex> lk(slot.mu);
     if (slot.prepared) return;
 #if !PQX_HIP
-    // Opt in 48 KiB dynamic shared memory for the fused prefill GEMM and large-K single-pass row_exp once outside capture.
+    // Opt in the dynamic shared memory of the fused tiles, the prefill GEMM and the large-K single-pass row_exp once outside capture.
+    for (int t = 0; t < kUtqTiles; ++t)
+        UTQ_CUDA(cudaFuncSetAttribute(kUtqTileKernels[t], cudaFuncAttributeMaxDynamicSharedMemorySize, utq_tile_smem(t, 16)));
     UTQ_CUDA(cudaFuncSetAttribute(utq_prefill_gemm, cudaFuncAttributeMaxDynamicSharedMemorySize, kUtqPrefillGemmSmem));
     UTQ_CUDA(cudaFuncSetAttribute(utq_row_exp, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
     slot.prepared = true;
@@ -342,13 +347,14 @@ static void utq_blas_gemm_tn(int device, cudaStream_t st, void* blas_ws, size_t 
     TORCH_CUDABLAS_CHECK(cublasSetStream(slot.h, st));
     utq_blas_set_workspace(slot.h, blas_ws, blas_ws_bytes);
     TORCH_CUDABLAS_CHECK(cublasSetPointerMode(slot.h, CUBLAS_POINTER_MODE_HOST));
-    // Row-major C[m_strip, n_strip] = A[m_strip, k] @ W[n_strip, k]^T
+    const int lda = static_cast<int>(utq_lda(k));
+    // Row-major C[m_strip, n_strip] = A[m_strip, k] @ W[n_strip, k]^T, rows of A and W at stride lda
     // Col-major view: C_cm[n_strip, m_strip] = W_cm[k, n_strip]^T @ A_cm[k, m_strip]
     TORCH_CUDABLAS_CHECK(cublasGemmEx(
         slot.h, CUBLAS_OP_T, CUBLAS_OP_N,
         n_strip, m_strip, k,
-        &alpha, w16, CUDA_R_16F, k,
-                a16, CUDA_R_16F, k,
+        &alpha, w16, CUDA_R_16F, lda,
+                a16, CUDA_R_16F, lda,
         &beta,  c32, CUDA_R_32F, n_strip,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
@@ -430,14 +436,13 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
                 " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
     UTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     slots_.sms = num_sms_;
-    const UtqKernel gemvs[4] = {utq_gemv_r1, utq_gemv_r2, utq_gemv_r4, utq_gemv_r8};
-    const UtqKernel mmas[3] = {utq_mma_small, utq_mma_tiled_c2, utq_mma_tiled_c1};
-    for (int i = 0; i < 7; ++i)                                       // the split-K choice fills these slots
+    slots_.target = target_;
+    const UtqKernel kernels[5] = {utq_gemv_r1, utq_gemv_r2, utq_gemv_r4, utq_gemv_r8, utq_mma_small};
+    for (int i = 0; i < 5; ++i)                                       // the split-K choice fills these slots
     {
-        const UtqKernel k = i < 4 ? gemvs[i] : mmas[i - 4];
         int occ = 0;
-        UTQ_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k, kUtqThreads, 0));
-        (i < 4 ? slots_.gemv[i] : slots_.mma[i - 4]) = static_cast<int64_t>(num_sms_) * (occ > 0 ? occ : 1);
+        UTQ_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernels[i], kUtqThreads, 0));
+        (i < 4 ? slots_.gemv[i] : slots_.small) = static_cast<int64_t>(num_sms_) * (occ > 0 ? occ : 1);
     }
     shape_.num_leaves = static_cast<int>(J);
     shape_.K = su[0].defined() ? su[0].numel() : 0;
@@ -448,7 +453,7 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
     }
     const char* why = utq_check_shape(shape_);
     TORCH_CHECK(why == nullptr, who, ": ", why);
-    int rep[kUtqMaxLeaves] = {}, row[kUtqMaxLeaves] = {}, distinct = 0, group = 0, col = 0;
+    int rep[kUtqMaxLeaves] = {}, row[kUtqMaxLeaves] = {}, distinct = 0, group = 0, tile = 0, col = 0;
     for (size_t i = 0; i < J; ++i)
     {
         const int64_t K = shape_.K, N = shape_.n[i];
@@ -468,20 +473,24 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
         leaf_[i] = UtqLeaf{reinterpret_cast<const uint32_t*>(trellises[i].data_ptr()),
                             reinterpret_cast<const uint16_t*>(su[i].data_ptr()), reinterpret_cast<const uint16_t*>(sv[i].data_ptr()),
                             static_cast<int>(N), col, static_cast<int>(k2[i]), row[rep[i]], group, sdt == at::kBFloat16};
+        tile_leaf_[i] = leaf_[i];
+        tile_leaf_[i].group_begin = tile;
+        k2_max_ = k2[i] > k2_max_ ? static_cast<int>(k2[i]) : k2_max_;
         group += static_cast<int>(utq_cdiv(N, kUtqGroupCols));
+        tile += static_cast<int>(utq_cdiv(N, kUtqTileBN));
         col += static_cast<int>(N);
         planes_[3 * i] = span_of(trellises[i], "trellis");
         planes_[3 * i + 1] = span_of(su[i], "su");
         planes_[3 * i + 2] = span_of(sv[i], "sv");
     }
-    for (size_t i = J; i < kUtqMaxLeaves; ++i) leaf_[i] = leaf_[0];
+    for (size_t i = J; i < kUtqMaxLeaves; ++i) { leaf_[i] = leaf_[0]; tile_leaf_[i] = tile_leaf_[0]; }
     shape_.num_su = distinct;
     total_groups_ = group;
     trellises_ = trellises;
     su_ = su;
     sv_ = sv;
 #if PQX_HIP
-    if (shape_.K <= kUtqBlasMaxK)
+    if (shape_.K <= kUtqDenseMaxK)
     {
         for (int li0 = 0; li0 < shape_.num_leaves; )
         {
@@ -489,11 +498,11 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
             int li1 = li0 + 1;
             while (li1 < shape_.num_leaves && leaf_[li1].su_idx == su_idx) ++li1;
             const int n_span = (leaf_[li1 - 1].col_offset + leaf_[li1 - 1].n) - leaf_[li0].col_offset;
-            const int64_t ms_probe[3] = {4096, 2048, 512};
+            const int64_t ms_probe[3] = {4096, 2048, 1024};
             for (int pi = 0; pi < 3; ++pi)
             {
                 int64_t ns = 0, ms = 0;
-                utq_blas_strips(ms_probe[pi], shape_.K, n_span, ns, ms);
+                utq_dense_strips(ms_probe[pi], shape_.K, n_span, ns, ms);
                 const int64_t ns_list[2] = {ns, n_span % ns};
                 const int64_t ms_list[2] = {ms, ms_probe[pi] % ms};
                 for (int ni = 0; ni < 2; ++ni)
@@ -584,6 +593,7 @@ void Utq1LinearPlan::prepare(Call& c, const at::Tensor& x, const at::Tensor& out
     p.out = out.data_ptr();
     p.m = static_cast<int>(c.M);
     p.k = static_cast<int>(shape_.K);
+    p.lda = static_cast<int>(utq_lda(shape_.K));
     p.num_leaves = shape_.num_leaves;
     p.num_su = shape_.num_su;
     p.ksplit = 1;
@@ -615,7 +625,7 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
     p.partials = l.ksplit > 1 ? reinterpret_cast<float*>(wb + l.partials) : nullptr;
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = utq_stream(device_);
-    if (l.rows)
+    if (l.route == kUtqRouteGemv)
     {
         const dim3 grid(static_cast<unsigned>(p.total_groups), 1, static_cast<unsigned>(p.ksplit));
         const UtqKernel gemv = l.rows == 1 ? utq_gemv_r1 : l.rows == 2 ? utq_gemv_r2 : l.rows == 4 ? utq_gemv_r4 : utq_gemv_r8;
@@ -625,7 +635,7 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
     else
     {
         p.row_exp = reinterpret_cast<int32_t*>(wb + l.row_exp);
-        p.a16 = reinterpret_cast<uint16_t*>(wb + l.a16);
+        p.a16 = l.a16 ? reinterpret_cast<uint16_t*>(wb + l.a16) : nullptr;
         p.h16 = 1;
         const unsigned su_grid = (c.M < 128 && p.num_su > 1) ? static_cast<unsigned>(p.num_su) : 1u;
         const dim3 re_grid(static_cast<unsigned>(utq_grid1d(c.M)), su_grid);
@@ -637,13 +647,30 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
                                   : 0u;
         utq_row_exp<<<re_grid, kUtqThreads, row_exp_smem, st>>>(p);
         utq_launched(who);
-        if (l.blas)
+        if (l.route == kUtqRouteSmall)
+        {
+            utq_mma_small<<<dim3(static_cast<unsigned>(p.total_groups), 1, static_cast<unsigned>(p.ksplit)), kUtqThreads, 0, st>>>(p);
+            utq_launched(who);
+        }
+        else if (l.route == kUtqRouteTile)
+        {
+            const int64_t cols = utq_tile_cols(shape_), per = kUtqGrid1D / cols;     // row blocks of one launch
+            UtqLinearParams t = p;
+            for (int i = 0; i < kUtqMaxLeaves; ++i) t.leaf[i] = tile_leaf_[i];
+            t.total_groups = static_cast<int>(cols);
+            const UtqKernel tile = kUtqTileKernels[l.tile];
+            const size_t smem = static_cast<size_t>(utq_tile_smem(l.tile, k2_max_));
+            for (int64_t rb = 0; rb < l.row_blocks; rb += per)
+            {
+                t.row_base = static_cast<int>(rb * l.bm);
+                const int64_t n = l.row_blocks - rb < per ? l.row_blocks - rb : per;
+                tile<<<dim3(static_cast<unsigned>(n * cols), 1, static_cast<unsigned>(t.ksplit)), kUtqThreads, smem, st>>>(t);
+                utq_launched(who);
+            }
+        }
+        else
         {
             uint16_t* w16 = reinterpret_cast<uint16_t*>(wb + l.w16);
-#if PQX_HIP
-            float* c32 = reinterpret_cast<float*>(wb + l.c32);
-            void* blas_ws = wb + l.blas_ws;
-#endif
             for (int li0 = 0; li0 < shape_.num_leaves; )
             {
                 const int su_idx = leaf_[li0].su_idx;
@@ -652,12 +679,11 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
                 const int col_span_begin = leaf_[li0].col_offset;
                 const int n_span = (leaf_[li1 - 1].col_offset + leaf_[li1 - 1].n) - col_span_begin;
                 int64_t n_strip = 0, m_strip = 0;
-                utq_blas_strips(c.M, shape_.K, n_span, n_strip, m_strip);
-                TORCH_CHECK(l.w16 + utq_align(n_strip * shape_.K * 2) <= l.c32 &&
-                            l.c32 + utq_align(m_strip * n_strip * 4) <= l.blas_ws &&
-                            l.blas_ws + utq_align(kUtqBlasWsBytes) <= l.total,
-                            who, ": BLAS strip exceeds checked workspace layout");
-                const uint16_t* a16_s = p.a16 + static_cast<int64_t>(su_idx) * c.M * shape_.K;
+                utq_dense_strips(c.M, shape_.K, n_span, n_strip, m_strip);
+                TORCH_CHECK(l.w16 + utq_align(n_strip * p.lda * 2) <= (l.route == kUtqRouteBlas ? l.c32 : l.total) &&
+                            (l.route != kUtqRouteBlas || l.c32 + utq_align(m_strip * n_strip * 4) <= l.blas_ws),
+                            who, ": dequant strip exceeds checked workspace layout");
+                const uint16_t* a16_s = p.a16 + static_cast<int64_t>(su_idx) * c.M * p.lda;
                 const int32_t* re_s = p.row_exp + static_cast<int64_t>(su_idx) * c.M;
                 for (int64_t n0 = 0; n0 < n_span; n0 += n_strip)
                 {
@@ -666,7 +692,8 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
                     for (int i = 0; i < kUtqMaxLeaves; ++i) dp.leaf[i] = leaf_[i];
                     dp.w16 = w16;
                     dp.num_leaves = shape_.num_leaves;
-                    dp.k = static_cast<int>(shape_.K);
+                    dp.k = p.k;
+                    dp.lda = p.lda;
                     dp.col_begin = col_span_begin + static_cast<int>(n0);
                     dp.n_strip = cur_n;
                     dp.tiles_k = static_cast<int>(shape_.K / 16);
@@ -675,41 +702,33 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
                     utq_dequant_nk<<<deq_blocks, kUtqThreads, 0, st>>>(dp);
                     utq_launched(who);
 #if !PQX_HIP
-                    const int64_t grid_n = utq_cdiv(cur_n, kUtqPrefillGemmBN);
-                    const int64_t max_m_tiles = kUtqGrid1D / grid_n;
-                    const int64_t max_m_grid = (max_m_tiles > 0 ? max_m_tiles : 1) * kUtqPrefillGemmBM;
-                    const int64_t max_m_u32 = ((int64_t(1) << 31) / shape_.K) & ~int64_t(kUtqPrefillGemmBM - 1);
-                    const int64_t max_m_u32_clamped = max_m_u32 >= kUtqPrefillGemmBM ? max_m_u32 : kUtqPrefillGemmBM;
-                    const int64_t max_m_chunk = max_m_grid < max_m_u32_clamped ? max_m_grid : max_m_u32_clamped;
-                    const int64_t out_elem_b = p.out_fmt == kUtqOutF32 ? 4 : 2;
-                    for (int64_t m0 = 0; m0 < c.M; m0 += max_m_chunk)
+                    // row chunks of 32-bit block counts and element offsets
+                    const int64_t grid_n = utq_cdiv(cur_n, kUtqTileBN);
+                    const int64_t per_grid = kUtqGrid1D / grid_n, per_u32 = (int64_t(1) << 31) / p.lda / kUtqPrefillGemmBM;
+                    const int64_t chunk = (per_grid < per_u32 ? per_grid : per_u32) * kUtqPrefillGemmBM;   // K <= kUtqDenseMaxK: >= 1 tile
+                    for (int64_t m0 = 0; m0 < c.M; m0 += chunk)
                     {
-                        const int64_t cur_m = c.M - m0 < max_m_chunk ? c.M - m0 : max_m_chunk;
-                        UtqPrefillGemmParams gp{};
-                        for (int i = 0; i < kUtqMaxLeaves; ++i) gp.leaf[i] = leaf_[i];
-                        gp.a16 = a16_s + m0 * shape_.K;
+                        UtqPrefillGemmParams gp;
+                        static_cast<UtqLinearParams&>(gp) = p;
+                        gp.a16 = const_cast<uint16_t*>(a16_s) + m0 * p.lda;
                         gp.w16 = w16;
-                        gp.row_exp = re_s + m0;
-                        gp.bias = p.bias;
-                        gp.out = static_cast<uint8_t*>(p.out) + m0 * p.n_total * out_elem_b;
-                        gp.num_leaves = shape_.num_leaves;
-                        gp.m = static_cast<int>(cur_m);
-                        gp.k = static_cast<int>(shape_.K);
-                        gp.n_total = p.n_total;
+                        gp.row_exp = const_cast<int32_t*>(re_s) + m0;
+                        gp.out = static_cast<uint8_t*>(p.out) + m0 * p.n_total * (p.out_fmt == kUtqOutF32 ? 4 : 2);
+                        gp.m = static_cast<int>(c.M - m0 < chunk ? c.M - m0 : chunk);
                         gp.col_begin = dp.col_begin;
                         gp.n_strip = cur_n;
-                        gp.out_fmt = p.out_fmt;
-                        const unsigned gemm_blocks = static_cast<unsigned>(utq_cdiv(cur_m, kUtqPrefillGemmBM) * grid_n);
-                        utq_prefill_gemm<<<gemm_blocks, kUtqThreads, kUtqPrefillGemmSmem, st>>>(gp);
+                        const unsigned blocks = static_cast<unsigned>(utq_cdiv(gp.m, kUtqPrefillGemmBM) * grid_n);
+                        utq_prefill_gemm<<<blocks, kUtqThreads, kUtqPrefillGemmSmem, st>>>(gp);
                         utq_launched(who);
                     }
 #else
                     for (int64_t m0 = 0; m0 < c.M; m0 += m_strip)
                     {
                         const int cur_m = static_cast<int>(c.M - m0 < m_strip ? c.M - m0 : m_strip);
-                        utq_blas_gemm_tn(device_, st, blas_ws, static_cast<size_t>(kUtqBlasWsBytes),
+                        float* c32 = reinterpret_cast<float*>(wb + l.c32);
+                        utq_blas_gemm_tn(device_, st, wb + l.blas_ws, static_cast<size_t>(kUtqBlasWsBytes),
                                          cur_m, cur_n, static_cast<int>(shape_.K),
-                                         a16_s + m0 * shape_.K, w16, c32);
+                                         a16_s + m0 * p.lda, w16, c32);
                         UtqPrefillEpiParams ep{};
                         for (int i = 0; i < kUtqMaxLeaves; ++i) ep.leaf[i] = leaf_[i];
                         ep.c32 = c32;
@@ -733,19 +752,6 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
                 }
                 li0 = li1;
             }
-        }
-        else
-        {
-            const UtqKernel mma = l.bm == 16 ? utq_mma_small : l.bm == 64 ? utq_mma_tiled_c2 : utq_mma_tiled_c1;
-            for (int64_t rb = 0; rb < l.row_blocks; rb += kUtqGridY)       // grid.y parts of at most 65535 row blocks
-            {
-                p.row_base = static_cast<int>(rb * l.bm);
-                const int64_t n = l.row_blocks - rb < kUtqGridY ? l.row_blocks - rb : kUtqGridY;
-                mma<<<dim3(static_cast<unsigned>(p.total_groups), static_cast<unsigned>(n), static_cast<unsigned>(p.ksplit)),
-                      kUtqThreads, 0, st>>>(p);
-                utq_launched(who);
-            }
-            p.row_base = 0;
         }
     }
     if (p.ksplit > 1)
@@ -801,10 +807,10 @@ std::vector<at::Tensor> Utq1LinearPlan::resident_tensors() const
 std::map<std::string, int64_t> Utq1LinearPlan::info() const
 {
     std::map<std::string, int64_t> d = {{"abi", kUtq1AbiVersion}, {"target", target_}, {"m_gemv", kUtqMGemv}, {"lut", 0},
-        {"group_cols", kUtqGroupCols}, {"tile_bm_small", 16}, {"tile_bm_c2", 64}, {"tile_bm_c1", 128}, {"tile_bk", kUtqMmaBK},
+        {"group_cols", kUtqGroupCols}, {"tile_cols", kUtqTileBN}, {"tile_last_m", utq_tile_last_m(target_, shape_.K)},
         {"num_leaves", shape_.num_leaves}, {"k", shape_.K}, {"n_total", utq_total_n(shape_)}, {"num_su", shape_.num_su},
         {"num_sms", num_sms_}, {"device", device_}, {"total_groups", total_groups_},
-        {"slots_gemv_r1", slots_.gemv[0]}, {"slots_gemv_r8", slots_.gemv[3]}, {"slots_mma_c2", slots_.mma[1]}, {"slots_mma_c1", slots_.mma[2]}, {"sms", slots_.sms}};
+        {"slots_gemv_r1", slots_.gemv[0]}, {"slots_gemv_r8", slots_.gemv[3]}, {"slots_mma_small", slots_.small}, {"sms", slots_.sms}};
     for (int i = 0; i < shape_.num_leaves; ++i) d["scale_bf16_" + std::to_string(i)] = leaf_[i].scale_bf16;
     for (const int64_t m : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512})     // the split factor of each route at sample row counts
     {
