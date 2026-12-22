@@ -149,9 +149,9 @@ def sdist_egg_info_and_version_never_import_torch():
                                 text=True, env={k: v for k, v in os.environ.items() if k not in ("CUDA_HOME", "ROCM_HOME")})
             assert cp.returncode == 0, (argv, cp.stderr[-1500:])
         (rel,) = S.hip_stage_patches()   # the sdist ships the vendored source unchanged; only ROCm staging rewrites it
-        with tarfile.open(out / "pqx_ext-0.3.0.dev0.tar.gz") as tf:
+        with tarfile.open(out / "pqx_ext-0.3.0.tar.gz") as tf:
             names = [m.name.split("/", 1)[1] for m in tf.getmembers() if m.isfile()]
-            assert tf.extractfile(f"pqx_ext-0.3.0.dev0/csrc/{rel.as_posix()}").read() == (ROOT / "csrc" / rel).read_bytes()
+            assert tf.extractfile(f"pqx_ext-0.3.0/csrc/{rel.as_posix()}").read() == (ROOT / "csrc" / rel).read_bytes()
         csrc = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "csrc").rglob("*") if p.is_file())
         assert sorted(n for n in names if n.startswith("csrc/")) == csrc, "sdist csrc/ differs from the tree"
         assert {"setup.py", "manifest.json", "pqx_ext/__init__.py", "LICENSE"} <= set(names)
@@ -528,6 +528,122 @@ def gcc_objects_carry_no_host_path():
         assert res["control"][2] and str(dep) in "\n".join(res["control"][2]), res["control"][2]
         assert not res["mapped_only"][2], res["mapped_only"][2]
         assert len(res["mapped_mix"][2]) == 1 and "[$ORIGIN]" in res["mapped_mix"][2][0], res["mapped_mix"][2]
+
+
+def _load_tool(name: str):
+    spec = importlib.util.spec_from_file_location(f"pqx_tool_{name}", ROOT / "tools" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@test
+def retag_wheel_rewrites_tags_metadata_record_and_checks_needed():
+    import csv
+    import zipfile
+
+    rw = _load_tool("retag_wheel")
+    rw.check_needed_list(
+        ["libc.so.6", "libstdc++.so.6", "libtorch_cuda.so", "libcudart.so.13", "libcublas.so.13"],
+        ["$ORIGIN", "$ORIGIN/../torch/lib"],
+        "cuda_ok",
+    )
+    rw.check_needed_list(
+        ["libc.so.6", "libamdhip64.so.7", "libhipblas.so.3", "libhipblaslt.so.1", "libtorch_hip.so"],
+        [],
+        "rocm_ok",
+    )
+    for bad_needed, bad_rpath, needle in (
+        (["libc.so.6", "libfoo_private.so.1"], [], "disallowed DT_NEEDED"),
+        (["libc.so.6"], ["/opt/private/lib"], "disallowed RPATH"),
+    ):
+        try:
+            rw.check_needed_list(bad_needed, bad_rpath, "bad")
+            raise AssertionError(f"accepted {bad_needed} {bad_rpath}")
+        except ValueError as exc:
+            assert needle in str(exc), str(exc)
+
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td)
+        raw_whl = tp / "pqx_ext-0.3.0-cp312-cp312-linux_x86_64.whl"
+        with zipfile.ZipFile(raw_whl, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("pqx_ext/__init__.py", b'__version__ = "0.3.0"\n')
+            z.writestr("pqx_ext/_C.cpython-312-x86_64-linux-gnu.so", b"not-an-elf")
+            z.writestr(
+                "pqx_ext-0.3.0.dist-info/METADATA",
+                b"Metadata-Version: 2.4\nName: pqx-ext\nVersion: 0.3.0\nLicense-Expression: MIT\n\nBody\n",
+            )
+            z.writestr(
+                "pqx_ext-0.3.0.dist-info/WHEEL",
+                b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: false\nTag: cp312-cp312-linux_x86_64\n",
+            )
+            z.writestr("pqx_ext-0.3.0.dist-info/RECORD", b"")
+
+        # CUDA manylinux retag (skipping readelf on synthetic bytes)
+        cuda_whl = rw.retag_wheel(raw_whl, manylinux="manylinux_2_39", check_elf=False)
+        assert cuda_whl.name == "pqx_ext-0.3.0-cp312-cp312-manylinux_2_39_x86_64.whl"
+        assert not raw_whl.exists() and cuda_whl.is_file()
+        with zipfile.ZipFile(cuda_whl) as z:
+            assert "Tag: cp312-cp312-manylinux_2_39_x86_64" in z.read("pqx_ext-0.3.0.dist-info/WHEEL").decode()
+            rows = dict((r[0], (r[1], r[2])) for r in csv.reader(z.read("pqx_ext-0.3.0.dist-info/RECORD").decode().splitlines()))
+            assert rows["pqx_ext-0.3.0.dist-info/RECORD"] == ("", "")
+            for member, (digest, size) in rows.items():
+                if member.endswith("/RECORD"):
+                    continue
+                payload = z.read(member)
+                assert digest == rw._record_hash(payload) and size == str(len(payload)), (member, digest, size)
+
+        # ROCm local-version retag
+        rocm_whl = rw.retag_wheel(cuda_whl, manylinux="manylinux_2_39", local_version="rocm71", check_elf=False)
+        assert rocm_whl.name == "pqx_ext-0.3.0+rocm71-cp312-cp312-manylinux_2_39_x86_64.whl"
+        assert not cuda_whl.exists() and rocm_whl.is_file()
+        with zipfile.ZipFile(rocm_whl) as z:
+            meta = z.read("pqx_ext-0.3.0+rocm71.dist-info/METADATA").decode()
+            assert "Version: 0.3.0+rocm71" in meta and "Body" in meta, meta
+            assert "Tag: cp312-cp312-manylinux_2_39_x86_64" in z.read("pqx_ext-0.3.0+rocm71.dist-info/WHEEL").decode()
+            assert not any(n.startswith("pqx_ext-0.3.0.dist-info/") for n in z.namelist())
+
+        # Real ELF check via g++ + readelf when available
+        if shutil.which("g++") and shutil.which("readelf"):
+            c_src, so_out = tp / "ok.cpp", tp / "ok.so"
+            c_src.write_text('extern "C" int pqx_retag_probe(int x) { return x + 1; }\n')
+            cp = subprocess.run(["g++", "-shared", "-fPIC", str(c_src), "-o", str(so_out)], capture_output=True, text=True)
+            assert cp.returncode == 0, cp.stderr
+            elf_whl = tp / "pqx_ext-0.3.0-cp312-cp312-linux_x86_64.whl"
+            with zipfile.ZipFile(elf_whl, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                z.writestr("pqx_ext/_C.so", so_out.read_bytes())
+                z.writestr("pqx_ext-0.3.0.dist-info/METADATA", b"Version: 0.3.0\n\n")
+                z.writestr("pqx_ext-0.3.0.dist-info/WHEEL", b"Tag: cp312-cp312-linux_x86_64\n")
+                z.writestr("pqx_ext-0.3.0.dist-info/RECORD", b"")
+            checked = rw.retag_wheel(elf_whl, manylinux="manylinux_2_39", check_elf=True)
+            assert checked.name == "pqx_ext-0.3.0-cp312-cp312-manylinux_2_39_x86_64.whl"
+
+
+@test
+def generate_pep503_filters_rocm_and_cu130_with_hashes():
+    gp = _load_tool("generate_pep503")
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td)
+        sums = tp / "SHA256SUMS"
+        sums.write_text(
+            "\n".join([
+                "a" * 64 + "  pqx_ext-0.3.0.tar.gz",
+                "b" * 64 + "  pqx_ext-0.3.0-cp312-cp312-manylinux_2_39_x86_64.whl",
+                "c" * 64 + "  pqx_ext-0.3.0+rocm71-cp312-cp312-manylinux_2_39_x86_64.whl",
+                "d" * 64 + "  pqx-ext-cuda-x86_64-cp3.12-cu130-utq_gate.json",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        rocm_out, cu_out = tp / "rocm.html", tp / "cu130.html"
+        base = "https://github.com/RobTand/pqx-ext/releases/download/v0.3.0"
+        assert gp.main(["--sha256sums", str(sums), "--base-url", base, "--match", "rocm", "--out", str(rocm_out)]) == 0
+        assert gp.main(["--sha256sums", str(sums), "--base-url", base, "--match", "cu130", "--out", str(cu_out)]) == 0
+        rocm_html, cu_html = rocm_out.read_text(encoding="utf-8"), cu_out.read_text(encoding="utf-8")
+        assert "pqx_ext-0.3.0%2Brocm71-cp312-cp312-manylinux_2_39_x86_64.whl#sha256=" + "c" * 64 in rocm_html
+        assert "tar.gz" not in rocm_html and "utq_gate.json" not in rocm_html and "b" * 64 not in rocm_html
+        assert "pqx_ext-0.3.0.tar.gz#sha256=" + "a" * 64 in cu_html
+        assert "pqx_ext-0.3.0-cp312-cp312-manylinux_2_39_x86_64.whl#sha256=" + "b" * 64 in cu_html
+        assert "+rocm" not in cu_html and "utq_gate.json" not in cu_html
 
 
 def main() -> int:

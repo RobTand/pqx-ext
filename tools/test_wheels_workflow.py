@@ -107,15 +107,24 @@ def arch_check(job_name):
 def test_triggers():
     trig = on("wheels.yml")
     assert set(trig) == {"workflow_dispatch", "push"} and trig["push"] == {"tags": ["v*"]}, f"wheels.yml triggers {trig}"
+    rtrig = on("release.yml")
+    assert rtrig == {"push": {"tags": ["v*"]}}, f"release.yml triggers {rtrig}"
     for name in WF:
         assert "pull_request_target" not in on(name), f"{name}: pull_request_target"
 
 
 def test_permissions_and_timeouts():
+    release_perms = {
+        "publish": {"id-token": "write"},
+        "github-release": {"contents": "write"},
+    }
     for name in WF:
         assert WF[name].get("permissions") == {}, f"{name}: top-level permissions must be {{}}"
         for j, job in jobs(name).items():
-            assert job.get("permissions") == {"contents": "read"}, f"{name}: job {j} permissions {job.get('permissions')}"
+            want = release_perms.get(j, {"contents": "read"}) if name == "release.yml" else {"contents": "read"}
+            assert job.get("permissions") == want, f"{name}: job {j} permissions {job.get('permissions')} != {want}"
+            if name == "release.yml" and j in release_perms:
+                assert job.get("if") == "github.repository == 'RobTand/pqx-ext'", f"{name}: {j} missing repo guard"
             t = job.get("timeout-minutes")
             assert isinstance(t, int) and t > 0, f"{name}: job {j} timeout-minutes {t!r}"
 
@@ -123,9 +132,10 @@ def test_permissions_and_timeouts():
 def test_concurrency():
     for name in WF:
         assert WF[name].get("concurrency", {}).get("group"), f"{name}: no concurrency group"
-    c = WF["wheels.yml"].get("concurrency", {})
-    assert c.get("cancel-in-progress") is False, f"wheels.yml: cancel-in-progress must be false, got {c.get('cancel-in-progress')!r}"
-    assert "github.ref" in c.get("group", ""), f"wheels.yml: concurrency group {c.get('group')!r} is not per ref"
+    for name in ("wheels.yml", "release.yml"):
+        c = WF[name].get("concurrency", {})
+        assert c.get("cancel-in-progress") is False, f"{name}: cancel-in-progress must be false, got {c.get('cancel-in-progress')!r}"
+        assert "github.ref" in c.get("group", ""), f"{name}: concurrency group {c.get('group')!r} is not per ref"
 
 
 def test_actions_pinned_and_checkout():
@@ -298,7 +308,7 @@ def test_sha256sums_locale():
                     seen += 1
                     if not re.search(r"\bLC_ALL=C\b.*\bsha256sum\b", line):
                         bad.append(f"{name}: {j}/{s.get('name')}: SHA256SUMS without LC_ALL=C")
-    assert seen == len(build_jobs()), f"{seen} SHA256SUMS lines for {len(build_jobs())} build jobs"
+    assert seen >= len(build_jobs()), f"{seen} SHA256SUMS lines for {len(build_jobs())} build jobs"
     assert not bad, bad
 
 
@@ -362,7 +372,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--root", type=Path, default=ROOT, help="tree to test (default: this checkout)")
     ROOT = ap.parse_args().root.resolve()
-    for name in ("wheels.yml", "cpu.yml"):
+    for name in ("wheels.yml", "cpu.yml", "release.yml"):
         WF[name] = yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
     tests, failed = [f for n, f in globals().items() if n.startswith("test_")], []
     for fn in tests:

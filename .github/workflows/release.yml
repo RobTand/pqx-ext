@@ -1,0 +1,422 @@
+# pqx-ext release: build sdist + gated CUDA (x86_64/aarch64) & ROCm (x86_64) wheels,
+# publish sdist + CUDA manylinux wheels to PyPI via OIDC, and attach all wheels +
+# gate receipts + PEP 503 index fragments to a GitHub Release.
+#
+# TRIGGER: tag pushes matching `v*` ONLY. Safe to merge before the PyPI project exists.
+# ROUTING: PEP 440 pre-release tags -> TestPyPI (`testpypi`); finals -> PyPI (`pypi`).
+# AUTH: Trusted Publishing (OIDC). No API token, no repository secret.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: preflight + sdist + verify tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      environment: ${{ steps.meta.outputs.environment }}
+      repository_url: ${{ steps.meta.outputs.repository_url }}
+      project_url: ${{ steps.meta.outputs.project_url }}
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Tag commit must be on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "${GITHUB_SHA}^{commit}" "origin/main^{commit}" || {
+            echo "release tag ${GITHUB_REF_NAME} at ${GITHUB_SHA} is not on main" >&2
+            exit 1
+          }
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install build and audit tooling
+        run: python -m pip install --no-cache-dir "setuptools>=77" wheel ninja build twine packaging pyyaml
+
+      - name: Build sdist and run strict audits
+        run: |
+          set -euo pipefail
+          sdist_dir="$RUNNER_TEMP/sdist"
+          python -m build --sdist --no-isolation --outdir "$sdist_dir"
+          shopt -s nullglob
+          found=("$sdist_dir"/*.tar.gz)
+          (( ${#found[@]} == 1 )) || { echo "::error::expected one sdist, found ${#found[@]}"; exit 1; }
+          python -m twine check --strict "${found[0]}"
+          python -I -B tools/test_wheels_workflow.py
+          python -I -B tools/test_packaging.py
+          python -I -B tools/audit_repo.py --check-git --strict-clean --check-workflows --sdist "${found[0]}"
+          (cd "$sdist_dir" && LC_ALL=C sha256sum -- * > SHA256SUMS)
+          (cd "$sdist_dir" && sha256sum --check --strict SHA256SUMS)
+
+      - name: Tag must match the built version
+        id: meta
+        run: |
+          set -euo pipefail
+          python - "$GITHUB_REF_NAME" "$RUNNER_TEMP/sdist" >> "$GITHUB_OUTPUT" <<'PY'
+          import glob, os, sys
+          from packaging.utils import parse_sdist_filename
+          from packaging.version import Version
+
+          tag, sdist_dir = sys.argv[1], sys.argv[2]
+          if not tag.startswith("v"):
+              sys.exit(f"tag {tag!r} must be of the form vX.Y.Z")
+          sdists = glob.glob(os.path.join(sdist_dir, "*.tar.gz"))
+          if len(sdists) != 1:
+              sys.exit(f"expected one sdist, got {sdists}")
+          _, built = parse_sdist_filename(os.path.basename(sdists[0]))
+          want = Version(tag[1:])
+          if want != built:
+              sys.exit(f"tag {tag} means version {want}, but build produced {built}")
+          pre = built.is_prerelease
+          print(f"version={built}")
+          print(f"prerelease={str(pre).lower()}")
+          print(f"environment={'testpypi' if pre else 'pypi'}")
+          print("repository_url=" + ("https://test.pypi.org/legacy/" if pre else "https://upload.pypi.org/legacy/"))
+          print("project_url=" + ("https://test.pypi.org/p/pqx-ext" if pre else "https://pypi.org/p/pqx-ext"))
+          PY
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pqx-ext-sdist
+          path: ${{ runner.temp }}/sdist
+          if-no-files-found: error
+          retention-days: 14
+
+  cuda-wheels:
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ["x86_64", "aarch64"]
+        python-version: ["3.10", "3.11", "3.12"]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PY_VERSION: ${{ matrix.python-version }}
+      ARCH_LIST: "8.0;8.6;8.9;9.0;10.0;12.0;12.1a"
+      IMAGE: nvidia/cuda:13.0.3-devel-ubuntu24.04
+      TORCH_INDEX: https://download.pytorch.org/whl/cu130
+      TORCH_SPEC: torch>=2.9,<2.15
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Free host disk
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift /usr/local/share/boost /usr/local/share/powershell /usr/lib/jvm
+          docker system prune --all --force
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build, gate, retag, and audit CUDA wheel
+        run: |
+          set -euo pipefail
+          DIST_DIR="$RUNNER_TEMP/dist"
+          mkdir -p "$DIST_DIR"
+          docker run -i --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP:/out" -v "$pythonLocation:$pythonLocation:ro" -w /src \
+            -e PY_HOME="$pythonLocation" -e PY_VERSION -e ARCH_LIST -e TORCH_INDEX -e TORCH_SPEC \
+            -e PYTHONDONTWRITEBYTECODE -e PIP_DISABLE_PIP_VERSION_CHECK "$IMAGE" bash -s <<'EOF'
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ binutils ca-certificates
+          (cd / && rm -rf var/lib/apt/lists/*)
+          export LD_LIBRARY_PATH="$PY_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$PY_HOME/bin/python" -m venv /venv
+          export PATH="/venv/bin:$PATH"
+          test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
+          python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
+          python -c 'import torch; print("torch", torch.__version__)'
+          nvcc --version
+          export TORCH_CUDA_ARCH_LIST="$ARCH_LIST" MAX_JOBS="$(nproc)"
+          for m in C optionb ext_rates utq utq_encode native_fp; do
+            PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
+            rm -rf build/temp*
+          done
+          for m in optionb ext_rates utq utq_encode native_fp; do
+            grep -E "ptxas|bytes stack frame|Compiling entry function|Function properties|Used [0-9]+ registers" \
+              "/out/${m}_build.log" > "/out/${m}_ptxas.log"
+          done
+          shopt -s nullglob
+          one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
+          : > /out/gated_so.sha256
+          ENC_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.utq_encode_cuda_arches(os.environ["ARCH_LIST"])))')
+          for m in optionb ext_rates utq utq_encode native_fp; do
+            so=$(one build/lib*/pqx_ext/_${m}.*so)
+            arch="$ARCH_LIST"; [[ "$m" == "utq_encode" ]] && arch="$ENC_ARCH_LIST"
+            python -I -B tools/ptxas_gate.py --ptxas-log "/out/${m}_ptxas.log" --so "$so" --roster "$m" \
+              --expected-arch "$arch" --out "/out/dist/${m}_gate.json"
+            sha256sum "$so" >> /out/gated_so.sha256
+          done
+          python setup.py build_py
+          python setup.py bdist_wheel --skip-build -d /out/dist
+          wheel=$(one /out/dist/pqx_ext-*.whl)
+          wheel=$(python -I -B tools/retag_wheel.py "$wheel" --manylinux manylinux_2_39)
+          python -I -B tools/audit_repo.py --wheel "$wheel" --gated-so /out/gated_so.sha256
+          python -m twine check --strict "$wheel"
+          ls -lh "$wheel"
+          cp /out/gated_so.sha256 /out/dist/
+          cd /out/dist && LC_ALL=C sha256sum -- * > SHA256SUMS
+          EOF
+          shopt -s nullglob
+          wheels=("$DIST_DIR"/pqx_ext-*.whl)
+          (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
+          for f in optionb_gate.json ext_rates_gate.json utq_gate.json utq_encode_gate.json native_fp_gate.json gated_so.sha256; do
+            test -s "$DIST_DIR/$f"
+          done
+          (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pqx-ext-cuda-${{ matrix.arch }}-cp${{ matrix.python-version }}-cu130
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 14
+
+  rocm-wheels:
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PY_VERSION: ${{ matrix.python-version }}
+      PYTORCH_ROCM_ARCH: "gfx1100;gfx1151;gfx1200;gfx1201"
+      IMAGE: rocm/dev-ubuntu-24.04:7.1.1
+      ROCM_HOME: /opt/rocm
+      TORCH_INDEX: https://download.pytorch.org/whl/rocm7.1
+      TORCH_SPEC: torch>=2.10,<2.14
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Free host disk
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift /usr/local/share/boost /usr/local/share/powershell /usr/lib/jvm
+          docker system prune --all --force
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build, gate, retag, and audit ROCm wheel
+        run: |
+          set -euo pipefail
+          DIST_DIR="$RUNNER_TEMP/dist"
+          mkdir -p "$DIST_DIR"
+          docker run -i --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP:/out" -v "$pythonLocation:$pythonLocation:ro" -w /src \
+            -e PY_HOME="$pythonLocation" -e PY_VERSION -e PYTORCH_ROCM_ARCH -e ROCM_HOME -e TORCH_INDEX -e TORCH_SPEC \
+            -e PYTHONDONTWRITEBYTECODE -e PIP_DISABLE_PIP_VERSION_CHECK "$IMAGE" bash -s <<'EOF'
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ binutils ca-certificates \
+            hipblas-dev hipblaslt-dev hipsparse-dev hipsolver-dev
+          (cd / && rm -rf var/lib/apt/lists/*)
+          export LD_LIBRARY_PATH="$PY_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$PY_HOME/bin/python" -m venv /venv
+          export PATH="/venv/bin:$PATH"
+          test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
+          python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
+          python -c 'import torch; print("torch", torch.__version__)'
+          export MAX_JOBS="$(nproc)"
+          for m in C optionb ext_rates utq utq_encode native_fp; do
+            PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
+            rm -rf build/temp*
+          done
+          shopt -s nullglob
+          one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
+          : > /out/gated_so.sha256
+          UTQ_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.utq_rocm_arches(os.environ["PYTORCH_ROCM_ARCH"])))')
+          for m in utq utq_encode native_fp; do
+            so=$(one build/lib*/pqx_ext/_${m}.*so)
+            arch="$UTQ_ARCH_LIST"; [[ "$m" == "native_fp" ]] && arch="$PYTORCH_ROCM_ARCH"
+            python -I -B tools/hip_resource_gate.py --so "$so" --build-log "/out/${m}_build.log" --roster "$m" \
+              --expected-arch "$arch" --out "/out/dist/${m}_hip_gate.json"
+            sha256sum "$so" >> /out/gated_so.sha256
+          done
+          python setup.py build_py
+          python setup.py bdist_wheel --skip-build -d /out/dist
+          wheel=$(one /out/dist/pqx_ext-*.whl)
+          wheel=$(python -I -B tools/retag_wheel.py "$wheel" --manylinux manylinux_2_39 --local-version rocm71)
+          python -I -B tools/audit_repo.py --wheel "$wheel" --gated-so /out/gated_so.sha256 --local-version rocm71
+          python -m twine check --strict "$wheel"
+          ls -lh "$wheel"
+          cp /out/gated_so.sha256 /out/dist/
+          cd /out/dist && LC_ALL=C sha256sum -- * > SHA256SUMS
+          EOF
+          shopt -s nullglob
+          wheels=("$DIST_DIR"/pqx_ext-*.whl)
+          (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
+          for f in utq_hip_gate.json utq_encode_hip_gate.json native_fp_hip_gate.json gated_so.sha256; do
+            test -s "$DIST_DIR/$f"
+          done
+          (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pqx-ext-rocm-x86_64-cp${{ matrix.python-version }}-rocm71
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish sdist + CUDA wheels to ${{ needs.preflight.outputs.environment }}
+    needs: [preflight, cuda-wheels, rocm-wheels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    if: github.repository == 'RobTand/pqx-ext'
+    environment:
+      name: ${{ needs.preflight.outputs.environment }}
+      url: ${{ needs.preflight.outputs.project_url }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: pqx-ext-sdist
+          path: downloaded
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: pqx-ext-cuda-*
+          path: downloaded
+
+      - name: Verify checksums and assemble PyPI upload directory
+        run: |
+          set -euo pipefail
+          python -m pip install --no-cache-dir twine
+          mkdir -p pypi-dist
+          for d in downloaded/*; do
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+          done
+          cp downloaded/pqx-ext-sdist/*.tar.gz pypi-dist/
+          cp downloaded/pqx-ext-cuda-*/*.whl pypi-dist/
+          shopt -s nullglob
+          rocm_stray=(pypi-dist/*+rocm*.whl)
+          (( ${#rocm_stray[@]} == 0 )) || { echo "::error::ROCm local-version wheel leaked into PyPI upload"; exit 1; }
+          python -m twine check --strict pypi-dist/*
+          ls -lh pypi-dist/
+
+      - uses: pypa/gh-action-pypi-publish@ba38be9e461d3875417946c167d0b5f3d385a247 # v1.14.1
+        with:
+          packages-dir: pypi-dist/
+          repository-url: ${{ needs.preflight.outputs.repository_url }}
+          print-hash: true
+
+  github-release:
+    name: github release
+    needs: [preflight, cuda-wheels, rocm-wheels, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    if: github.repository == 'RobTand/pqx-ext'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: pqx-ext-*
+          path: downloaded
+
+      - name: Assemble release assets, SHA256SUMS, and PEP 503 index fragments
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          for d in downloaded/*; do
+            (cd "$d" && sha256sum --check --strict SHA256SUMS)
+            leg="$(basename "$d")"
+            for f in "$d"/*.tar.gz "$d"/*.whl; do
+              test -e "$f" && cp "$f" release-assets/
+            done
+            for f in "$d"/*_gate.json "$d"/gated_so.sha256; do
+              test -e "$f" && cp "$f" "release-assets/${leg}-$(basename "$f")"
+            done
+          done
+          (cd release-assets && LC_ALL=C sha256sum -- * > SHA256SUMS)
+          (cd release-assets && sha256sum --check --strict SHA256SUMS)
+          base_url="https://github.com/${REPO}/releases/download/${TAG}"
+          python -I -B tools/generate_pep503.py --sha256sums release-assets/SHA256SUMS --base-url "$base_url" \
+            --match rocm --out release-assets/pep503-rocm71-pqx-ext-index.html
+          python -I -B tools/generate_pep503.py --sha256sums release-assets/SHA256SUMS --base-url "$base_url" \
+            --match cu130 --out release-assets/pep503-cu130-pqx-ext-index.html
+          ls -lh release-assets/
+
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=(--generate-notes --title "pqx-ext ${VERSION}")
+          if [ "${PRERELEASE}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" "${args[@]}" release-assets/*

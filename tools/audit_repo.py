@@ -28,7 +28,7 @@ from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.3.0.dev0"
+VERSION = "0.3.0"
 DIST = f"pqx_ext-{VERSION}"
 results = {}
 
@@ -553,10 +553,16 @@ def check_workflows(files: list):
     def _():
         wfs = [f for f in files if f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))]
         assert wfs, "no workflow"
+        release_perms = {
+            "publish": {"id-token": "write"},
+            "github-release": {"contents": "write"},
+        }
         out = {}
         for rel in wfs:
             text = read(rel)
-            assert "id-token" not in text and not re.search(r":\s*write\b", text), f"{rel}: write or id-token permission"
+            is_release = rel.endswith("release.yml")
+            if not is_release:
+                assert "id-token" not in text and not re.search(r":\s*write\b", text), f"{rel}: write or id-token permission"
             pins = re.findall(r"^\s*-?\s*uses:\s*(\S+)", text, re.M)
             assert pins and all(USES.fullmatch(u) for u in pins), f"{rel}: unpinned action {[u for u in pins if not USES.fullmatch(u)]}"
             try:
@@ -570,7 +576,12 @@ def check_workflows(files: list):
             assert "pull_request_target" not in on, f"{rel}: pull_request_target"
             assert doc.get("permissions") == {}, f"{rel}: top-level permissions must be {{}}"
             for name, job in doc["jobs"].items():
-                assert job.get("permissions") == {"contents": "read"}, f"{rel}: job {name} permissions"
+                want_perm = release_perms.get(name, {"contents": "read"}) if is_release else {"contents": "read"}
+                assert job.get("permissions") == want_perm, f"{rel}: job {name} permissions {job.get('permissions')} != {want_perm}"
+                if is_release and name in release_perms:
+                    assert job.get("if") == "github.repository == 'RobTand/pqx-ext'", f"{rel}: {name} missing repo guard"
+                    if name == "publish":
+                        assert job.get("environment"), f"{rel}: publish job missing environment"
                 assert job.get("timeout-minutes"), f"{rel}: job {name} has no timeout-minutes"
                 if "container" in job:
                     assert job.get("defaults", {}).get("run", {}).get("shell") == "bash", f"{rel}: container job {name} needs bash"
@@ -580,6 +591,8 @@ def check_workflows(files: list):
                         assert step.get("with", {}).get("persist-credentials") is False, f"{rel}: checkout keeps credentials"
             if rel.endswith("wheels.yml"):
                 assert set(on) == {"workflow_dispatch", "push"} and set(on["push"]) == {"tags"}, f"{rel}: triggers {on}"
+            if is_release:
+                assert on == {"push": {"tags": ["v*"]}}, f"{rel}: triggers {on}"
             out[rel] = {"actions": len(pins), "jobs": sorted(doc["jobs"])}
         return out
 
@@ -647,11 +660,11 @@ def check_k_guard():
 
 
 # ---------------------------------------------------------------- sdist and wheel
-def _license_metadata(raw: bytes, where: str) -> dict:
+def _license_metadata(raw: bytes, where: str, expected_version: str = VERSION) -> dict:
     h = BytesParser(policy=policy.compat32).parsebytes(raw, headersonly=True)
     got = {k: [v.strip() for v in (h.get_all(k) or [])] for k in ("Name", "Version", "License-Expression", "License")}
     # pyproject's SPDX `license = "MIT"` needs setuptools >= 77, which writes License-Expression; legacy License is refused.
-    assert got["Name"] in (["pqx_ext"], ["pqx-ext"]) and got["Version"] == [VERSION], (where, got)
+    assert got["Name"] in (["pqx_ext"], ["pqx-ext"]) and got["Version"] == [expected_version], (where, got)
     assert got["License-Expression"] == ["MIT"] and not got["License"], (
         f"{where}: License-Expression {got['License-Expression']} (License {got['License']})")
     return got
@@ -691,10 +704,10 @@ def _read_sdist_checked(path: str) -> dict:
     return rel
 
 
-def _read_wheel_checked(path: str) -> dict:
+def _read_wheel_checked(path: str, dist: str = DIST) -> dict:
     seen: set[str] = set()
     data: dict[str, bytes] = {}
-    allowed_dirs = {"pqx_ext", f"{DIST}.dist-info", f"{DIST}.dist-info/licenses"}
+    allowed_dirs = {"pqx_ext", f"{dist}.dist-info", f"{dist}.dist-info/licenses"}
     with zipfile.ZipFile(path) as z:
         for zi in z.infolist():
             if zi.orig_filename != zi.filename:
@@ -713,7 +726,7 @@ def _read_wheel_checked(path: str) -> dict:
                     assert stat.S_ISREG(mode), f"unsupported wheel member mode {oct(mode)}: {norm!r}"
             if is_dir:
                 probe = norm + "/"
-                assert (norm in allowed_dirs or norm.startswith(f"{DIST}.dist-info/licenses/")) and not PRIVATE.search(probe), (
+                assert (norm in allowed_dirs or norm.startswith(f"{dist}.dist-info/licenses/")) and not PRIVATE.search(probe), (
                     f"stray wheel directory: {norm!r}")
                 continue
             data[norm] = z.read(zi)
@@ -801,11 +814,13 @@ def check_sdist(path: str):
         return {"members": len(rel), "csrc": sum(n.startswith("csrc/") for n in rel), "metadata": meta}
 
 
-def check_wheel(path: str, gated_so: str | None):
+def check_wheel(path: str, gated_so: str | None, local_version: str | None = None):
     @check("15_wheel")
     def _():
-        data = _read_wheel_checked(path)
-        info = f"{DIST}.dist-info"
+        expected_ver = f"{VERSION}+{local_version}" if local_version else VERSION
+        dist = f"pqx_ext-{expected_ver}"
+        data = _read_wheel_checked(path, dist=dist)
+        info = f"{dist}.dist-info"
         so = {m: [n for n in data if re.fullmatch(rf"pqx_ext/_{m}\.[^/]*\.so", n)] for m in ("C", "optionb", "ext_rates", "utq", "utq_encode", "native_fp")}
         assert all(len(v) == 1 for v in so.values()), so
         want = {"pqx_ext/__init__.py", "pqx_ext/encode.py", "pqx_ext/native_fp.py", *(v[0] for v in so.values())} | {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD", "top_level.txt")}
@@ -816,7 +831,7 @@ def check_wheel(path: str, gated_so: str | None):
             assert data[py] == (ROOT / py).read_bytes(), f"{py} differs from the tree"
         differ = [n for n in LICENSE_FILES if data[f"{info}/licenses/{n}"] != (ROOT / n).read_bytes()]
         assert not differ, f"license files differ: {differ}"
-        meta = _license_metadata(data[f"{info}/METADATA"], "METADATA")
+        meta = _license_metadata(data[f"{info}/METADATA"], "METADATA", expected_version=expected_ver)
         hits = [f"{n}: {r} ({w})" for n, b in sorted(data.items()) for r, w in scan(n, b, binary=n.endswith(".so"))]
         assert not hits, hits[:20]
         out = {"members": len(data), "so": {k: v[0] for k, v in so.items()}, "metadata": meta}
@@ -842,12 +857,15 @@ def main() -> int:
     ap.add_argument("--sdist")
     ap.add_argument("--wheel")
     ap.add_argument("--gated-so")
+    ap.add_argument("--local-version")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.strict_clean and not a.check_git:
         ap.error("--strict-clean needs --check-git")
     if a.gated_so and not a.wheel:
         ap.error("--gated-so needs --wheel")
+    if a.local_version and not a.wheel:
+        ap.error("--local-version needs --wheel")
     check_tree(a.check_git, a.strict_clean)
     if a.check_workflows:
         check_workflows(tracked_files(a.check_git))
@@ -856,7 +874,7 @@ def main() -> int:
     if a.sdist:
         check_sdist(a.sdist)
     if a.wheel:
-        check_wheel(a.wheel, a.gated_so)
+        check_wheel(a.wheel, a.gated_so, local_version=a.local_version)
     ok = all(r["ok"] for r in results.values())
     for k, r in results.items():
         print(("PASS " if r["ok"] else "FAIL ") + k + ("" if r["ok"] else ": " + str(r["detail"])[:1500]))
