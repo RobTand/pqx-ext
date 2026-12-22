@@ -163,7 +163,7 @@ __global__ void nfp_dequant_fp8_blk(NfpDequantParams p)
     }
 }
 
-// Strip cast for mixed BF16/FP16 passthrough experts in MoE prefill (zero alloc).
+// Exact FP32 cast of 16-bit rows: weights and activations of a passthrough expert whose two dtypes differ.
 // p.scale_k_stride holds src_is_bf16 (1=bf16, 0=fp16).
 __global__ void nfp_cast_h16_strip(NfpDequantParams p)
 {
@@ -179,7 +179,7 @@ __global__ void nfp_cast_h16_strip(NfpDequantParams p)
 // ============================================================================
 // 2. Zero-Spill Fused Decode GEMV Kernels (M = 1 and M = 2..8, W8A16)
 //    4 warps (128 threads) per block, 1 warp per output row, 0 B shared memory.
-//    Exponent-safe: scales weights BEFORE multiplying by activations (zero unscaled overflow).
+//    Exponent-safe: y = sum ((w * hi) * x) * lo with scale = hi * lo (nfp_split_scale).
 // ============================================================================
 
 struct NfpGemvParams {
@@ -198,7 +198,7 @@ struct NfpGemvParams {
     int          bias_dtype;     // 0=fp16, 1=bf16, 2=fp32
 };
 
-// Exponent-safe dot product of 4 pre-scaled FP8 E4M3fn bytes in u32 `w` against 4 activations at `x_row + k_pos`.
+// Dot product of 4 FP8 E4M3fn bytes scaled by `sc` (the hi part of nfp_split_scale) in u32 `w` against 4 activations at `x_row + k_pos`.
 __device__ __forceinline__ float nfp_dot4_fp8_scaled(uint32_t w, float sc, const uint16_t* x_row, int64_t k_pos, int is_bf16)
 {
     const uint2 xv = *reinterpret_cast<const uint2*>(x_row + k_pos);
@@ -257,7 +257,8 @@ __device__ __forceinline__ void nfp_gemv_8bit_impl(const NfpGemvParams& p)
 
     const uint8_t* w_row = static_cast<const uint8_t*>(p.w) + row * p.k;
     const uint16_t* x_base = static_cast<const uint16_t*>(p.x);
-    const float ch_scale = (FMT == kNfpFmtFp8Channel) ? static_cast<const float*>(p.s)[row] : 1.0f;
+    float sc = 1.0f, lo = 1.0f;
+    if (FMT == kNfpFmtFp8Channel) nfp_split_scale(static_cast<const float*>(p.s)[row], sc, lo);
     const float* blk_s_row = (FMT == kNfpFmtFp8Block) ? (static_cast<const float*>(p.s) + (row >> 7) * p.scale_k_stride) : nullptr;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -271,32 +272,32 @@ __device__ __forceinline__ void nfp_gemv_8bit_impl(const NfpGemvParams& p)
     if (vec_aligned) {
         for (int64_t k = k_beg + (static_cast<int64_t>(lane) << 3); k < k_vec_end; k += 256) {
             const uint2 wp = *reinterpret_cast<const uint2*>(w_row + k);
-            const float sc = (FMT == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
-            a0 += nfp_dot4_fp8_scaled(wp.x, sc, x_base + 0 * p.k, k, p.x_is_bf16)
-                + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 0 * p.k, k + 4, p.x_is_bf16);
+            if (FMT == kNfpFmtFp8Block) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
+            a0 += (nfp_dot4_fp8_scaled(wp.x, sc, x_base + 0 * p.k, k, p.x_is_bf16)
+                 + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 0 * p.k, k + 4, p.x_is_bf16)) * lo;
             if (MULTI_ROW) {
-                if (p.m > 1) a1 += nfp_dot4_fp8_scaled(wp.x, sc, x_base + 1 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 1 * p.k, k + 4, p.x_is_bf16);
-                if (p.m > 2) a2 += nfp_dot4_fp8_scaled(wp.x, sc, x_base + 2 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 2 * p.k, k + 4, p.x_is_bf16);
-                if (p.m > 3) a3 += nfp_dot4_fp8_scaled(wp.x, sc, x_base + 3 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 3 * p.k, k + 4, p.x_is_bf16);
-                if (p.m > 4) a4 += nfp_dot4_fp8_scaled(wp.x, sc, x_base + 4 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 4 * p.k, k + 4, p.x_is_bf16);
-                if (p.m > 5) a5 += nfp_dot4_fp8_scaled(wp.x, sc, x_base + 5 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 5 * p.k, k + 4, p.x_is_bf16);
-                if (p.m > 6) a6 += nfp_dot4_fp8_scaled(wp.x, sc, x_base + 6 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 6 * p.k, k + 4, p.x_is_bf16);
-                if (p.m > 7) a7 += nfp_dot4_fp8_scaled(wp.x, sc, x_base + 7 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 7 * p.k, k + 4, p.x_is_bf16);
+                if (p.m > 1) a1 += (nfp_dot4_fp8_scaled(wp.x, sc, x_base + 1 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 1 * p.k, k + 4, p.x_is_bf16)) * lo;
+                if (p.m > 2) a2 += (nfp_dot4_fp8_scaled(wp.x, sc, x_base + 2 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 2 * p.k, k + 4, p.x_is_bf16)) * lo;
+                if (p.m > 3) a3 += (nfp_dot4_fp8_scaled(wp.x, sc, x_base + 3 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 3 * p.k, k + 4, p.x_is_bf16)) * lo;
+                if (p.m > 4) a4 += (nfp_dot4_fp8_scaled(wp.x, sc, x_base + 4 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 4 * p.k, k + 4, p.x_is_bf16)) * lo;
+                if (p.m > 5) a5 += (nfp_dot4_fp8_scaled(wp.x, sc, x_base + 5 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 5 * p.k, k + 4, p.x_is_bf16)) * lo;
+                if (p.m > 6) a6 += (nfp_dot4_fp8_scaled(wp.x, sc, x_base + 6 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 6 * p.k, k + 4, p.x_is_bf16)) * lo;
+                if (p.m > 7) a7 += (nfp_dot4_fp8_scaled(wp.x, sc, x_base + 7 * p.k, k, p.x_is_bf16) + nfp_dot4_fp8_scaled(wp.y, sc, x_base + 7 * p.k, k + 4, p.x_is_bf16)) * lo;
             }
         }
     } else {
         for (int64_t k = k_beg + lane; k < k_end; k += 32) {
-            const float sc = (FMT == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
+            if (FMT == kNfpFmtFp8Block) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
             const float wv = nfp_e4m3fn_to_f32(w_row[k]) * sc;
-            a0 += wv * nfp_load_f16_or_bf16(x_base + 0 * p.k, k, p.x_is_bf16);
+            a0 += wv * (nfp_load_f16_or_bf16(x_base + 0 * p.k, k, p.x_is_bf16) * lo);
             if (MULTI_ROW) {
-                if (p.m > 1) a1 += wv * nfp_load_f16_or_bf16(x_base + 1 * p.k, k, p.x_is_bf16);
-                if (p.m > 2) a2 += wv * nfp_load_f16_or_bf16(x_base + 2 * p.k, k, p.x_is_bf16);
-                if (p.m > 3) a3 += wv * nfp_load_f16_or_bf16(x_base + 3 * p.k, k, p.x_is_bf16);
-                if (p.m > 4) a4 += wv * nfp_load_f16_or_bf16(x_base + 4 * p.k, k, p.x_is_bf16);
-                if (p.m > 5) a5 += wv * nfp_load_f16_or_bf16(x_base + 5 * p.k, k, p.x_is_bf16);
-                if (p.m > 6) a6 += wv * nfp_load_f16_or_bf16(x_base + 6 * p.k, k, p.x_is_bf16);
-                if (p.m > 7) a7 += wv * nfp_load_f16_or_bf16(x_base + 7 * p.k, k, p.x_is_bf16);
+                if (p.m > 1) a1 += wv * (nfp_load_f16_or_bf16(x_base + 1 * p.k, k, p.x_is_bf16) * lo);
+                if (p.m > 2) a2 += wv * (nfp_load_f16_or_bf16(x_base + 2 * p.k, k, p.x_is_bf16) * lo);
+                if (p.m > 3) a3 += wv * (nfp_load_f16_or_bf16(x_base + 3 * p.k, k, p.x_is_bf16) * lo);
+                if (p.m > 4) a4 += wv * (nfp_load_f16_or_bf16(x_base + 4 * p.k, k, p.x_is_bf16) * lo);
+                if (p.m > 5) a5 += wv * (nfp_load_f16_or_bf16(x_base + 5 * p.k, k, p.x_is_bf16) * lo);
+                if (p.m > 6) a6 += wv * (nfp_load_f16_or_bf16(x_base + 6 * p.k, k, p.x_is_bf16) * lo);
+                if (p.m > 7) a7 += wv * (nfp_load_f16_or_bf16(x_base + 7 * p.k, k, p.x_is_bf16) * lo);
             }
         }
     }
@@ -360,8 +361,7 @@ __global__ void nfp_bias_cast_epilogue(NfpEpilogueParams p)
     if (row >= p.m || col >= p.n_strip) return;
     const int64_t global_col = p.n_offset + col;
     float v = p.c32[row * p.n_strip + col];
-    if (p.scale_a) v *= p.scale_a[row];
-    if (p.scale_b) v *= p.scale_b[global_col];
+    if (p.scale_a) v = static_cast<float>(static_cast<double>(v) * p.scale_a[row] * p.scale_b[global_col]);  // no FP32 overflow between the scales
     v += nfp_load_bias(p.bias, global_col, p.bias_dtype);
     nfp_store_elem(p.out, row * p.n_total + global_col, v, p.out_is_bf16 ? kNfpDtypeBf16 : kNfpDtypeFp16);
 }

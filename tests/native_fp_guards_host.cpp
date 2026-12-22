@@ -78,6 +78,16 @@ int main()
         CHECK(nfp_f64_to_bf16_rn(bf_mid_up) == 0x3F81u, "P0-09 single-rounded BF16 midpoint up");
     }
 
+    // 7. scale = hi * lo exactly; no FP32 overflow or underflow before the activation enters the product
+    for (const float w : {std::ldexp(1.0f, -9), 448.0f}) for (const int e : {-149, -126, -101, -100, -99, 0, 99, 100, 119, 127}) {
+        const float scale = std::ldexp(e == -149 ? 1.0f : 1.25f, e);
+        float hi = 0.0f, lo = 0.0f;
+        nfp_split_scale(scale, hi, lo);
+        const float ws = w * hi;
+        CHECK(static_cast<double>(hi) * lo == scale && (e <= -100 || e >= 100 || lo == 1.0f), "split scale is exact");
+        CHECK(static_cast<double>(ws) == static_cast<double>(w) * hi && std::isnormal(ws), "w * hi is exact and normal");
+    }
+
     // 8. Checked workspace arithmetic & bounds (P0-04, P1-05)
     {
         size_t out_b = 0u;
@@ -100,6 +110,8 @@ int main()
         const size_t gu_strip_bytes = nfp_align_up(static_cast<size_t>(gu_strip) * 4096u * 2u, kNfpWsAlign);
         CHECK(L.pf_w_strip_bytes >= gu_strip_bytes, "P0-02 pf_w_strip_bytes must cover actual gate_up strip (33554432 B)");
         CHECK(L.pf_w_strip_bytes == 33554432u, "P0-02 exact 32 MiB strip for H=4096 I=6144");
+        // An FP32 gate/up strip (a passthrough weight and an activation of different dtypes) fits as well
+        CHECK(nfp_compute_moe_layout(16, 256, 128, 4, 2, 2, L) && L.pf_w_strip_bytes >= 2u * 128u * 256u * 4u, "FP32 gate/up strip");
         // Overflowing slots > INT32_MAX must fail
         NfpMoeLayout bad{};
         CHECK(!nfp_compute_moe_layout(1000000000LL, 128, 128, 4, 8, 2, bad), "P0-04 M*topk > INT32_MAX must fail");

@@ -197,7 +197,19 @@ def test_linear_decode_gemv(device: torch.device) -> None:
     assert torch.allclose(got_ex.float(), torch.full_like(got_ex.float(), 3.5), rtol=0.0, atol=1e-3), (
         f"P0-10 FP8 GEMV expected 3.5, got {got_ex[0, 0].item()}"
     )
-    print("[PASS] decode GEMV (M=1,2,4,8, split-K, bias, non-aligned, P0-10 exponent-safe, both formats)")
+    # WS-16 R2 P0: w * scale leaves the FP32 range, w * scale * x does not (vector path, scalar path, both formats)
+    for fmt in ("fp8_e4m3_channel", "fp8_e4m3_block"):
+        for k in (32, 33):
+            for w_v, s_e, x_e, want in ((448.0, 125, -124, 896.0), (2.0 ** -9, -145, 126, 2.0 ** -28)):
+                w_o = torch.zeros((16, k), device=device)
+                w_o[:, 0] = w_v
+                s_o = torch.full((16, 1) if fmt == "fp8_e4m3_channel" else (1, 1), 2.0 ** s_e, dtype=torch.float32, device=device)
+                for m in (1, 3):
+                    x_o = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+                    x_o[:, 0] = 2.0 ** x_e
+                    got_o = native_fp_linear(x_o, w_o.to(torch.float8_e4m3fn), s_o, fmt, backend="gemv")
+                    assert (got_o.float() == want).all(), f"{fmt} k={k} m={m} scale 2^{s_e}: {got_o[0, 0].item()} != {want}"
+    print("[PASS] decode GEMV (M=1,2,4,8, split-K, bias, non-aligned, exponent-safe in both directions, both formats)")
 
 
 def test_linear_prefill_streaming_and_hw(device: torch.device, caps: dict) -> None:
@@ -416,6 +428,30 @@ def test_moe_homogeneous_heterogeneous_hybrid(device: torch.device) -> None:
         expected = 2.0 ** -12
         got_v = float(out_u[0, 0].float().item())
         assert abs(got_v - expected) < 1e-6, f"P0-11 FP16 MoE {be} underflowed: got {got_v}, expected {expected}"
+
+    # WS-16 R2 P0: a passthrough expert keeps the value of its weight when the activation has the other 16-bit dtype.
+    # BF16 gate 2^17 is Inf in FP16; the FP16 down weight 1 + 2^-10 is 1 in BF16 (two slots with route weights 1 and -1).
+    def one(shape, value, dt):
+        t = torch.zeros(shape, dtype=torch.float32, device=device)
+        t[0, 0] = value
+        return t.to(dt)
+    b, f = torch.bfloat16, torch.float16
+    for w_dt, x_dt, gate, x_v, downs, routes, want in (
+        (b, f, 2.0 ** 17, 2.0 ** -10, (2.0 ** -10,), (1.0,), 16.0),
+        (f, b, 1.0, 1.0, (1.0 + 2.0 ** -10, 1.0), (1.0, -1.0), 2.0 ** -10),
+    ):
+        e_cnt = len(downs)
+        plan_p = NativeFpMoePlan([one((64, 64), gate, w_dt) for _ in downs], None, [one((64, 64), d, w_dt) for d in downs], None,
+                                 expert_formats=["bf16" if w_dt == b else "fp16"] * e_cnt, activation="relu2")
+        x_p = torch.zeros((4, 64), dtype=x_dt, device=device)
+        x_p[:, 0] = x_v
+        ids_p = torch.arange(e_cnt, dtype=torch.int32, device=device).expand(4, -1).contiguous()
+        wts_p = torch.tensor(routes, dtype=torch.float32, device=device).expand(4, -1).contiguous()
+        ws_p = torch.empty((plan_p.workspace_bytes(4, e_cnt, 2),), dtype=torch.uint8, device=device)
+        for be in ("decode", "prefill"):
+            out_p = torch.empty_like(x_p)
+            plan_p.run_into(x_p, ids_p, wts_p, out_p, ws_p, backend=be)
+            assert (out_p[:, 0].float() == want).all(), f"passthrough {w_dt} with x {x_dt} {be}: {out_p[0, 0].item()} != {want}"
 
     # P0-03 regression: int64 topk_ids = 2^32 must NOT wrap to expert 0!
     # Also test hybrid g2l + accumulate=True on functional native_fp_moe

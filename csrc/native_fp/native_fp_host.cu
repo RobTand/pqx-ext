@@ -1205,7 +1205,28 @@ void NativeFpMoeDevicePlan::run_into(
     const int x_dt = is_bf16 ? kNfpDtypeBf16 : kNfpDtypeFp16;
     const int64_t gu_out_dim = (act_kind_ == kNfpActRelu2) ? i_dim_ : (2 * i_dim_);
 
-    // Per-expert Gate+Up GEMM -> FP32 gu_out_buf (supports mixed bf16/fp16 passthrough via strip cast)
+    // A passthrough role never changes the value of its weight: equal dtypes run the 16-bit GEMM, different dtypes run in
+    // FP32 with both operands cast exactly (a32: FP32 scratch [rows, k] that this stage does not use).
+    const auto dense_role = [&](const at::Tensor& w, int fmt, const void* a, int a_dt, float* a32, int64_t rows, int64_t n,
+                                int64_t k, float* c) {
+        const int w_dt = fmt == kNfpFmtBf16 ? kNfpDtypeBf16 : kNfpDtypeFp16;
+        if (w_dt == a_dt) {
+            nfp_blas_gemm_tn(device_, st, blas_ws, kNfpBlasWsBytes, rows, n, k, a, w.data_ptr(), c, a_dt, 1, n);
+            return;
+        }
+        if (a_dt != kNfpDtypeFp32) {
+            nfp_launch_cast_h16_strip(a, a32, rows, k, 0, rows, a_dt == kNfpDtypeBf16, kNfpDtypeFp32, st);
+            a = a32;
+        }
+        const int64_t ns = nfp_max_n_strip(n, k, 4);
+        for (int64_t n0 = 0; n0 < n; n0 += ns) {
+            const int64_t nr = nfp_imin64(ns, n - n0);
+            nfp_launch_cast_h16_strip(w.data_ptr(), w_strip_buf, n, k, n0, nr, w_dt == kNfpDtypeBf16, kNfpDtypeFp32, st);
+            nfp_blas_gemm_tn(device_, st, blas_ws, kNfpBlasWsBytes, rows, nr, k, a, w_strip_buf, c + n0, kNfpDtypeFp32, 1, n);
+        }
+    };
+
+    // Per-expert Gate+Up GEMM -> FP32 gu_out_buf
     for (int64_t e = 0; e < e_local_; ++e) {
         const int64_t cnt = static_cast<int64_t>(h_counts[e]);
         if (cnt <= 0) continue;
@@ -1214,20 +1235,8 @@ void NativeFpMoeDevicePlan::run_into(
         const void* xe = static_cast<const uint16_t*>(x_sorted_buf) + off * h_;
         float* gue = gu_out_buf + off * gu_out_dim;
 
-        if (fmt == kNfpFmtBf16 || fmt == kNfpFmtFp16) {
-            const int w_bf16 = (fmt == kNfpFmtBf16) ? 1 : 0;
-            if (w_bf16 == is_bf16) {
-                nfp_blas_gemm_tn(device_, st, blas_ws, kNfpBlasWsBytes, cnt, gu_out_dim, h_,
-                                 xe, gu_w_[e].data_ptr(), gue, x_dt, 1, gu_out_dim);
-            } else {
-                const int64_t ns = nfp_max_n_strip(gu_out_dim, h_, 2);
-                for (int64_t n0 = 0; n0 < gu_out_dim; n0 += ns) {
-                    const int64_t nr = nfp_imin64(ns, gu_out_dim - n0);
-                    nfp_launch_cast_h16_strip(gu_w_[e].data_ptr(), w_strip_buf, gu_out_dim, h_, n0, nr, w_bf16, x_dt, st);
-                    nfp_blas_gemm_tn(device_, st, blas_ws, kNfpBlasWsBytes, cnt, nr, h_,
-                                     xe, w_strip_buf, gue + n0, x_dt, 1, gu_out_dim);
-                }
-            }
+        if (!nfp_fmt_is_valid_linear(fmt)) {
+            dense_role(gu_w_[e], fmt, xe, x_dt, dn_sorted_buf + off * h_, cnt, gu_out_dim, h_, gue);
         } else {
             const int64_t sc_k = (fmt == kNfpFmtFp8Block) ? nfp_cdiv64(h_, 128) : (fmt == kNfpFmtFp8Channel) ? 1 : (h_ / 32);
             const int64_t ns = nfp_max_n_strip(gu_out_dim, h_, 2);
@@ -1263,20 +1272,8 @@ void NativeFpMoeDevicePlan::run_into(
         const void* ae = static_cast<const uint8_t*>(act_out_buf) + static_cast<size_t>(off * i_dim_) * static_cast<size_t>(dn_elem_bytes);
         float* dne = dn_sorted_buf + off * h_;
 
-        if (fmt == kNfpFmtBf16 || fmt == kNfpFmtFp16) {
-            const int w_bf16 = (fmt == kNfpFmtBf16) ? 1 : 0;
-            if (dn_in_dt == kNfpDtypeBf16 && w_bf16 == 1) {
-                nfp_blas_gemm_tn(device_, st, blas_ws, kNfpBlasWsBytes, cnt, h_, i_dim_,
-                                 ae, dn_w_[e].data_ptr(), dne, dn_in_dt, 1, h_);
-            } else {
-                const int64_t ns = nfp_max_n_strip(h_, i_dim_, dn_elem_bytes);
-                for (int64_t n0 = 0; n0 < h_; n0 += ns) {
-                    const int64_t nr = nfp_imin64(ns, h_ - n0);
-                    nfp_launch_cast_h16_strip(dn_w_[e].data_ptr(), w_strip_buf, h_, i_dim_, n0, nr, w_bf16, dn_in_dt, st);
-                    nfp_blas_gemm_tn(device_, st, blas_ws, kNfpBlasWsBytes, cnt, nr, i_dim_,
-                                     ae, w_strip_buf, dne + n0, dn_in_dt, 1, h_);
-                }
-            }
+        if (!nfp_fmt_is_valid_linear(fmt)) {
+            dense_role(dn_w_[e], fmt, ae, dn_in_dt, gu_out_buf + off * i_dim_, cnt, h_, i_dim_, dne);
         } else {
             const int64_t sc_k = (fmt == kNfpFmtFp8Block) ? nfp_cdiv64(i_dim_, 128) : (fmt == kNfpFmtFp8Channel) ? 1 : (i_dim_ / 32);
             const int64_t ns = nfp_max_n_strip(h_, i_dim_, dn_elem_bytes);

@@ -106,7 +106,7 @@ __device__ __forceinline__ float nfp_dot4_fp8_scaled_f32(uint32_t w, float sc, c
 }
 
 // Compute a single warp-distributed dot product for row `row` of `ent` against 16-bit `x_row` [0..K).
-// Exponent-safe: scales weights BEFORE multiplying by activations.
+// Exponent-safe through nfp_split_scale.
 __device__ __forceinline__ float nfp_moe_warp_dot_one(const NativeFpExpertEntry& ent, int64_t row,
                                                       const uint16_t* x_row, int64_t k_dim,
                                                       int x_is_bf16, int lane)
@@ -117,21 +117,21 @@ __device__ __forceinline__ float nfp_moe_warp_dot_one(const NativeFpExpertEntry&
         const bool vec_ok = ((reinterpret_cast<uintptr_t>(w_row) & 7u) == 0u)
                          && ((reinterpret_cast<uintptr_t>(x_row) & 7u) == 0u)
                          && ((k_dim & 7LL) == 0LL);
-        const float ch_scale = (ent.fmt == kNfpFmtFp8Channel)
-            ? static_cast<const float*>(ent.scale)[row] : 1.0f;
+        float sc = 1.0f, lo = 1.0f;
+        if (ent.fmt == kNfpFmtFp8Channel) nfp_split_scale(static_cast<const float*>(ent.scale)[row], sc, lo);
         const float* blk_s_row = (ent.fmt == kNfpFmtFp8Block)
             ? (static_cast<const float*>(ent.scale) + (row >> 7) * ent.scale_k_stride) : nullptr;
         if (vec_ok) {
             for (int64_t k = static_cast<int64_t>(lane) << 3; k < k_dim; k += 256) {
                 const uint2 wp = *reinterpret_cast<const uint2*>(w_row + k);
-                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
-                acc += nfp_dot4_fp8_scaled(wp.x, sc, x_row, k, x_is_bf16)
-                     + nfp_dot4_fp8_scaled(wp.y, sc, x_row, k + 4, x_is_bf16);
+                if (blk_s_row) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
+                acc += (nfp_dot4_fp8_scaled(wp.x, sc, x_row, k, x_is_bf16)
+                      + nfp_dot4_fp8_scaled(wp.y, sc, x_row, k + 4, x_is_bf16)) * lo;
             }
         } else {
             for (int64_t k = lane; k < k_dim; k += 32) {
-                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
-                acc += (nfp_e4m3fn_to_f32(w_row[k]) * sc) * nfp_load_f16_or_bf16(x_row, k, x_is_bf16);
+                if (blk_s_row) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
+                acc += (nfp_e4m3fn_to_f32(w_row[k]) * sc) * (nfp_load_f16_or_bf16(x_row, k, x_is_bf16) * lo);
             }
         }
     } else {
@@ -153,21 +153,21 @@ __device__ __forceinline__ float nfp_moe_warp_dot_one_f32(const NativeFpExpertEn
     if (nfp_fmt_is_valid_linear(ent.fmt)) {
         const uint8_t* w_row = static_cast<const uint8_t*>(ent.weight) + row * k_dim;
         const bool vec_ok = ((reinterpret_cast<uintptr_t>(w_row) & 7u) == 0u) && ((k_dim & 7LL) == 0LL);
-        const float ch_scale = (ent.fmt == kNfpFmtFp8Channel)
-            ? static_cast<const float*>(ent.scale)[row] : 1.0f;
+        float sc = 1.0f, lo = 1.0f;
+        if (ent.fmt == kNfpFmtFp8Channel) nfp_split_scale(static_cast<const float*>(ent.scale)[row], sc, lo);
         const float* blk_s_row = (ent.fmt == kNfpFmtFp8Block)
             ? (static_cast<const float*>(ent.scale) + (row >> 7) * ent.scale_k_stride) : nullptr;
         if (vec_ok) {
             for (int64_t k = static_cast<int64_t>(lane) << 3; k < k_dim; k += 256) {
                 const uint2 wp = *reinterpret_cast<const uint2*>(w_row + k);
-                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
-                acc += nfp_dot4_fp8_scaled_f32(wp.x, sc, x_row, k)
-                     + nfp_dot4_fp8_scaled_f32(wp.y, sc, x_row, k + 4);
+                if (blk_s_row) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
+                acc += (nfp_dot4_fp8_scaled_f32(wp.x, sc, x_row, k)
+                      + nfp_dot4_fp8_scaled_f32(wp.y, sc, x_row, k + 4)) * lo;
             }
         } else {
             for (int64_t k = lane; k < k_dim; k += 32) {
-                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
-                acc += (nfp_e4m3fn_to_f32(w_row[k]) * sc) * x_row[k];
+                if (blk_s_row) nfp_split_scale(blk_s_row[k >> 7], sc, lo);
+                acc += (nfp_e4m3fn_to_f32(w_row[k]) * sc) * (x_row[k] * lo);
             }
         }
     } else {

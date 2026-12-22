@@ -167,6 +167,15 @@ NFP_HD float nfp_e4m3fn_to_f32(uint8_t b)
     return nfp_bits_to_f32(nfp_f32_to_bits(mag) | sign);
 }
 
+// scale = hi * lo, exact, with lo a power of two (1 unless the scale is 2^100 or more, or 2^-100 or less). w * hi is then
+// normal in FP32 for every nonzero E4M3 w, and (w * hi) * x * lo leaves the FP32 range only when w * scale * x does.
+NFP_HD void nfp_split_scale(float scale, float& hi, float& lo)
+{
+    const float a = scale < 0.0f ? -scale : scale;
+    lo = a >= 0x1p100f ? 0x1p64f : a <= 0x1p-100f ? 0x1p-64f : 1.0f;
+    hi = a >= 0x1p100f ? scale * 0x1p-64f : a <= 0x1p-100f ? scale * 0x1p64f : scale;
+}
+
 // Exact round-to-nearest-even FP32 -> FP8 E4M3fn with saturation to +/-448.0f (NaN -> 0x7F/0xFF).
 NFP_HD uint8_t nfp_f32_to_e4m3fn_rn(float x)
 {
@@ -415,7 +424,7 @@ NFP_HD bool nfp_compute_moe_layout(
     L.pf_dn_sorted_bytes = L.dec_down_bytes; // FP32 [slots, H]
     L.pf_dn_slots_bytes  = L.dec_down_bytes; // FP32 [slots, H]
 
-    // Independent strip byte calculation for every projection shape: (2*I, H), (I, H), (H, I) in eb and (H, I) in FP32.
+    // Independent strip byte calculation for every projection shape (2*I, H), (I, H), (H, I) in eb and in FP32.
     auto strip_bytes_for = [&](int64_t proj_n, int64_t proj_k, int strip_eb, size_t& sb) -> bool {
         const int64_t ns = nfp_max_n_strip(proj_n, proj_k, strip_eb);
         size_t b = 0u;
@@ -423,15 +432,12 @@ NFP_HD bool nfp_compute_moe_layout(
         if (!nfp_checked_mul(b, static_cast<size_t>(strip_eb), b)) return false;
         return nfp_checked_align_up(b, kNfpWsAlign, sb);
     };
-    size_t sb_gu2 = 0u, sb_gu1 = 0u, sb_dn = 0u, sb_dn32 = 0u;
-    if (!strip_bytes_for(2 * i_dim, h, elem_bytes, sb_gu2) ||
-        !strip_bytes_for(i_dim, h, elem_bytes, sb_gu1) ||
-        !strip_bytes_for(h, i_dim, elem_bytes, sb_dn) ||
-        !strip_bytes_for(h, i_dim, static_cast<int>(sizeof(float)), sb_dn32)) return false;
-    L.pf_w_strip_bytes = sb_gu2;
-    if (sb_gu1  > L.pf_w_strip_bytes) L.pf_w_strip_bytes = sb_gu1;
-    if (sb_dn   > L.pf_w_strip_bytes) L.pf_w_strip_bytes = sb_dn;
-    if (sb_dn32 > L.pf_w_strip_bytes) L.pf_w_strip_bytes = sb_dn32;
+    const int64_t proj[3][2] = {{2 * i_dim, h}, {i_dim, h}, {h, i_dim}};
+    for (int j = 0; j < 6; ++j) {
+        size_t b = 0u;
+        if (!strip_bytes_for(proj[j % 3][0], proj[j % 3][1], j < 3 ? elem_bytes : 4, b)) return false;
+        if (b > L.pf_w_strip_bytes) L.pf_w_strip_bytes = b;
+    }
 
     size_t pf = 0u;
     if (!nfp_checked_add(pf, L.pf_route_bytes, pf) ||
