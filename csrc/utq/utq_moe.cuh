@@ -482,8 +482,16 @@ __device__ __forceinline__ float utq_moe_act(const UtqMoeParams& p, int n, float
     if (p.act_kind == kUtqActRelu2) return gv > 0.0f ? pqx_bf16_fmul(gv, gv) : (gv != gv ? gv : 0.0f);
     if (p.act_kind == kUtqActGeluTanh)
     {
-        const float t = tanhf(0.7978845608028654f * (gv + 0.044715f * gv * gv * gv));
-        return 0.5f * gv * (1.0f + t) * uv;
+        const float g2 = pqx_bf16_fmul_hw(gv, gv);
+        const float g3 = pqx_bf16_fmul_hw(g2, gv);
+        const float inner = pqx_bf16_fadd_hw(gv, pqx_bf16_fmul_hw(0.044715f, g3));
+        const float z = pqx_bf16_fmul_hw(0.7978845608028654f, inner);
+        const float two_z = pqx_bf16_fmul_hw(2.0f, z);
+        const float s = pqx_bf16_fnan(pqx_bf16_fbits(two_z)) ? two_z
+                      : !pqx_bf16_flt(pqx_bf16_fbits(two_z), kPqxMoeSigOneBits) ? gv
+                      : pqx_bf16_fdiv(gv, pqx_bf16_fadd_hw(1.0f, pqx_moe_exp(-two_z)));
+        const float v = pqx_bf16_fmul(s, uv);
+        return pqx_bf16_fnan(pqx_bf16_fbits(v)) ? pqx_bf16_ffrom(kPqxMoeQNaN) : v;
     }
     return pqx_moe_swiglu_one(gv, uv, p.limit, 1.0f);
 }
