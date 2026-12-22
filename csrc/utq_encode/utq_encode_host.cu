@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
-// Host side of pqx_ext._utq_encode: checks and launches of the canonical trellis search, the packer and the book.
-// Every call runs on the current stream of its device and allocates no workspace. With a status tensor a call never
-// synchronizes: the kernels OR violation bits into it and the caller reads it once per batch. Without one the call
-// uses a 4 B device word, waits for it and raises on a nonzero value (ABI Amendment B).
+// Host side of pqx_ext._utq_encode (M3 optimized): checks and launches of the canonical persistent-grid trellis
+// search, the packer and the book. Every call runs on the current stream of its device and allocates no workspace.
+// With a status tensor a call never synchronizes: the kernels OR violation bits into it and the caller reads it once
+// per batch. Without one the call uses a 4 B device word, waits for it and raises on a nonzero value (ABI Amendment B).
 
+#include <atomic>
 #include <cstdio>
 #include <limits>
 #include <ATen/cuda/CUDAContext.h>
@@ -16,7 +17,8 @@
 
 int utq_encode_is_hip() { return PQX_HIP; }
 
-constexpr int64_t kUtqEncGrid = int64_t(1) << 20;       // blocks per launch (HIP: grid x threads below 2^32)
+constexpr int64_t kUtqEncGrid = int64_t(1) << 20;       // blocks per launch for utq_pack_words (HIP: grid*threads < 2^32)
+constexpr int64_t kUtqEncPersistMax = 256;              // max resident persistent blocks (<= 256 MiB workspace cap)
 
 static cudaStream_t enc_stream(const at::Tensor& t) { return at::cuda::getCurrentCUDAStream(t.device().index()).stream(); }
 
@@ -70,11 +72,47 @@ static void enc_verdict(const c10::optional<at::Tensor>& status, const at::Tenso
                 "0x8 pack overlap)");
 }
 
+// Configure dynamic SMEM (once per device & rate) and return the cached persistent block cap <= kUtqEncPersistMax.
+static int64_t enc_persist_grid_cap(int dev_idx, int64_t k2, const void* fn, size_t dyn_smem, const char* who)
+{
+    static std::atomic<int> cache[64][17];
+    if (dev_idx >= 0 && dev_idx < 64)
+    {
+        const int cached = cache[dev_idx][k2].load(std::memory_order_acquire);
+        if (cached > 0) return cached;
+    }
+#if !PQX_HIP
+    if (dyn_smem > 0)
+    {
+        const cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                   static_cast<int>(dyn_smem));
+        TORCH_CHECK(e == cudaSuccess, who, ": cudaFuncSetAttribute(MaxDynamicSharedMemorySize=", dyn_smem,
+                    ") failed: ", cudaGetErrorString(e));
+    }
+#endif
+    int sm_count = 0;
+    const cudaError_t e_sm = cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev_idx);
+    TORCH_CHECK(e_sm == cudaSuccess && sm_count > 0, who, ": multiProcessorCount query failed on device ", dev_idx);
+    int active_per_mp = 1;
+    const cudaError_t e_occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_per_mp, fn, kUtqVitThreads, dyn_smem);
+    if (e_occ != cudaSuccess || active_per_mp < 1)
+    {
+        if (e_occ != cudaSuccess) (void) cudaGetLastError();
+        active_per_mp = 1;
+    }
+    int64_t cap = static_cast<int64_t>(sm_count) * static_cast<int64_t>(active_per_mp);
+    if (cap < 1) cap = 1;
+    if (cap > kUtqEncPersistMax) cap = kUtqEncPersistMax;
+    if (dev_idx >= 0 && dev_idx < 64) cache[dev_idx][k2].store(static_cast<int>(cap), std::memory_order_release);
+    return cap;
+}
+
 int64_t utq_trellis_search_workspace_bytes(int64_t tiles, int64_t k2)
 {
     TORCH_CHECK(utq_valid_k2(k2), "utq_trellis_search_workspace_bytes: k2 must be in 4..14 or 16");
     TORCH_CHECK(tiles >= 0 && tiles <= (int64_t(1) << 31) - 1, "utq_trellis_search_workspace_bytes: tiles must be in [0, 2^31)");
-    return tiles * 256 * kUtqVitHistStep;
+    const int64_t blocks = tiles < kUtqEncPersistMax ? tiles : kUtqEncPersistMax;
+    return blocks * 256 * kUtqVitHistStep;
 }
 
 void utq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2, const at::Tensor& codes_out,
@@ -109,22 +147,27 @@ void utq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2,
     if (T == 0) return;
     const at::cuda::CUDAGuard guard(dev);
     const at::Tensor word = enc_status(status, who, dev);
-    UtqVitParams p{x.data_ptr<float>(), reinterpret_cast<const uint16_t*>(gain.data_ptr()),
-                    prev.has_value() ? prev->data_ptr<int16_t>() : nullptr, codes_out.data_ptr<int16_t>(),
-                    values_out.data_ptr<float>(), work.data_ptr<uint8_t>(), reinterpret_cast<uint32_t*>(word.data_ptr()),
-                    0, static_cast<int>(cut), affine ? 1 : 0};
-    const cudaStream_t st = enc_stream(x);
     using VitKernel = void (*)(UtqVitParams);
     const VitKernel kernels[17] = {nullptr, nullptr, nullptr, nullptr, utq_viterbi_k4, utq_viterbi_k5, utq_viterbi_k6,
                                    utq_viterbi_k7, utq_viterbi_k8, utq_viterbi_k9, utq_viterbi_k10, utq_viterbi_k11,
                                    utq_viterbi_k12, utq_viterbi_k13, utq_viterbi_k14, nullptr, utq_viterbi_k16};
+    const size_t dyn_smems[17] = {0, 0, 0, 0,
+                                  utq_vit_dyn_smem_bytes<4>(), utq_vit_dyn_smem_bytes<5>(), utq_vit_dyn_smem_bytes<6>(),
+                                  utq_vit_dyn_smem_bytes<7>(), utq_vit_dyn_smem_bytes<8>(), utq_vit_dyn_smem_bytes<9>(),
+                                  utq_vit_dyn_smem_bytes<10>(), utq_vit_dyn_smem_bytes<11>(), utq_vit_dyn_smem_bytes<12>(),
+                                  utq_vit_dyn_smem_bytes<13>(), utq_vit_dyn_smem_bytes<14>(), 0,
+                                  utq_vit_dyn_smem_bytes<16>()};
     const VitKernel vit = kernels[k2];
-    for (p.tile0 = 0; p.tile0 < T; p.tile0 += kUtqEncGrid)
-    {
-        const int64_t n = T - p.tile0 < kUtqEncGrid ? T - p.tile0 : kUtqEncGrid;
-        vit<<<dim3(static_cast<unsigned>(n)), kUtqVitThreads, 0, st>>>(p);
-        enc_launched(who);
-    }
+    const size_t dyn_smem = dyn_smems[k2];
+    const int64_t grid_cap = enc_persist_grid_cap(dev.index(), k2, reinterpret_cast<const void*>(vit), dyn_smem, who);
+    const int64_t grid = T < grid_cap ? T : grid_cap;
+    UtqVitParams p{x.data_ptr<float>(), reinterpret_cast<const uint16_t*>(gain.data_ptr()),
+                    prev.has_value() ? prev->data_ptr<int16_t>() : nullptr, codes_out.data_ptr<int16_t>(),
+                    values_out.data_ptr<float>(), work.data_ptr<uint8_t>(), reinterpret_cast<uint32_t*>(word.data_ptr()),
+                    0, T, static_cast<int>(cut), affine ? 1 : 0};
+    const cudaStream_t st = enc_stream(x);
+    vit<<<dim3(static_cast<unsigned>(grid)), kUtqVitThreads, dyn_smem, st>>>(p);
+    enc_launched(who);
     enc_verdict(status, word, who);
 }
 
