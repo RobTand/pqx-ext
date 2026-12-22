@@ -172,7 +172,7 @@ def retag_wheel(
 
     out_path = wheel_path.with_name(f"{dist}-{new_ver}-{py}-{abi}-{new_plat}.whl")
     tmp_path = wheel_path.with_suffix(".whl.retag_tmp")
-    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+    with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
         for zi, payload in entries:
             zout.writestr(zi, payload)
         rec_zi = zipfile.ZipInfo(record_name, date_time=(2026, 1, 1, 0, 0, 0))

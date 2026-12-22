@@ -395,6 +395,8 @@ def cuda_extensions_get_prefix_maps():
     for e in exts.values():
         cxx, nvcc = e.extra_compile_args["cxx"], e.extra_compile_args["nvcc"]
         assert want in cxx and nvcc[nvcc.index(want) - 1] == "-Xcompiler", e.name
+        assert "-g0" in cxx and nvcc[nvcc.index("-g0") - 1] == "-Xcompiler", e.name
+        assert "-Wl,-s" in e.extra_link_args, e.name
         assert f"-ffile-prefix-map={os.path.realpath(td)}=" in " ".join(cxx), "CUDA_HOME is not mapped"
     ea, eb = exts["pqx_ext._C"].extra_compile_args, exts["pqx_ext._ext_rates"].extra_compile_args
     assert ea["nvcc"] is not eb["nvcc"] and ea["cxx"] is not eb["cxx"]
@@ -437,6 +439,8 @@ def rocm_extensions_get_prefix_maps():
         want = f"-ffile-prefix-map={tree.resolve()}=/pqx-src"
         for e in exts:
             assert want in e.extra_compile_args["cxx"] and want in e.extra_compile_args["nvcc"], e.name
+            assert "-g0" in e.extra_compile_args["cxx"] and "-g0" in e.extra_compile_args["nvcc"], e.name
+            assert "-Wl,-s" in e.extra_link_args, e.name
             assert "-Xcompiler" not in e.extra_compile_args["nvcc"], e.name
         oa, gr = f"{td}-offload-arch", f"{td}-gpu-rdc"
         with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1201", CPATH=f"{oa}:{gr}"), fake_torch(hip=True):

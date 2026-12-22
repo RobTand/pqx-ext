@@ -296,7 +296,7 @@ def extensions(modules: list):
             raise SystemExit(f"pqx_ext: missing ROCm force-included header(s): {', '.join(missing_force)}")
         force = ["-include", str(base / M["rocm_force_include"]), "-I" + str(base / M["rocm_include_dir"]), "-DUSE_ROCM=1"]
         force += ["-DPQX_FORCE_PORTABLE_BITOPS=1"] if os.environ.get("PQX_FORCE_PORTABLE_BITOPS") == "1" else []
-        dev = ["-O3", "-Wno-register", "-DHIPBLAS_USE_HIP_HALF", "-fgpu-flush-denormals-to-zero"] + force + fmap
+        dev = ["-O3", "-g0", "-Wno-register", "-DHIPBLAS_USE_HIP_HALF", "-fgpu-flush-denormals-to-zero"] + force + fmap
         dev += ["--offload-compress"] if compress else []
         # cpp_extension._get_rocm_arch_flags suppresses its defaults if any cxx flag contains these substrings.
         if any(t in f for f in fmap for t in ("amdgpu-target", "offload-arch")):
@@ -310,7 +310,7 @@ def extensions(modules: list):
                 for p in (base / s, base / hip_name(Path(s))):     # Ninja has no ROCm depfile: make it recompile s
                     if p.is_file():
                         os.utime(p)
-        own = ["-O3", "-DUSE_ROCM=1", "-DPQX_NO_VENDOR", "-Rpass-analysis=kernel-resource-usage"]
+        own = ["-O3", "-g0", "-DUSE_ROCM=1", "-DPQX_NO_VENDOR", "-Rpass-analysis=kernel-resource-usage"]
         own += fmap + (["--offload-compress"] if compress else [])
         no_vendor = lambda m: m.startswith("utq") or m == "native_fp"
         # No FP32 denormal flush in the UTQ and native_fp modules: a BF16-scaled FP32 product and FP8
@@ -324,8 +324,9 @@ def extensions(modules: list):
         libs = {"C": ["hipblas"], "utq": ["hipblas", "hipblaslt"], "native_fp": ["hipblas", "hipblaslt"]}
         built = {m: ext(f"pqx_ext._{m}", [rel(s) for s in srcs[m]],
                         include_dirs=[str(base / "csrc")] if no_vendor(m) else inc.copy(),
-                        extra_compile_args={"cxx": ["-O3"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if no_vendor(m) else force + fmap),
+                        extra_compile_args={"cxx": ["-O3", "-g0"] + (["-DUSE_ROCM=1", "-DPQX_NO_VENDOR"] + fmap if no_vendor(m) else force + fmap),
                                             "nvcc": own_of(m) if no_vendor(m) else list(dev)},
+                        extra_link_args=["-Wl,-s"],
                         depends=(header_closure(srcs[m], base, ["csrc"]) if no_vendor(m) else header_closure(srcs[m], base, dirs, force_inc))
                         + ["setup.py"], libraries=libs.get(m, [])) for m in modules}
     else:
@@ -335,7 +336,7 @@ def extensions(modules: list):
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", ";".join(
             ["8.0", "8.6", "8.9", "9.0"] + (["10.0", "12.0"] if v >= (12, 8) else []) + (["12.1a"] if v >= (12, 9) else [])))
         inc = [str(ROOT / d) for d in M["include_dirs"]]
-        dev = ["-O3", "--use_fast_math", "-Xcudafe", "--diag_suppress=177", "-Xcudafe", "--diag_suppress=20012"]
+        dev = ["-O3", "--use_fast_math", "-Xcompiler", "-g0", "-Xcudafe", "--diag_suppress=177", "-Xcudafe", "--diag_suppress=20012"]
         dev += ["--compress-mode=size"] if compress and v >= (12, 8) else []
         nvcc_fmap = prefix_map_flags(pairs, nvcc=True)
         # cpp_extension._get_cuda_arch_flags returns [] if any nvcc flag contains the substring "arch"
@@ -363,14 +364,14 @@ def extensions(modules: list):
         enc_arches = utq_encode_cuda_arches(os.environ["TORCH_CUDA_ARCH_LIST"]) if "utq_encode" in modules else []
         enc_dev = [f for f in ieee if "-gencode" not in f]
         enc_dev += [f"-gencode=arch=compute_{n},code=sm_{n}" for n in (a.replace(".", "") for a in enc_arches)]
-        args = {"C": {"cxx": ["-O3"] + fmap, "nvcc": dev},
-                "optionb": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": optb},
-                "ext_rates": {"cxx": ["-O3", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl},
-                "utq": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + utq_cubin_def + fmap,     # IEEE: no fast math, no FTZ
+        args = {"C": {"cxx": ["-O3"] + ["-g0"] + fmap, "nvcc": dev},
+                "optionb": {"cxx": ["-O3", "-g0", "-fvisibility=hidden"] + fmap, "nvcc": optb},
+                "ext_rates": {"cxx": ["-O3", "-g0", "-fvisibility=hidden"] + fmap, "nvcc": dev + hidden + reglvl},
+                "utq": {"cxx": ["-O3", "-g0", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + utq_cubin_def + fmap,     # IEEE: no fast math, no FTZ
                          "nvcc": ieee + hidden + reglvl + ["-DPQX_NO_VENDOR"] + utq_cubin_def},
-                "utq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + cubin_def(enc_arches) + fmap,
+                "utq_encode": {"cxx": ["-O3", "-g0", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + cubin_def(enc_arches) + fmap,
                                 "nvcc": enc_dev + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"] + cubin_def(enc_arches)},
-                "native_fp": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,  # IEEE: exact FP8 subnormals
+                "native_fp": {"cxx": ["-O3", "-g0", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,  # IEEE: exact FP8 subnormals
                               "nvcc": ieee + hidden + reglvl + ["-DPQX_NO_VENDOR"]}}
         srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}
         def cuda_libs(m):
@@ -379,7 +380,7 @@ def extensions(modules: list):
             return ["cublas"] if m == "utq" else []
         built = {m: ext(f"pqx_ext._{m}", srcs[m],
                         include_dirs=[str(ROOT / "csrc")] if (m.startswith("utq") or m == "native_fp") else inc.copy(),
-                        extra_compile_args=args[m], depends=["setup.py"],
+                        extra_compile_args=args[m], extra_link_args=["-Wl,-s"], depends=["setup.py"],
                         libraries=cuda_libs(m)) for m in modules}
 
     class BuildExtension(cpp_extension.BuildExtension):
