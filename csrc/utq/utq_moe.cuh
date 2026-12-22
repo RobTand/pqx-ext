@@ -57,6 +57,7 @@ struct UtqMoeParams
     float limit;
     int staged;                     // every role is UTQ: the decode kernels run the staged decode over 64-column groups
     int no_a16;                     // H16 tight-pool mode: compute FP16 A operands on the fly (skipping a16 workspace)
+    int shared_su_mode;             // 0: distinct, 1: gate/up share su per expert, 2: all experts share input su
 };
 
 // The legacy mul1 weight of a state: (1774 (z - 510) - 476) / 2^18, exact in FP32
@@ -725,16 +726,28 @@ void utq_moe_rowexp(UtqMoeParams p)
     __shared__ uint32_t s_max[kUtqWarps], s_bad[kUtqWarps];
     __shared__ int s_e;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, j = blockIdx.y;
-    const int64_t s = blockIdx.x;
-    const int l = utq_moe_local(p, s);
-    if (l < 0) return;
     const bool gu = p.stage == 0;
+    const bool layer_su = gu && p.shared_su_mode == 2;
+    const int64_t idx = blockIdx.x;
+    int l = 0;
+    if (layer_su)
+    {
+        bool any = false;
+        for (int k = 0; k < p.topk; ++k) any |= (utq_moe_local(p, idx * p.topk + k) >= 0);
+        if (!any) return;
+    }
+    else
+    {
+        l = utq_moe_local(p, idx);
+        if (l < 0) return;
+    }
     const UtqMoeEntry& E = p.table[l * p.r + (gu ? j : p.r - 1)];
     const int64_t kp = E.kp, klog = gu ? p.h : p.i;
     const uint16_t* su = E.su;
     const int sdt = E.scale_bf16, rot = E.rot & 1;
-    const uint16_t* xh = static_cast<const uint16_t*>(p.x) + static_cast<int64_t>(static_cast<int32_t>(s) / p.topk) * p.h;
-    const float* xa = p.act + s * p.ia;
+    const uint16_t* xh = static_cast<const uint16_t*>(p.x)
+                       + (layer_su ? idx : static_cast<int64_t>(static_cast<int32_t>(idx) / p.topk)) * p.h;
+    const float* xa = p.act + idx * p.ia;
     uint32_t amax = 0u, bad = 0u;
     for (int64_t kb = warp; kb < (kp + 127) / 128; kb += kUtqWarps)
     {
@@ -768,7 +781,7 @@ void utq_moe_rowexp(UtqMoeParams p)
     {
         for (int w = 1; w < kUtqWarps; ++w) { amax = s_max[w] > amax ? s_max[w] : amax; bad |= s_bad[w]; }
         s_e = (bad || amax == 0u) ? 0 : utq_floor_log2(amax) - 13;
-        p.ex[2 * s + j] = s_e;
+        p.ex[2 * idx + j] = s_e;
     }
     if (p.no_a16) return;                           // tight-pool dynamic mode: MMA stages FP16 A on the fly
     __syncthreads();
@@ -776,7 +789,9 @@ void utq_moe_rowexp(UtqMoeParams p)
     // every column group of the MMA
     const int e = s_e, e1 = -e < 127 ? -e : 127;
     const float s1 = utq_pow2(e1), s2 = utq_pow2(-e - e1);
-    uint16_t* ar = p.a16 + (gu ? (s * (p.r - 1) + j) * p.hp : s * p.ia);
+    uint16_t* ar = p.a16 + (!gu ? idx * p.ia
+                          : p.shared_su_mode == 0 ? (idx * (p.r - 1) + j) * p.hp
+                          : idx * p.hp);
     for (int64_t kb = warp; kb < (kp + 127) / 128; kb += kUtqWarps)
     {
         float v[4];
@@ -1188,9 +1203,31 @@ __device__ __forceinline__ bool utq_moe_mma_rows(const UtqMoeParams& p, int& e, 
         const int r = threadIdx.x;
         const int32_t s = r < cnt ? p.sorted[beg + r] : -1;
         s_slot[r] = s;
-        const int nroles = NE == 1 ? 1 : (p.r - 1);
-        #pragma unroll
-        for (int j = 0; j < NE; ++j) s_e[j][r] = (s >= 0 && j < nroles) ? p.ex[2 * static_cast<int64_t>(s) + j] : 0;
+        if constexpr (NE == 2)
+        {
+            if (p.shared_su_mode == 2)
+            {
+                const int32_t ev = s >= 0 ? p.ex[2 * static_cast<int64_t>(s / p.topk)] : 0;
+                s_e[0][r] = ev;
+                s_e[1][r] = ev;
+            }
+            else if (p.shared_su_mode == 1)
+            {
+                const int32_t ev = s >= 0 ? p.ex[2 * static_cast<int64_t>(s)] : 0;
+                s_e[0][r] = ev;
+                s_e[1][r] = ev;
+            }
+            else
+            {
+                const int nroles = p.r - 1;
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) s_e[j][r] = (s >= 0 && j < nroles) ? p.ex[2 * static_cast<int64_t>(s) + j] : 0;
+            }
+        }
+        else
+        {
+            s_e[0][r] = s >= 0 ? p.ex[2 * static_cast<int64_t>(s)] : 0;
+        }
     }
     __syncthreads();
     return true;
@@ -1208,16 +1245,19 @@ void utq_moe_gu_mma(UtqMoeParams p)
     const int g = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int r_tid = threadIdx.x >> 3;
     const int32_t srow = s_slot[r_tid];             // the slot of this thread's A row
-    const int64_t a0 = srow >= 0 ? static_cast<int64_t>(srow) * (p.r - 1) * p.hp : 0;
+    const int64_t ag = srow >= 0 ? (p.shared_su_mode == 2 ? static_cast<int64_t>(srow / p.topk) * p.hp
+                                  : p.shared_su_mode == 1 ? static_cast<int64_t>(srow) * p.hp
+                                  : static_cast<int64_t>(srow) * (p.r - 1) * p.hp) : 0;
+    const int64_t au = srow >= 0 ? (p.shared_su_mode == 0 ? ag + p.hp : ag) : 0;
     const void* xrow = srow >= 0 ? static_cast<const uint16_t*>(p.x) + static_cast<int64_t>(srow / p.topk) * p.h : nullptr;
     float yg[2][8] = {}, yu[2][8] = {};
     const UtqMoeEntry& Eg = p.table[e * p.r];
-    utq_moe_mma_role<true>(p, Eg, (!p.no_a16 && srow >= 0) ? p.a16 + a0 : nullptr, xrow, s_e[0][r_tid], g, sm, yg);
+    utq_moe_mma_role<true>(p, Eg, (!p.no_a16 && srow >= 0) ? p.a16 + ag : nullptr, xrow, s_e[0][r_tid], g, sm, yg);
     utq_moe_mma_out(Eg, g, s_e[0], sm, yg);
     if (p.r == 3)
     {
         const UtqMoeEntry& Eu = p.table[e * p.r + 1];
-        utq_moe_mma_role<true>(p, Eu, (!p.no_a16 && srow >= 0) ? p.a16 + a0 + p.hp : nullptr, xrow, s_e[1][r_tid], g, sm, yu);
+        utq_moe_mma_role<true>(p, Eu, (!p.no_a16 && srow >= 0) ? p.a16 + au : nullptr, xrow, s_e[1][r_tid], g, sm, yu);
         utq_moe_mma_out(Eu, g, s_e[1], sm, yu);
     }
     #pragma unroll

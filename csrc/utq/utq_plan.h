@@ -67,7 +67,7 @@ private:
     std::vector<uintptr_t> plane_end_max_;           // [i]: the largest end of planes_[0 .. i]
     bool writes_plane(const PqxEpiSpan& w) const;    // w overlaps a plane (O(log planes): run_into's check)
     int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
-    int device_ = 0, act_ = 0;
+    int device_ = 0, act_ = 0, shared_su_mode_ = 0;  // 0: distinct, 1: shared gate/up per expert, 2: shared across layer
     bool staged_ = true;                             // every role UTQ: the decode kernels run the staged decode
     bool can_no_a16_ = false;                        // staged, unrotated inputs, 128-aligned H and I: eligible for live FP16 A
     float limit_ = 0.0f;

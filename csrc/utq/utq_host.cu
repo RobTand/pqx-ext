@@ -923,6 +923,25 @@ Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::ve
     for (int64_t i = 0; i < E_ * R_; ++i)
         if (entries[i].rot & 1) { any_input_rot = true; break; }
     can_no_a16_ = staged_ && !any_input_rot && (H_ % 128 == 0) && (I_ % 128 == 0);
+    const auto same_su = [&] (int64_t a, int64_t b)
+    {
+        return entries[a].kp == entries[b].kp && (entries[a].rot & 1) == (entries[b].rot & 1) &&
+               su[a].scalar_type() == su[b].scalar_type() &&
+               (su[a].data_ptr() == su[b].data_ptr() || su[a].view(at::kShort).equal(su[b].view(at::kShort)));
+    };
+    bool shared_gu = (R_ == 3);
+    if (shared_gu)
+    {
+        for (int64_t e = 0; e < E_; ++e)
+            if (!same_su(e * R_, e * R_ + 1)) { shared_gu = false; break; }
+    }
+    bool shared_layer = (R_ == 2) || shared_gu;
+    if (shared_layer)
+    {
+        for (int64_t e = 1; e < E_; ++e)
+            if (!same_su(0, e * R_)) { shared_layer = false; break; }
+    }
+    shared_su_mode_ = shared_layer ? 2 : shared_gu ? 1 : 0;
     const int64_t cols = staged_ ? 64 : kUtqMoeCols;
     TORCH_CHECK(Ia_ / cols <= kUtqGrid1D && utq_cdiv(H_, cols) <= kUtqGrid1D,
                 who, ": MoE column grid exceeds one launch");
@@ -965,8 +984,12 @@ const char* Utq1MoePlan::layout_for_pass(int64_t rows, int64_t max_pass, bool no
     l.act = l.ex + utq_align(l.S * 8);
     l.y = l.act + utq_align(l.S * Ia_ * 4);
     l.a16 = l.y + utq_align(l.S * H_ * 4);                            // H16 operands: gate/up rows, then down rows
-    const int64_t hp = ceil_to(H_, 128), a16 = (R_ - 1) * hp > Ia_ ? (R_ - 1) * hp : Ia_;
-    const int64_t a16_bytes = no_a16 ? 0 : l.S * a16 * 2;
+    const int64_t hp = ceil_to(H_, 128);
+    const int64_t gu_a16 = shared_su_mode_ == 2 ? pass * hp * 2
+                         : shared_su_mode_ == 1 ? l.S * hp * 2
+                         : l.S * (R_ - 1) * hp * 2;
+    const int64_t dn_a16 = l.S * Ia_ * 2;
+    const int64_t a16_bytes = no_a16 ? 0 : (gu_a16 > dn_a16 ? gu_a16 : dn_a16);
     l.total = rows > 0 ? l.a16 + (moe_h16(rows) ? utq_align(a16_bytes) : 0) : 0;
     return nullptr;
 }
@@ -1039,7 +1062,7 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                     static_cast<int>(M), static_cast<int>(H_), static_cast<int>(I_), static_cast<int>(Ia_), static_cast<int>(topk_),
                     static_cast<int>(E_), static_cast<int>(R_), x.scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
                     weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16 ? 1 : 0, act_, 0,
-                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, use_no_a16};
+                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, use_no_a16, shared_su_mode_};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = utq_stream(device_);
     const int64_t cols = staged_ ? 64 : kUtqMoeCols;                  // decode column group (the H16 MMA: 128)
@@ -1073,7 +1096,9 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
             if (h16)
             {
                 p.stage = stage;
-                utq_moe_rowexp<<<dim3(static_cast<unsigned>(S), stage ? 1u : static_cast<unsigned>(R_ - 1)), kUtqThreads, 0, st>>>(p);
+                const unsigned rx = static_cast<unsigned>(stage == 0 && shared_su_mode_ == 2 ? rows : S);
+                const unsigned ry = stage ? 1u : (shared_su_mode_ == 0 ? static_cast<unsigned>(R_ - 1) : 1u);
+                utq_moe_rowexp<<<dim3(rx, ry), kUtqThreads, 0, st>>>(p);
                 utq_launched(who);
             }
             const MoeKernel role = stage ? (h16 ? utq_moe_down_mma : utq_moe_down) : (h16 ? utq_moe_gu_mma : utq_moe_gu);
