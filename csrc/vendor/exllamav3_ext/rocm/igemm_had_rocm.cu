@@ -427,8 +427,8 @@ void igemm_int32_rdna_kernel
     constexpr int A_STAGE_BYTES = BM * BK;
     constexpr int B_STAGE_BYTES = BN * BK;
 
-    __shared__ alignas(16) int8_t s_a[2][A_STAGE_BYTES];
-    __shared__ alignas(16) int8_t s_b[2][B_STAGE_BYTES];
+    __shared__ __align__(16) int8_t s_a[2][A_STAGE_BYTES];
+    __shared__ __align__(16) int8_t s_b[2][B_STAGE_BYTES];
 
     const int tiles_m = CEIL_DIVIDE(M, BM);
     const int tiles_n = CEIL_DIVIDE(N, BN);
