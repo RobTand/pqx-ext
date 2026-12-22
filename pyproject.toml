@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pqx_ext"
 version = "0.3.0.dev0"
-description = "Standalone EXL3 inference kernels (dense GEMM/GEMV, INT8 prefill, Hadamard, reconstruct, mul1_ring/ngram, uniform and mixed-K MoE, extended half rates) for CUDA and ROCm"
+description = "PQX v1.0 kernels for CUDA and ROCm: UTQ1 cubic trellis serving and encoding, native FP8 E4M3, the mul1_ring and n-gram sidecars, and legacy trellis compatibility"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "PROVENANCE.txt", "csrc/vendor/LICENSE", "csrc/vendor/exllamav3_ext/rocm/vendor/rocm_wmma_gemm/LICENSE"]
 requires-python = ">=3.10"

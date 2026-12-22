@@ -1,24 +1,36 @@
 # pqx-ext
 
-`pqx_ext` 0.3.0.dev0 is a standalone CUDA and ROCm native extension with EXL3 and
-PQX inference kernels. It has no build or runtime dependency on `exllamav3`.
-The kernels it adapts from `exllamav3` are compiled from the copies in `csrc/`.
+`pqx_ext` 0.3.0.dev0 is the standalone CUDA and ROCm native extension of PQX v1.0.
+It has the serving kernels of UTQ1 (`utq1_cubic`, a cubic trellis codec with 14 rates
+from 1 to 8 bits), the kernels of native FP8 E4M3 weights, and the UTQ1 encoder.
+It also has the `mul1_ring` and n-gram sidecar kernels of PQX checkpoints and the
+kernels of the legacy trellis formats. At run time it needs only PyTorch.
 
 ## Modules
 
+### PQX v1.0
+
 | Module | Contents |
 |---|---|
-| `pqx_ext._C` | Dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, fused BF16 decode helpers, `mul1_ring` and n-gram, uniform-K MoE (on ROCm also `rdna_moe`) |
-| `pqx_ext._optionb` | `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2`: mixed-K MoE decode |
-| `pqx_ext._ext_rates` | `ExtRatesPlan` and `is_serving_k2`: extended half rates (`gemv`, `mma`, `reconstruct`) |
-| `pqx_ext._utq` | UTQ1 serving ABI v1: `UTQ1_ABI_VERSION`, `utq1_target`, `Utq1LinearPlan`, `Utq1MoePlan` |
-| `pqx_ext._utq_encode` | UTQ encoder, imported only through `pqx_ext.encode` (vLLM does not load it). CUDA: `sm_120` and `sm_121a` only; other CUDA devices are refused |
+| `pqx_ext._utq` | UTQ1 serving ABI v1: `UTQ1_ABI_VERSION`, `utq1_target`, `Utq1LinearPlan`, `Utq1MoePlan`. A prefill activation can be BF16, FP8 E4M3, INT8, NVFP4 or IU4 |
+| `pqx_ext._native_fp` | Native FP8 E4M3 weights with channel or 128 x 128 block scales, used through `pqx_ext.native_fp`: `native_fp_linear`, `native_fp_dequant`, `NativeFpMoePlan`, `native_fp_capabilities`. It has no FP4 weight format |
+| `pqx_ext._utq_encode` | UTQ1 encoder, imported only through `pqx_ext.encode` (vLLM does not load it). CUDA: `sm_120` and `sm_121a` only; other CUDA devices are refused |
 
-`import pqx_ext` re-exports the public names of `_C`, `_optionb`, `_ext_rates` and `_utq`. It also
+### Ring sidecars and legacy trellis formats
+
+| Module | Contents |
+|---|---|
+| `pqx_ext._C` | The `mul1_ring` and n-gram sidecars of PQX checkpoints, and the fused BF16 helpers. For the legacy trellis formats: dense GEMM and GEMV, INT8 prefill (`HAS_INT8_PREFILL`), Hadamard, reconstruct, `reconstruct_slice`, uniform-K MoE (on ROCm also `rdna_moe`) |
+| `pqx_ext._optionb` | Legacy `mul1` mixed-K MoE decode: `OptionBMoePlan` (alias `MixedRateMoEPlan`) and `is_valid_k2` |
+| `pqx_ext._ext_rates` | Legacy extended half rates: `ExtRatesPlan` and `is_serving_k2` (`gemv`, `mma`, `reconstruct`) |
+
+`import pqx_ext` re-exports the public names of `_utq`, `native_fp`, `_C`, `_optionb` and `_ext_rates`. It also
 adds `pqx_ext.info()`, which returns the build facts of each module, and
-`pqx_ext.recommend_moe_backend(is_mixed_k)`. That function returns
+`pqx_ext.recommend_moe_backend(is_mixed_k)` for the legacy formats. That function returns
 `"optionb"` for mixed per-expert K. For uniform K, it returns `"stock_coop"`
 on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
+
+Rules of the legacy modules:
 
 - `ExtRatesPlan.mma` is CUDA only. It refuses on HIP.
 - An `ExtRatesPlan` with `max_rows=0`, or with `k2` 3, 5 or 7, is
@@ -69,6 +81,10 @@ The UTQ modules have no file of `csrc/vendor/` in their source closure (`-DPQX_N
 `k2 = 2 * bits` in 2..14 and 16 (1 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
 `sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`). `utq1_target(device)` returns the matched native target
 string or `""`; a plan refuses a device without matching native code.
+
+UTQ1 is a trellis-coded quantizer (Marcellin and Fischer, IEEE Trans. Commun. 38(1), 1990) on a bitshift trellis (Tseng et al.,
+arXiv:2406.11235). The serving kernels compute each codeword from its 16-bit state with one integer hash and one cubic
+polynomial. They read no codebook table.
 
 - Wire: `trellis` I16 `[K/16, N/16, 8*k2]`, `su` `[K]` and `sv` `[N]` (F16 or BF16, one dtype per leaf), `K` and
   `N` multiples of 16. The 16-bit window of a weight ends at ring bit `((p+1)*k2)//2` (`csrc/trellis_ring.cuh`).

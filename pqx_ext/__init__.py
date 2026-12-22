@@ -1,11 +1,14 @@
-"""pqx_ext: standalone EXL3, UTQ1 and native FP8 inference kernels for CUDA and ROCm (MIT).
+"""pqx_ext: the PQX v1.0 kernels for CUDA and ROCm (MIT).
 
-pqx_ext._C          dense GEMM/GEMV, INT8 prefill, Hadamard, reconstruct, mul1_ring/ngram, uniform-K MoE
-pqx_ext._optionb    OptionBMoePlan (alias MixedRateMoEPlan): mixed-K MoE decode (dp4a + MMA; MMA emulated on ROCm)
-pqx_ext._ext_rates  ExtRatesPlan: extended half rates (gemv, reconstruct; mma on CUDA only)
-pqx_ext._utq        UTQ1 serving ABI v1: UTQ1_ABI_VERSION, utq1_target, Utq1LinearPlan (sm_80/86/89/90/120/121a, gfx1201/1151/1100)
-pqx_ext._native_fp  Native 8-bit (fp8_e4m3) kernels (sm_80..sm_121a, gfx1151, gfx1201)
-The public names of the compiled modules and native_fp facade are re-exported here."""
+PQX v1.0:
+pqx_ext._utq         UTQ1 serving ABI v1: utq1_target, Utq1LinearPlan, Utq1MoePlan (sm_80/86/89/90/120/121a, gfx1201/1151/1100)
+pqx_ext._native_fp   native FP8 E4M3 kernels, used through pqx_ext.native_fp (sm_80..sm_121a, gfx1151, gfx1201)
+pqx_ext._utq_encode  the UTQ1 encoder, loaded only by pqx_ext.encode
+Ring sidecars and legacy trellis formats:
+pqx_ext._C           mul1_ring and n-gram sidecars, BF16 helpers; legacy GEMM/GEMV, INT8 prefill, Hadamard, reconstruct, uniform-K MoE
+pqx_ext._optionb     legacy mixed-K MoE decode: OptionBMoePlan (alias MixedRateMoEPlan; dp4a + MMA, MMA emulated on ROCm)
+pqx_ext._ext_rates   legacy extended half rates: ExtRatesPlan (gemv, reconstruct; mma on CUDA only)
+The public names of the compiled modules, except _utq_encode, and of the native_fp facade are re-exported here."""
 import torch
 
 from . import _C, _utq, _ext_rates, _optionb, _native_fp, native_fp
@@ -37,7 +40,7 @@ def info() -> dict:
 
 
 def recommend_moe_backend(is_mixed_k: bool) -> str:
-    """The MoE decode backend for a layer: "optionb" for mixed per-expert K on CUDA and ROCm; for uniform K,
+    """The decode backend of a legacy trellis MoE layer: "optionb" for mixed per-expert K on CUDA and ROCm; for uniform K,
     "stock_coop" (exl3_moe_coop) on CUDA and "rdna_moe" on ROCm (RDNA4). Refuses a non-bool argument."""
     if not isinstance(is_mixed_k, bool):
         raise TypeError(f"recommend_moe_backend: is_mixed_k must be a bool, not {type(is_mixed_k).__name__}")
