@@ -356,6 +356,21 @@ __device__ __forceinline__ void pqx_syncwarp()
 #endif
 }
 
+// Compiler fences: no instruction. pqx_reg_fence keeps the values live in registers at this point; pqx_sched_fence is
+// the same on CUDA, and on AMD it stops the scheduler from moving work across this point.
+__device__ __forceinline__ void pqx_reg_fence() {}
+__device__ __forceinline__ void pqx_reg_fence(uint32_t& a) { asm volatile("" : "+r"(a)); }
+__device__ __forceinline__ void pqx_reg_fence(uint32_t& a, uint32_t& b) { asm volatile("" : "+r"(a), "+r"(b)); }
+template <typename... T>
+__device__ __forceinline__ void pqx_sched_fence(T&... v)
+{
+#if PQX_HIP
+    __builtin_amdgcn_sched_barrier(0);
+#else
+    pqx_reg_fence(v...);
+#endif
+}
+
 template <typename T>
 __device__ __forceinline__ T pqx_shfl_xor(T v, int mask)
 {

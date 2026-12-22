@@ -243,9 +243,7 @@ __device__ __forceinline__ void utq_vit_step_mid(uint32_t t, const uint32_t (&cw
                 utq_eval_pair(cw_reg[cbase + 5], gn, nt, a2, hi, key[10], key[11]);
                 utq_eval_pair(cw_reg[cbase + 6], gn, nt, a3, hi, key[12], key[13]);
                 utq_eval_pair(cw_reg[cbase + 7], gn, nt, a3, hi, key[14], key[15]);
-#if PQX_HIP
-                __builtin_amdgcn_sched_barrier(0);
-#endif
+                pqx_sched_fence();
             }
             __syncthreads();
             utq_store_metric_vec<3>(m_dst, (t << 4) + 0, key);
@@ -294,9 +292,7 @@ __device__ __forceinline__ void utq_vit_step_mid(uint32_t t, const uint32_t (&cw
                     for (int j = 0; j < PAIRS_PER_HI; ++j)
                         utq_eval_pair(cw_reg[(hi << (L - 1)) | j], gn, nt, a, hi, key[2 * j], key[2 * j + 1]);
                 }
-#if PQX_HIP
-                if constexpr (H >= 5) { if ((hi & 3) == 3) __builtin_amdgcn_sched_barrier(0); }
-#endif
+                if constexpr (H >= 5) { if ((hi & 3) == 3) pqx_sched_fence(); }
             }
         }
         else
@@ -308,14 +304,14 @@ __device__ __forceinline__ void utq_vit_step_mid(uint32_t t, const uint32_t (&cw
             {
                 const uint32_t p = ((static_cast<uint32_t>(hi) << 11) | (t << 1)) >> IN;
                 utq_eval_pair(cw_reg[hi], gn, nt, __half2half2(m_src[p]), hi, key[0], key[1]);
-                if ((hi & 3) == 3) asm volatile("" : "+r"(key[0]), "+r"(key[1]));
+                if ((hi & 3) == 3) pqx_reg_fence(key[0], key[1]);
             }
             #pragma unroll
             for (int hi = 16; hi < 32; ++hi)
             {
                 const uint32_t p = ((static_cast<uint32_t>(hi) << 11) | (t << 1)) >> IN;
                 utq_eval_pair(cw_sh[(hi - 16) * kUtqVitThreads + t], gn, nt, __half2half2(m_src[p]), hi, key[0], key[1]);
-                if ((hi & 3) == 3) asm volatile("" : "+r"(key[0]), "+r"(key[1]));
+                if ((hi & 3) == 3) pqx_reg_fence(key[0], key[1]);
             }
         }
         if constexpr (!PINGPONG) __syncthreads();
@@ -351,9 +347,7 @@ __device__ __forceinline__ void utq_vit_step_mid(uint32_t t, const uint32_t (&cw
                 #pragma unroll
                 for (int j = 0; j < PAIRS_PER_HI; ++j)
                     utq_eval_pair(cw_reg[(hi << (L - 1)) | j], gn, nt, a, cand, key[2 * j], key[2 * j + 1]);
-#if PQX_HIP
-                if constexpr (OUT >= 4) { if ((cand & 3) == 3) __builtin_amdgcn_sched_barrier(0); }
-#endif
+                if constexpr (OUT >= 4) { if ((cand & 3) == 3) pqx_sched_fence(); }
             }
             utq_store_metric_vec<L>(m_dst, (static_cast<uint32_t>(dbit) << (10 + L)) | (t << L), key);
             #pragma unroll
@@ -382,14 +376,7 @@ __device__ __forceinline__ void utq_vit_step_hi(uint32_t t, uint32_t g, int lane
             const uint32_t s1 = s0 | (1u << 10);
             const __half2 a2 = __halves2half2(m_src[s0 >> IN], m_src[s1 >> IN]);
             utq_eval_pair(cw_bits, gn, nt, a2, cand, key0, key1);
-            if ((cand & 3) == 3)
-            {
-#if PQX_HIP
-                __builtin_amdgcn_sched_barrier(0);
-#else
-                asm volatile("" : "+r"(key0), "+r"(key1));
-#endif
-            }
+            if ((cand & 3) == 3) pqx_sched_fence(key0, key1);
         };
         #pragma unroll
         for (int cand = 0; cand < CW_REG; ++cand) do_cand(cand, cw_reg[cand]);
@@ -418,14 +405,7 @@ __device__ __forceinline__ void utq_vit_step_hi(uint32_t t, uint32_t g, int lane
             const uint32_t e1 = __half_as_ushort(__high2half(e));
             key0 = utq_umin(key0, (e0 << 16) | (c0 << (OUT - 6)) | lo);
             key0 = utq_umin(key0, (e1 << 16) | ((c0 + 1u) << (OUT - 6)) | lo);
-            if ((p_idx & 3) == 3)
-            {
-#if PQX_HIP
-                __builtin_amdgcn_sched_barrier(0);
-#else
-                asm volatile("" : "+r"(key0));
-#endif
-            }
+            if ((p_idx & 3) == 3) pqx_sched_fence(key0);
         };
         #pragma unroll
         for (int p_idx = 0; p_idx < CW_REG; ++p_idx) do_pair(p_idx, cw_reg[p_idx]);
