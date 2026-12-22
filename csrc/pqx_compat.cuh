@@ -380,6 +380,25 @@ __device__ __forceinline__ void pqx_sched_fence(T&... v)
 }
 
 template <typename T>
+__device__ __forceinline__ T pqx_shfl(T v, int src_lane)
+{
+#if PQX_HIP
+    return __shfl(v, src_lane);
+#else
+    return __shfl_sync(0xffffffffu, v, src_lane);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pqx_ballot(bool pred)
+{
+#if PQX_HIP
+    return static_cast<uint32_t>(__ballot(pred));
+#else
+    return __ballot_sync(0xffffffffu, pred);
+#endif
+}
+
+template <typename T>
 __device__ __forceinline__ T pqx_shfl_xor(T v, int mask)
 {
 #if PQX_HIP

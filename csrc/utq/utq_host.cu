@@ -919,6 +919,10 @@ Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::ve
         std::copy(f, f + 6, keys[e].begin() + 6 * role);
         for (const at::Tensor* t : {&trellises[i], &su[i], &sv[i]}) planes_.push_back(span_of(*t, "plane"));
     }
+    bool any_input_rot = false;
+    for (int64_t i = 0; i < E_ * R_; ++i)
+        if (entries[i].rot & 1) { any_input_rot = true; break; }
+    can_no_a16_ = staged_ && !any_input_rot && (H_ % 128 == 0) && (I_ % 128 == 0);
     const int64_t cols = staged_ ? 64 : kUtqMoeCols;
     TORCH_CHECK(Ia_ / cols <= kUtqGrid1D && utq_cdiv(H_, cols) <= kUtqGrid1D,
                 who, ": MoE column grid exceeds one launch");
@@ -945,14 +949,15 @@ Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::ve
     g2l_ = g2l;
 }
 
-// The checked layout of M rows. The pipeline runs in passes of at most kUtqMoePassRows token rows (the route, the
-// projections and the reduce of each pass in turn; the mode, F32 or H16, follows M); the workspace holds one pass:
-// S = pass * topk slots; off, sorted, ex [S, 2], act [S, Ia] and y [S, H] in 256 B parts.
-const char* Utq1MoePlan::layout(int64_t rows, Layout& l) const
+// The checked layout of M rows with pass cap max_pass. The pipeline runs in passes of at most pass token rows (the
+// route, the projections and the reduce of each pass in turn; the mode, F32 or H16, follows M); the workspace holds one
+// pass: S = pass * topk slots; off, sorted, ex [S, 2], act [S, Ia] and y [S, H] in 256 B parts, followed by a16 unless no_a16.
+const char* Utq1MoePlan::layout_for_pass(int64_t rows, int64_t max_pass, bool no_a16, Layout& l) const
 {
     l = Layout{};
     if (rows < 0 || rows > kUtqI32Max / topk_) return "M * topk must fit int32";
-    const int64_t pass = rows < kUtqMoePassRows ? rows : kUtqMoePassRows;
+    const int64_t pass = rows < max_pass ? rows : max_pass;
+    l.pass = pass;
     l.S = pass * topk_;
     l.off = 0;
     l.sorted = utq_align((E_ + 1) * 4);
@@ -961,7 +966,8 @@ const char* Utq1MoePlan::layout(int64_t rows, Layout& l) const
     l.y = l.act + utq_align(l.S * Ia_ * 4);
     l.a16 = l.y + utq_align(l.S * H_ * 4);                            // H16 operands: gate/up rows, then down rows
     const int64_t hp = ceil_to(H_, 128), a16 = (R_ - 1) * hp > Ia_ ? (R_ - 1) * hp : Ia_;
-    l.total = rows > 0 ? l.a16 + (moe_h16(rows) ? utq_align(l.S * a16 * 2) : 0) : 0;
+    const int64_t a16_bytes = no_a16 ? 0 : l.S * a16 * 2;
+    l.total = rows > 0 ? l.a16 + (moe_h16(rows) ? utq_align(a16_bytes) : 0) : 0;
     return nullptr;
 }
 
@@ -985,9 +991,40 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
     check_tensor(work, "work", {at::kByte}, {-1}, device_, kUtqWorkAlign);
     if (M == 0) return;
     Layout l;
-    const char* why = layout(M, l);                                    // every size checked before the first launch
+    const char* why = layout(M, l);                                    // minimum 512-row buffered pass checked first
     TORCH_CHECK(why == nullptr, who, ": ", why);
     TORCH_CHECK(work.numel() >= l.total, who, ": work has ", work.numel(), " bytes, the call needs ", l.total);
+    const bool h16 = moe_h16(M);
+    bool use_no_a16 = false;
+    if (M > kUtqMoePassRows)
+    {
+        for (const int64_t cand : {kUtqMoeMaxPassRows, int64_t{1024}})
+        {
+            Layout cl;
+            if (layout_for_pass(M, cand, false, cl) == nullptr && work.numel() >= cl.total)
+            {
+                l = cl;
+                break;
+            }
+        }
+        // Under tighter pools where buffered a16 caps pass_rows below min(M, 2048), drop a16 only if it
+        // unlocks >= 1.5x larger pass_rows (strict Pareto win on both GB10 and RDNA4).
+        const int64_t target_pass = M < kUtqMoeMaxPassRows ? M : kUtqMoeMaxPassRows;
+        if (h16 && can_no_a16_ && l.pass < target_pass)
+        {
+            for (const int64_t cand : {kUtqMoeMaxPassRows, int64_t{1024}})
+            {
+                Layout cl;
+                if (layout_for_pass(M, cand, true, cl) == nullptr && cl.pass >= (3 * l.pass) / 2 && work.numel() >= cl.total)
+                {
+                    l = cl;
+                    use_no_a16 = true;
+                    break;
+                }
+            }
+        }
+    }
+    const int64_t pass_rows = l.pass;
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
     const PqxEpiSpan r[3] = {span_of(x, "x"), span_of(ids, "ids"), span_of(weights, "weights")};
     check_disjoint(w, 2, r, 3, who);
@@ -998,32 +1035,33 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                     g2l_.data_ptr<int64_t>(), x.data_ptr(), ids.data_ptr(), weights.data_ptr(), out.data_ptr(),
                     reinterpret_cast<int32_t*>(wb + l.off), reinterpret_cast<int32_t*>(wb + l.sorted), reinterpret_cast<float*>(wb + l.act),
                     reinterpret_cast<float*>(wb + l.y), reinterpret_cast<int32_t*>(wb + l.ex),
-                    reinterpret_cast<uint16_t*>(wb + l.a16), g2l_.numel(), 0,
+                    (h16 && !use_no_a16) ? reinterpret_cast<uint16_t*>(wb + l.a16) : nullptr, g2l_.numel(), 0,
                     static_cast<int>(M), static_cast<int>(H_), static_cast<int>(I_), static_cast<int>(Ia_), static_cast<int>(topk_),
                     static_cast<int>(E_), static_cast<int>(R_), x.scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
                     weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16 ? 1 : 0, act_, 0,
-                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_};
+                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, use_no_a16};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = utq_stream(device_);
-    const bool h16 = moe_h16(M);
     const int64_t cols = staged_ ? 64 : kUtqMoeCols;                  // decode column group (the H16 MMA: 128)
     const unsigned g_gu = static_cast<unsigned>(Ia_ / cols), g_dn = static_cast<unsigned>(utq_cdiv(H_, cols));
     const unsigned m_gu = static_cast<unsigned>(Ia_ / 128), m_dn = static_cast<unsigned>(utq_cdiv(H_, 128));
+    const int64_t route_per = (E_ + 31) / 32;
+    const unsigned route_blocks = static_cast<unsigned>((E_ + route_per - 1) / route_per);
     const char* x0 = static_cast<const char*>(x.data_ptr());
     const char* i0 = static_cast<const char*>(ids.data_ptr());
     const char* w0 = static_cast<const char*>(weights.data_ptr());
     char* o0 = static_cast<char*>(out.data_ptr());
     using MoeKernel = void (*)(UtqMoeParams);
-    for (int64_t m0 = 0; m0 < M; m0 += kUtqMoePassRows)                // passes of at most kUtqMoePassRows rows
+    for (int64_t m0 = 0; m0 < M; m0 += pass_rows)                      // passes of at most pass_rows rows
     {
-        const int64_t rows = M - m0 < kUtqMoePassRows ? M - m0 : kUtqMoePassRows, S = rows * topk_;
+        const int64_t rows = M - m0 < pass_rows ? M - m0 : pass_rows, S = rows * topk_;
         const int64_t chunks = utq_cdiv(S, h16 ? kUtqMoeMmaRows : kUtqMoeRows) + (S < E_ ? S : E_);   // utq_moe_find
         p.x = x0 + m0 * H_ * x.element_size();
         p.ids = i0 + m0 * topk_ * ids.element_size();
         p.weights = w0 + m0 * topk_ * weights.element_size();
         p.out = o0 + m0 * H_ * out.element_size();
         p.m = static_cast<int>(rows);
-        utq_moe_route<<<static_cast<unsigned>(E_), kUtqThreads, 0, st>>>(p);
+        utq_moe_route<<<route_blocks, kUtqThreads, 0, st>>>(p);
         utq_launched(who);
         for (int stage = 0; stage < 2; ++stage)
         {
@@ -1042,7 +1080,7 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                 utq_launched(who);
             }
         }
-        const dim3 rgrid(static_cast<unsigned>(utq_grid1d(utq_cdiv(H_, kUtqMoeReduceThreads))), static_cast<unsigned>(rows));   // rows <= 512
+        const dim3 rgrid(static_cast<unsigned>(utq_grid1d(utq_cdiv(H_, kUtqMoeReduceThreads))), static_cast<unsigned>(rows));   // rows <= 2048
         utq_moe_reduce<<<rgrid, kUtqMoeReduceThreads, 0, st>>>(p);
         utq_launched(who);
     }

@@ -5,8 +5,9 @@
 // (M <= kUtqMGemv rows) runs mode F32 in chunks of 4 slots; prefill runs mode H16 (utq_moe_rowexp, utq_moe_gu_mma,
 // utq_moe_down_mma) in chunks of 32 slots. Chunk grids have a static size (S / rows + min(S, E) for S = M * topk) and
 // launch in parts of at most 65535 (chunk_base), so routes and graphs never change the launch sequence of a shape.
-//   utq_moe_route   block b: expert e = order[b]; every active slot (valid local id, nonzero weight) of e in slot order
-//                    at sorted position off[b] + i, off[b] = the active slots of the experts before b. No atomics.
+//   utq_moe_route   up to 32 blocks partition order[0..E-1]: each block builds a shared-memory histogram over all
+//                    active slots (valid local id, nonzero weight) in slot order, prefix-sums off[], and scatters its
+//                    assigned experts into sorted[] without atomics.
 //   utq_moe_gu      one block: one 128-column group of I, up to 4 sorted slots of one expert; gate and up per role
 //                    codec, then the activation in FP32: silu with the pre-SiLU clamp (csrc/pqx_moe_bf16_swiglu.cuh),
 //                    gelu_tanh, or relu2_no_mul. act [S, Ia] FP32 (zeros from I to Ia).
@@ -55,6 +56,7 @@ struct UtqMoeParams
     int hp;                         // H rounded up to 128 (the gate/up operand row)
     float limit;
     int staged;                     // every role is UTQ: the decode kernels run the staged decode over 64-column groups
+    int no_a16;                     // H16 tight-pool mode: compute FP16 A operands on the fly (skipping a16 workspace)
 };
 
 // The legacy mul1 weight of a state: (1774 (z - 510) - 476) / 2^18, exact in FP32
@@ -99,53 +101,134 @@ __device__ __forceinline__ int utq_moe_local(const UtqMoeParams& p, int64_t s)
 __global__ __launch_bounds__(kUtqThreads, 4)
 void utq_moe_route(UtqMoeParams p)
 {
-    __shared__ int32_t rank[1024];                  // rank of each local expert in the sorted order (e <= 1024)
-    __shared__ int32_t wsum[kUtqWarps], wbase[kUtqWarps];
-    const int b = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    for (int i = threadIdx.x; i < p.e; i += kUtqThreads) rank[p.order[i]] = i;
+    // Multi-block deterministic shared-memory histogram + ascending slot-order scatter (zero extra workspace).
+    // Up to 32 blocks partition [0, E) into disjoint ranges of per = ceil(E / 32) <= 32 buckets each.
+    __shared__ int32_t rank[1024];                  // rank[local_expert] = cohort-sorted bucket b in [0, E)
+    __shared__ int cnt[1024];                       // Pass 1 bucket histogram
+    __shared__ int32_t wsum[kUtqWarps];
+    __shared__ int32_t cur[32];                     // Pass 2 per-bucket running scatter offset for [b_lo, b_hi)
+    __shared__ uint32_t wcnt[2][kUtqWarps][32];     // double-buffered per-warp bucket counts / base offsets
+    static_assert(sizeof(int) == sizeof(int32_t), "int must be 32-bit for shared atomicAdd");
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int per = (p.e + 31) / 32;                // <= 32 since E <= 1024
+    const int b_lo = static_cast<int>(blockIdx.x) * per;
+    const int b_hi = b_lo + per < p.e ? b_lo + per : p.e;
+    const int nb = b_hi > b_lo ? b_hi - b_lo : 0;
+    if (nb == 0 && blockIdx.x != 0) return;
+    for (int i = tid; i < p.e; i += kUtqThreads)
+    {
+        rank[p.order[i]] = i;
+        cnt[i] = 0;
+    }
     __syncthreads();
     const int64_t S = static_cast<int64_t>(p.m) * p.topk;
-    int32_t before = 0, mine = 0;
-    for (int64_t s = threadIdx.x; s < S; s += kUtqThreads)
+    const int hist_lim = blockIdx.x == 0 ? p.e : b_hi;
+    // Pass 1: O(S) shared-memory histogram (block 0 counts all E for p.off; block b>0 only needs buckets < b_hi)
+    for (int64_t s = tid; s < S; s += kUtqThreads)
     {
         const int l = utq_moe_local(p, s);
-        before += l >= 0 && rank[l] < b;
-        mine += l >= 0 && rank[l] == b;
-    }
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) { before += pqx_shfl_xor(before, o); mine += pqx_shfl_xor(mine, o); }
-    if (lane == 0) { wsum[warp] = before; wbase[warp] = mine; }
-    __syncthreads();
-    int32_t base = 0, count = 0;
-    for (int w = 0; w < kUtqWarps; ++w) { base += wsum[w]; count += wbase[w]; }
-    if (threadIdx.x == 0)
-    {
-        p.off[b] = base;
-        if (b == p.e - 1) p.off[p.e] = base + count;
-    }
-    // stable placement: the slots of expert b in slot order, 256 slots per round (warp ballots, then warp prefixes)
-    const int e = p.order[b];
-    __syncthreads();
-    int32_t pos = base;
-    for (int64_t s0 = 0; s0 < S; s0 += kUtqThreads)
-    {
-        const int64_t s = s0 + threadIdx.x;
-        const bool hit = s < S && utq_moe_local(p, s) == e;
-        int32_t pre = hit, tot;
-        #pragma unroll
-        for (int o = 1; o < 32; o <<= 1)            // inclusive prefix within the warp (Hillis-Steele)
+        if (l >= 0)
         {
-            const int32_t v = pqx_shfl_up(pre, o);
-            if (lane >= o) pre += v;
+            const int b = rank[l];
+            if (b < hist_lim) atomicAdd(&cnt[b], 1);
+        }
+    }
+    __syncthreads();
+    // Exclusive prefix sum over E <= 1024 = 4 * 256 buckets
+    const int b0 = 4 * tid;
+    int32_t c[4], tot = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        c[j] = b0 + j < p.e ? static_cast<int32_t>(cnt[b0 + j]) : 0;
+        tot += c[j];
+    }
+    int32_t inc = tot;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1)
+    {
+        const int32_t v = pqx_shfl_up(inc, o);
+        if (lane >= o) inc += v;
+    }
+    if (lane == 31) wsum[warp] = inc;
+    __syncthreads();
+    int32_t base = inc - tot;
+    for (int w = 0; w < warp; ++w) base += wsum[w];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+    {
+        const int b = b0 + j;
+        if (b < p.e)
+        {
+            if (blockIdx.x == 0) p.off[b] = base;
+            if (b >= b_lo && b < b_hi) cur[b - b_lo] = base;
+            base += c[j];
+        }
+    }
+    if (blockIdx.x == 0 && tid == 0)
+    {
+        int32_t all = 0;
+        for (int w = 0; w < kUtqWarps; ++w) all += wsum[w];
+        p.off[p.e] = all;
+    }
+    __syncthreads();
+    if (nb == 0) return;
+    // Pass 2: parallel deterministic ascending slot-order scatter across nb <= 32 owned buckets
+    int round = 0;
+    for (int64_t s0 = 0; s0 < S; s0 += kUtqThreads, ++round)
+    {
+        const int buf = round & 1;
+        if (lane < nb) wcnt[buf][warp][lane] = 0u;
+        pqx_syncwarp();
+        const int64_t s = s0 + tid;
+        int lb = -1;
+        if (s < S)
+        {
+            const int l = utq_moe_local(p, s);
+            if (l >= 0)
+            {
+                const int b = rank[l];
+                if (b >= b_lo && b < b_hi) lb = b - b_lo;
+            }
+        }
+        const uint32_t hit = pqx_ballot(lb >= 0);
+        int eq_before = 0, eq_total = 0;
+        if (hit != 0u)
+        {
+            if ((hit & (hit - 1u)) == 0u)
+            {
+                if (lb >= 0) { eq_before = 0; eq_total = 1; }
+            }
+            else
+            {
+                for (uint32_t m = hit; m; m &= m - 1u)
+                {
+                    const int k = __ffs(static_cast<int>(m)) - 1;
+                    const int lbk = pqx_shfl(lb, k);
+                    if (lb >= 0 && lbk == lb)
+                    {
+                        if (k < lane) ++eq_before;
+                        ++eq_total;
+                    }
+                }
+            }
+            if (lb >= 0 && eq_before + 1 == eq_total) wcnt[buf][warp][lb] = static_cast<uint32_t>(eq_total);
         }
         __syncthreads();
-        if (lane == 31) wsum[warp] = pre;
+        if (warp == 0 && lane < nb)
+        {
+            int32_t off = cur[lane];
+            #pragma unroll
+            for (int w = 0; w < kUtqWarps; ++w)
+            {
+                const uint32_t wc = wcnt[buf][w][lane];
+                wcnt[buf][w][lane] = static_cast<uint32_t>(off);
+                off += static_cast<int32_t>(wc);
+            }
+            cur[lane] = off;
+        }
         __syncthreads();
-        int32_t wb = 0;
-        tot = 0;
-        for (int w = 0; w < kUtqWarps; ++w) { wb += w < warp ? wsum[w] : 0; tot += wsum[w]; }
-        if (hit) p.sorted[pos + wb + pre - 1] = static_cast<int32_t>(s);
-        pos += tot;
+        if (lb >= 0) p.sorted[static_cast<int32_t>(wcnt[buf][warp][lb]) + eq_before] = static_cast<int32_t>(s);
     }
 }
 
@@ -677,6 +760,7 @@ void utq_moe_rowexp(UtqMoeParams p)
         s_e = (bad || amax == 0u) ? 0 : utq_floor_log2(amax) - 13;
         p.ex[2 * s + j] = s_e;
     }
+    if (p.no_a16) return;                           // tight-pool dynamic mode: MMA stages FP16 A on the fly
     __syncthreads();
     // The FP16 operands a = RN16(q' * 2^-e) of the role (the scale as two normal powers of two, exact), written once for
     // every column group of the MMA
@@ -825,14 +909,65 @@ __device__ __forceinline__ void utq_moe_mma2(const __half (&a)[kUtqMoeMmaRows][k
 }
 
 // The operands of k step j: thread t stages A row t / 8, k 64 j + 8 (t % 8) .. + 7 (zero past the chunk or Kp) and the
-// word chunks t, t + 256 of the step's 4 k rows of the group's tiles (zero past K or the group)
+// word chunks t, t + 256 of the step's 4 k rows of the group's tiles (zero past K or the group).
+// When LIVE_A is true (p.no_a16: unrotated, 128-aligned UTQ1), A is scaled & rounded from x/act + su + 2^-e on the fly.
 struct UtqMoeMmaSrc
 {
-    const uint16_t* arow;                           // this thread's A row of the role, or null
+    const uint16_t* arow;                           // buffered A row (!no_a16), or null
+    const void* xrow;                               // raw input row (x F16/BF16 for GU, act FP32 for Down) when no_a16
+    const uint16_t* su;                             // role su [kp]
+    float s1, s2;                                   // 2^-e factored into two exact normal powers of two
+    int x_bf16, scale_bf16;
     const uint4* words;
     int64_t krow;
     int kp, wcols, tiles_k;
 };
+
+template <bool GU>
+__device__ __forceinline__ uint4 utq_moe_mma_make_a(const UtqMoeMmaSrc& s, int j)
+{
+    const int k = 64 * j + 8 * (threadIdx.x & 7);
+    if (s.xrow == nullptr || k >= s.kp) return make_uint4(0u, 0u, 0u, 0u);
+    const uint4 su_raw = *reinterpret_cast<const uint4*>(s.su + k);
+    const uint32_t su_w[4] = { su_raw.x, su_raw.y, su_raw.z, su_raw.w };
+    uint32_t out_w[4];
+    if constexpr (GU)
+    {
+        const uint4 x_raw = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(s.xrow) + k);
+        const uint32_t x_w[4] = { x_raw.x, x_raw.y, x_raw.z, x_raw.w };
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const float x0 = utq_h2f(static_cast<uint16_t>(x_w[i] & 0xFFFFu), s.x_bf16);
+            const float x1 = utq_h2f(static_cast<uint16_t>(x_w[i] >> 16), s.x_bf16);
+            const float su0 = utq_h2f(static_cast<uint16_t>(su_w[i] & 0xFFFFu), s.scale_bf16);
+            const float su1 = utq_h2f(static_cast<uint16_t>(su_w[i] >> 16), s.scale_bf16);
+            const float q0 = pqx_bf16_fmul_hw(x0, su0);
+            const float q1 = pqx_bf16_fmul_hw(x1, su1);
+            const uint32_t h0 = __half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q0, s.s1), s.s2)));
+            const uint32_t h1 = __half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q1, s.s1), s.s2)));
+            out_w[i] = h0 | (h1 << 16);
+        }
+    }
+    else
+    {
+        const float4 x0_raw = *reinterpret_cast<const float4*>(static_cast<const float*>(s.xrow) + k);
+        const float4 x1_raw = *reinterpret_cast<const float4*>(static_cast<const float*>(s.xrow) + k + 4);
+        const float xf[8] = { x0_raw.x, x0_raw.y, x0_raw.z, x0_raw.w, x1_raw.x, x1_raw.y, x1_raw.z, x1_raw.w };
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const float su0 = utq_h2f(static_cast<uint16_t>(su_w[i] & 0xFFFFu), s.scale_bf16);
+            const float su1 = utq_h2f(static_cast<uint16_t>(su_w[i] >> 16), s.scale_bf16);
+            const float q0 = pqx_bf16_fmul_hw(xf[2 * i], su0);
+            const float q1 = pqx_bf16_fmul_hw(xf[2 * i + 1], su1);
+            const uint32_t h0 = __half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q0, s.s1), s.s2)));
+            const uint32_t h1 = __half_as_ushort(__float2half_rn(pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(q1, s.s1), s.s2)));
+            out_w[i] = h0 | (h1 << 16);
+        }
+    }
+    return make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+}
 
 template <int K2>
 __device__ __forceinline__ bool utq_moe_mma_word_ok(const UtqMoeMmaSrc& s, int j, int idx, int64_t& at)
@@ -843,12 +978,10 @@ __device__ __forceinline__ bool utq_moe_mma_word_ok(const UtqMoeMmaSrc& s, int j
 }
 
 #if !PQX_HIP
-template <int K2>
+template <int K2, bool GU, bool LIVE_A>
 __device__ __forceinline__ void utq_moe_mma_issue(const UtqMoeMmaSrc& s, int j, UtqMoeMmaStep& st)
 {
     const int ac = 8 * (threadIdx.x & 7), k = 64 * j + ac;
-    const bool aok = s.arow != nullptr && k < s.kp;
-    pqx_cp16z(&st.a[threadIdx.x >> 3][ac], aok ? static_cast<const void*>(s.arow + k) : static_cast<const void*>(s.words), aok);
     #pragma unroll
     for (int it = 0; it < (32 * K2 + kUtqThreads - 1) / kUtqThreads; ++it)
     {
@@ -857,13 +990,29 @@ __device__ __forceinline__ void utq_moe_mma_issue(const UtqMoeMmaSrc& s, int j, 
         const bool ok = utq_moe_mma_word_ok<K2>(s, j, idx, at);
         if (idx < 32 * K2) pqx_cp16z(&st.tw[idx], ok ? static_cast<const void*>(s.words + at) : static_cast<const void*>(s.words), ok);
     }
+    if constexpr (LIVE_A)
+    {
+        *reinterpret_cast<uint4*>(&st.a[threadIdx.x >> 3][ac]) = utq_moe_mma_make_a<GU>(s, j);
+    }
+    else
+    {
+        const bool aok = s.arow != nullptr && k < s.kp;
+        pqx_cp16z(&st.a[threadIdx.x >> 3][ac], aok ? static_cast<const void*>(s.arow + k) : static_cast<const void*>(s.words), aok);
+    }
 }
 #else
-template <int K2>
+template <int K2, bool GU, bool LIVE_A>
 __device__ __forceinline__ void utq_moe_mma_fetch(const UtqMoeMmaSrc& s, int j, uint4& ra, uint4& rw0, uint4& rw1)
 {
-    const int k = 64 * j + 8 * (threadIdx.x & 7);
-    ra = s.arow != nullptr && k < s.kp ? *reinterpret_cast<const uint4*>(s.arow + k) : make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (LIVE_A)
+    {
+        ra = utq_moe_mma_make_a<GU>(s, j);
+    }
+    else
+    {
+        const int k = 64 * j + 8 * (threadIdx.x & 7);
+        ra = s.arow != nullptr && k < s.kp ? *reinterpret_cast<const uint4*>(s.arow + k) : make_uint4(0u, 0u, 0u, 0u);
+    }
     int64_t at;
     rw0 = utq_moe_mma_word_ok<K2>(s, j, threadIdx.x, at) ? s.words[at] : make_uint4(0u, 0u, 0u, 0u);
     rw1 = make_uint4(0u, 0u, 0u, 0u);
@@ -898,16 +1047,23 @@ __device__ __forceinline__ void utq_moe_mma_step(const UtqMoeMmaStep& st, const 
     }
 }
 
-// acc += the role's FP32 MMA sums over all K for the block's rows (A rows from s.arow) and the warp's n tile
-template <int K2, bool UTQ>
-__device__ __forceinline__ void utq_moe_mma_kloop(const UtqMoeEntry& E, const uint16_t* arow, int g, UtqMoeMmaSmem& sm,
-                                                   float (&acc)[2][8])
+// acc += the role's FP32 MMA sums over all K for the block's rows (A rows from s.arow or live from x/act) and the warp's n tile
+template <int K2, bool UTQ, bool GU, bool LIVE_A>
+__device__ __forceinline__ void utq_moe_mma_kloop(const UtqMoeParams& p, const UtqMoeEntry& E, const uint16_t* arow,
+                                                   const void* xrow, int row_e, int g, UtqMoeMmaSmem& sm, float (&acc)[2][8])
 {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int tiles_n = E.np / 16, tn0 = 8 * g, steps = (E.kp / 16 + 3) / 4;
     const bool live = tn0 + warp < tiles_n;         // the warp's n tile exists (block-uniform barriers below)
     UtqMoeMmaSrc s;
     s.arow = arow;
+    s.xrow = xrow;
+    s.su = E.su;
+    const int e1 = -row_e < 127 ? -row_e : 127;
+    s.s1 = utq_pow2(e1);
+    s.s2 = utq_pow2(-row_e - e1);
+    s.x_bf16 = p.x_bf16;
+    s.scale_bf16 = E.scale_bf16;
     s.words = reinterpret_cast<const uint4*>(E.trellis) + static_cast<int64_t>(tn0) * K2;
     s.krow = static_cast<int64_t>(tiles_n) * K2;
     s.kp = E.kp;
@@ -920,14 +1076,14 @@ __device__ __forceinline__ void utq_moe_mma_kloop(const UtqMoeEntry& E, const ui
     #pragma unroll
     for (int j = 0; j < S - 1; ++j)
     {
-        if (j < steps) utq_moe_mma_issue<K2>(s, j, sm.st[j]);
+        if (j < steps) utq_moe_mma_issue<K2, GU, LIVE_A>(s, j, sm.st[j]);
         pqx_cp_commit();
     }
     for (int j = 0; j < steps; ++j)
     {
         pqx_cp_wait<S - 2>();                       // this thread's copies of step j have landed
         __syncthreads();                            // everyone's; the slot of step j - 1 is read
-        if (j + S - 1 < steps) utq_moe_mma_issue<K2>(s, j + S - 1, sm.st[(j + S - 1) % S]);
+        if (j + S - 1 < steps) utq_moe_mma_issue<K2, GU, LIVE_A>(s, j + S - 1, sm.st[(j + S - 1) % S]);
         pqx_cp_commit();                            // one group per step keeps the wait count
         if (live) utq_moe_mma_step<K2, UTQ>(sm.st[j % S], fm, j, s.tiles_k, lane, acc);
     }
@@ -935,13 +1091,13 @@ __device__ __forceinline__ void utq_moe_mma_kloop(const UtqMoeEntry& E, const ui
     __syncthreads();                                // the ring is free for the next role or the epilogue
 #else
     uint4 ra, rw0, rw1;
-    utq_moe_mma_fetch<K2>(s, 0, ra, rw0, rw1);
+    utq_moe_mma_fetch<K2, GU, LIVE_A>(s, 0, ra, rw0, rw1);
     utq_moe_mma_put<K2>(sm.st[0], ra, rw0, rw1);
     __syncthreads();
     for (int j = 0; j < steps; ++j)
     {
         const bool more = j + 1 < steps;
-        if (more) utq_moe_mma_fetch<K2>(s, j + 1, ra, rw0, rw1);
+        if (more) utq_moe_mma_fetch<K2, GU, LIVE_A>(s, j + 1, ra, rw0, rw1);
         if (live) utq_moe_mma_step<K2, UTQ>(sm.st[j & 1], fm, j, s.tiles_k, lane, acc);
         if (more) utq_moe_mma_put<K2>(sm.st[(j + 1) & 1], ra, rw0, rw1);
         __syncthreads();                            // the next buffer is staged; this one is read
@@ -949,10 +1105,13 @@ __device__ __forceinline__ void utq_moe_mma_kloop(const UtqMoeEntry& E, const ui
 #endif
 }
 
-__device__ __forceinline__ void utq_moe_mma_role(const UtqMoeEntry& E, const uint16_t* arow, int g, UtqMoeMmaSmem& sm, float (&acc)[2][8])
+template <bool GU>
+__device__ __forceinline__ void utq_moe_mma_role(const UtqMoeParams& p, const UtqMoeEntry& E, const uint16_t* arow,
+                                                  const void* xrow, int row_e, int g, UtqMoeMmaSmem& sm, float (&acc)[2][8])
 {
-    if (E.codec) { UTQ_K2_SWITCH(E.k2, (utq_moe_mma_kloop<K2, true>(E, arow, g, sm, acc))); }
-    else { UTQ_K2_SWITCH(E.k2, (utq_moe_mma_kloop<K2, false>(E, arow, g, sm, acc))); }
+    if (p.no_a16) { UTQ_K2_SWITCH(E.k2, (utq_moe_mma_kloop<K2, true, GU, true>(p, E, arow, xrow, row_e, g, sm, acc))); }
+    else if (E.codec) { UTQ_K2_SWITCH(E.k2, (utq_moe_mma_kloop<K2, true, GU, false>(p, E, arow, xrow, row_e, g, sm, acc))); }
+    else { UTQ_K2_SWITCH(E.k2, (utq_moe_mma_kloop<K2, false, GU, false>(p, E, arow, xrow, row_e, g, sm, acc))); }
 }
 
 // acc (the lane's FP32 sums) -> the role output RN32(ldexp(FP64(sum) * FP64(sv), e)) of each element, 0 past Np; a
@@ -1037,16 +1196,18 @@ void utq_moe_gu_mma(UtqMoeParams p)
     int e, cnt;
     if (!utq_moe_mma_rows<2>(p, e, cnt, s_slot, s_e)) return;
     const int g = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int32_t srow = s_slot[threadIdx.x >> 3];   // the slot of this thread's A row
+    const int r_tid = threadIdx.x >> 3;
+    const int32_t srow = s_slot[r_tid];             // the slot of this thread's A row
     const int64_t a0 = srow >= 0 ? static_cast<int64_t>(srow) * (p.r - 1) * p.hp : 0;
+    const void* xrow = srow >= 0 ? static_cast<const uint16_t*>(p.x) + static_cast<int64_t>(srow / p.topk) * p.h : nullptr;
     float yg[2][8] = {}, yu[2][8] = {};
     const UtqMoeEntry& Eg = p.table[e * p.r];
-    utq_moe_mma_role(Eg, srow >= 0 ? p.a16 + a0 : nullptr, g, sm, yg);
+    utq_moe_mma_role<true>(p, Eg, (!p.no_a16 && srow >= 0) ? p.a16 + a0 : nullptr, xrow, s_e[0][r_tid], g, sm, yg);
     utq_moe_mma_out(Eg, g, s_e[0], sm, yg);
     if (p.r == 3)
     {
         const UtqMoeEntry& Eu = p.table[e * p.r + 1];
-        utq_moe_mma_role(Eu, srow >= 0 ? p.a16 + a0 + p.hp : nullptr, g, sm, yu);
+        utq_moe_mma_role<true>(p, Eu, (!p.no_a16 && srow >= 0) ? p.a16 + a0 + p.hp : nullptr, xrow, s_e[1][r_tid], g, sm, yu);
         utq_moe_mma_out(Eu, g, s_e[1], sm, yu);
     }
     #pragma unroll
@@ -1071,10 +1232,12 @@ void utq_moe_down_mma(UtqMoeParams p)
     int e, cnt;
     if (!utq_moe_mma_rows<1>(p, e, cnt, s_slot, s_e)) return;
     const int g = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int32_t srow = s_slot[threadIdx.x >> 3];
+    const int r_tid = threadIdx.x >> 3;
+    const int32_t srow = s_slot[r_tid];
+    const void* xrow = srow >= 0 ? p.act + static_cast<int64_t>(srow) * p.ia : nullptr;
     float y[2][8] = {};
     const UtqMoeEntry& Ed = p.table[e * p.r + p.r - 1];
-    utq_moe_mma_role(Ed, srow >= 0 ? p.a16 + static_cast<int64_t>(srow) * p.ia : nullptr, g, sm, y);
+    utq_moe_mma_role<false>(p, Ed, (!p.no_a16 && srow >= 0) ? p.a16 + static_cast<int64_t>(srow) * p.ia : nullptr, xrow, s_e[0][r_tid], g, sm, y);
     utq_moe_mma_out(Ed, g, s_e[0], sm, y);
     #pragma unroll
     for (int m = 0; m < 2; ++m)

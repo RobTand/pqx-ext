@@ -53,12 +53,14 @@ public:
     std::vector<at::Tensor> resident_tensors() const;
 
 private:
-    static constexpr int64_t kUtqMoePassRows = 512;   // token rows of one pass of the routed pipeline (workspace bound)
+    static constexpr int64_t kUtqMoePassRows = 512;      // minimum pass size for workspace_bytes(rows)
+    static constexpr int64_t kUtqMoeMaxPassRows = 2048;  // maximum dynamic pass size when larger workspace is supplied
     // Mode of M rows: F32 (decode kernels, 4 slots per chunk) up to 8 rows and while the slots are sparse (M topk <= 4 E,
     // at most about one 4-slot chunk per expert); H16 (32-slot MMA chunks) beyond
     bool moe_h16(int64_t rows) const { return rows > kUtqMGemv && rows * topk_ > 4 * E_; }
-    struct Layout { int64_t S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, a16 = 0, total = 0; };
-    const char* layout(int64_t rows, Layout& l) const;
+    struct Layout { int64_t pass = 0, S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, a16 = 0, total = 0; };
+    const char* layout_for_pass(int64_t rows, int64_t max_pass, bool no_a16, Layout& l) const;
+    const char* layout(int64_t rows, Layout& l) const { return layout_for_pass(rows, kUtqMoePassRows, false, l); }
     std::vector<at::Tensor> trellises_, su_, sv_;
     at::Tensor g2l_, table_;                         // table_: exactly 48 E R + 4 E bytes: the entries, then the order
     std::vector<PqxEpiSpan> planes_;                 // every nonempty plane span, checked once, sorted by start
@@ -67,5 +69,6 @@ private:
     int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
     int device_ = 0, act_ = 0;
     bool staged_ = true;                             // every role UTQ: the decode kernels run the staged decode
+    bool can_no_a16_ = false;                        // staged, unrotated inputs, 128-aligned H and I: eligible for live FP16 A
     float limit_ = 0.0f;
 };
