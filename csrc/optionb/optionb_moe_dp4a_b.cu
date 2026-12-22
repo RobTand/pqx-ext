@@ -9,7 +9,13 @@
 namespace optionb_moe {
 
 template <bool WIDE, bool BSZ1>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1000
+// CUDA 13.0 ptxas spills 8 bytes (LDL=4 STL=4) on sm_100 under the 80-register cap of minBlocks=3;
+// relaxing minBlocks to 2 on sm_100 keeps zero spills without changing other architectures.
+__global__ __launch_bounds__(DP4A_THREADS, 2)
+#else
 __global__ __launch_bounds__(DP4A_THREADS, BSZ1 ? 3 : 2)
+#endif
 void optb_dp4a_b_kernel(const OptbParams q)
 {
     const MoeCoopParams& p = q.p;

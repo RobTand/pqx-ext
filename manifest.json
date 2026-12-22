@@ -16,7 +16,7 @@
   "csrc/optionb/optionb_moe_bind.cpp": "450e5447132eda6e56c5c60b9c77751159b61f66a1745881ba1ae20e4de31523",
   "csrc/optionb/optionb_moe_dev.cuh": "f0d0be9f8dc70a409df130c912bb6d2e49a9018485103c4f9ee58b44d2466719",
   "csrc/optionb/optionb_moe_dp4a_a.cu": "26325cf2c6879e33e8c24b93f0eda85d3f1e94b9f8486c667cb2af8f573ceb68",
-  "csrc/optionb/optionb_moe_dp4a_b.cu": "d67cf437efbf110eb8a0872d163965ae2b71901711b5c3ce4f6e878fe4eb57d3",
+  "csrc/optionb/optionb_moe_dp4a_b.cu": "c0981470648f6304a1987fb33e4e19f67b27329242d09ddd70f8037ae7756a0d",
   "csrc/optionb/optionb_moe_host.cu": "0a9a63c486621e564a57b0060cd170eb7b4019a2068994ad98bfe58706f983cd",
   "csrc/optionb/optionb_moe_mma_a.cu": "21b352754af9c85a819d30a2eaa1572190993a688f9e262e6ae367e670c7afe3",
   "csrc/optionb/optionb_moe_mma_b.cu": "bde408076ac50c9c91a395e86e21dade8272728ea0a023d68a908575af1e182d",

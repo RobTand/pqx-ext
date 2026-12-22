@@ -161,6 +161,7 @@ jobs:
           "$PY_HOME/bin/python" -m venv /venv
           export PATH="/venv/bin:$PATH"
           test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --upgrade pip
           python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
           python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
           python -c 'import torch; print("torch", torch.__version__)'
@@ -261,12 +262,13 @@ jobs:
           set -euo pipefail
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ binutils ca-certificates \
-            hipblas-dev hipblaslt-dev hipsparse-dev hipsolver-dev
+            hipblas-dev hipblaslt-dev hipsparse-dev hipsolver-dev rocthrust-dev hipcub-dev hiprand-dev
           (cd / && rm -rf var/lib/apt/lists/*)
           export LD_LIBRARY_PATH="$PY_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           "$PY_HOME/bin/python" -m venv /venv
           export PATH="/venv/bin:$PATH"
           test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --upgrade pip
           python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
           python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
           python -c 'import torch; print("torch", torch.__version__)'

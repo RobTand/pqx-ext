@@ -108,6 +108,7 @@ jobs:
           "$PY_HOME/bin/python" -m venv /venv
           export PATH="/venv/bin:$PATH"
           test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --upgrade pip
           python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
           python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
           python -c 'import torch; print("torch", torch.__version__)'
@@ -173,7 +174,7 @@ jobs:
       ARCH_INPUT: ${{ inputs.rocm_arch_list }}
       PY_VERSION: ${{ matrix.python-version }}
       # The minimal image, not -complete: the build installs only the -dev packages of the headers that torch's HIP
-      # context includes (hipblas, hipblaslt, hipsparse, hipsolver).
+      # context includes (hipblas, hipblaslt, hipsparse, hipsolver, rocthrust, hipcub, hiprand).
       IMAGE: rocm/dev-ubuntu-24.04:7.1.1
       ROCM_HOME: /opt/rocm
       TORCH_INDEX: https://download.pytorch.org/whl/rocm7.1
@@ -228,12 +229,13 @@ jobs:
           set -euo pipefail
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ ca-certificates binutils \
-            hipblas-dev hipblaslt-dev hipsparse-dev hipsolver-dev
+            hipblas-dev hipblaslt-dev hipsparse-dev hipsolver-dev rocthrust-dev hipcub-dev hiprand-dev
           (cd / && rm -rf var/lib/apt/lists/*)
           export LD_LIBRARY_PATH="$PY_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           "$PY_HOME/bin/python" -m venv /venv
           export PATH="/venv/bin:$PATH"
           test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --upgrade pip
           python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
           python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
           python -c 'import torch; print("torch", torch.__version__)'
