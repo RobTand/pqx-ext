@@ -618,7 +618,13 @@ __device__ __forceinline__ void utq_tile_body(const UtqLinearParams& p)
 
 __global__ __launch_bounds__(kUtqThreads, 2) void utq_tile_x(UtqLinearParams p) { utq_tile_body<kUtqTile[0].bm, true>(p); }
 __global__ __launch_bounds__(kUtqThreads, 2) void utq_tile_s(UtqLinearParams p) { utq_tile_body<kUtqTile[1].bm, false>(p); }
+// Hopper (sm_90) spills 8 B in utq_tile_m under a 128-reg (2 blocks/SM) cap; relax to 1 block/SM on sm_90 only
+// so sm_80/86/89/100/120/121a and all ROCm targets preserve 2 blocks/SM and zero spills.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900
+__global__ __launch_bounds__(kUtqThreads, 1) void utq_tile_m(UtqLinearParams p) { utq_tile_body<kUtqTile[2].bm, false>(p); }
+#else
 __global__ __launch_bounds__(kUtqThreads, 2) void utq_tile_m(UtqLinearParams p) { utq_tile_body<kUtqTile[2].bm, false>(p); }
+#endif
 __global__ __launch_bounds__(kUtqThreads, 1) void utq_tile_l(UtqLinearParams p) { utq_tile_body<kUtqTile[3].bm, false>(p); }
 
 // Dynamic shared memory of tile kernel t for rates up to k2 (HIP: static)
