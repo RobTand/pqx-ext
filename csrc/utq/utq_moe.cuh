@@ -728,7 +728,7 @@ constexpr int kUtqMoeMmaRows = 32;
 // Mode H16 row exponents of slot blockIdx.x and role blockIdx.y (stage 0: gate/up role j -> ex[2 s + j]; stage 1:
 // down -> ex[2 s]): e = floor(log2 max |q|) - 13 over q = RN32(in * su) (after had128 for an input-rotated leaf),
 // in = the token row of x (gate/up) or the slot row of act (down); 0 for a zero or nonfinite row
-__global__ __launch_bounds__(kUtqThreads)
+__global__ __launch_bounds__(kUtqThreads, 2)
 void utq_moe_rowexp(UtqMoeParams p)
 {
     __shared__ uint32_t s_max[kUtqWarps], s_bad[kUtqWarps];

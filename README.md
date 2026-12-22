@@ -327,8 +327,8 @@ through `import torch`.
 
 | Variable | Effect |
 |---|---|
-| `PQX_EXT_MODULES` | Comma-separated subset of `C,optionb,ext_rates` (default: all three). A subset is allowed only with `build_ext`. |
-| `TORCH_CUDA_ARCH_LIST` | CUDA targets. The default is `8.0;8.6;8.9;9.0`, plus `10.0;12.0` with nvcc >= 12.8 and `12.1a` with nvcc >= 12.9. |
+| `PQX_EXT_MODULES` | Comma-separated subset of `C,optionb,ext_rates,utq,utq_encode,native_fp` (default: all six). A subset is allowed only with `build_ext`. |
+| `TORCH_CUDA_ARCH_LIST` | CUDA targets. The default is `8.0;8.6;8.9;9.0`, plus `10.0;12.0` with nvcc >= 12.8 and `12.1a` with nvcc >= 12.9. `_utq_encode` takes `12.0` and `12.1a` only. |
 | `PYTORCH_ROCM_ARCH` | ROCm targets (default `gfx1201;gfx1151`). Only wave32 RDNA targets `gfx10xx` to `gfx12xx` are accepted. |
 | `PQX_FORCE_PORTABLE_BITOPS` | `1` (ROCm) uses the exact integer forms in `csrc/pqx_compat.cuh` instead of the AMD builtins. |
 | `OPTB_L2_EVICT_FIRST` | `1` (CUDA) uses `cp.async` with `L2::evict_first` in the Option B stage. |
