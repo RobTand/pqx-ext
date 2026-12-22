@@ -116,8 +116,8 @@ a plan refuses a device without matching native code.
   waits for its own status word and raises.
 - Gates: `tools/ptxas_gate.py` (CUDA) and `tools/hip_resource_gate.py` (ROCm, gfx1201: 0 VGPR and SGPR spills, 0
   private segment, wave32, no `scratch_*`/`buffer_*` instructions), both against the exact per-module kernel roster
-  of `tools/kernel_rosters.json`. Tests: `tests/utq_oracle.py` and `tests/utq_act_oracle.py` (GPU), `tests/utq_v9_compare.py` and
-  `tests/utq_ring_host.cpp`.
+  of `tools/kernel_rosters.json`. Tests: `tests/utq_oracle.py`, `tests/utq_act_oracle.py` and `tests/test_utq_moe_ws21.py` (GPU),
+  `tests/utq_v9_compare.py` and `tests/utq_ring_host.cpp`.
 
 ## Fused BF16 decode helpers
 
