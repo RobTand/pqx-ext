@@ -246,7 +246,7 @@ __device__ __forceinline__ float utq_h16_elem_f32(float s, float sv, int row_e)
 // 2-D vectorized Mode H16 epilogue: block(64, 4) = 256 threads; each thread owns 8 contiguous columns (single leaf,
 // 16 B aligned), hoists leaf lookup, sv[8] and bias[8] once into registers, and runs a branch-free FP32 fast loop
 // with a single cold non-unrolled exact fallback to keep VGPRs low and wave occupancy saturated.
-__global__ __launch_bounds__(kUtqThreads)
+__global__ __launch_bounds__(kUtqThreads, 2)
 void utq_h16_epilogue(UtqPrefillEpiParams p)
 {
     const int n_vec8 = p.n_strip >> 3;
