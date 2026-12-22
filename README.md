@@ -67,8 +67,8 @@ on CUDA and `"rdna_moe"` on ROCm. It refuses an argument that is not a `bool`.
 
 The UTQ modules have no file of `csrc/vendor/` in their source closure (`-DPQX_NO_VENDOR`). They serve the 14 rates
 `k2 = 2 * bits` in 2..14 and 16 (1 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
-`sm_120`, `sm_121a`) and ROCm (`gfx1201`). `utq1_target(device)` returns the matched native target string or `""`;
-a plan refuses a device without matching native code.
+`sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`). `utq1_target(device)` returns the matched native target
+string or `""`; a plan refuses a device without matching native code.
 
 - Wire: `trellis` I16 `[K/16, N/16, 8*k2]`, `su` `[K]` and `sv` `[N]` (F16 or BF16, one dtype per leaf), `K` and
   `N` multiples of 16. The 16-bit window of a weight ends at ring bit `((p+1)*k2)//2` (`csrc/trellis_ring.cuh`).
@@ -114,10 +114,10 @@ a plan refuses a device without matching native code.
   overflow on any candidate (as the reference encoder) or an unreachable boundary, `0x4` an invalid `prev` or ring,
   `0x8` a broken window overlap in `utq_pack`; a failed search tile has NaN values. With `status=None` the call
   waits for its own status word and raises.
-- Gates: `tools/ptxas_gate.py` (CUDA) and `tools/hip_resource_gate.py` (ROCm, gfx1201: 0 VGPR and SGPR spills, 0
-  private segment, wave32, no `scratch_*`/`buffer_*` instructions), both against the exact per-module kernel roster
-  of `tools/kernel_rosters.json`. Tests: `tests/utq_oracle.py`, `tests/utq_act_oracle.py` and `tests/test_utq_moe_ws21.py` (GPU),
-  `tests/utq_v9_compare.py` and `tests/utq_ring_host.cpp`.
+- Gates: `tools/ptxas_gate.py` (CUDA) and `tools/hip_resource_gate.py` (ROCm, `gfx1201`, `gfx1151` and `gfx1100`: 0 VGPR
+  and SGPR spills, 0 private segment, wave32, no `scratch_*`/`buffer_*` instructions), both against the exact per-module
+  kernel roster of `tools/kernel_rosters.json`. Tests: `tests/utq_oracle.py`, `tests/utq_act_oracle.py` and
+  `tests/test_utq_moe_ws21.py` (GPU), `tests/utq_v9_compare.py` and `tests/utq_ring_host.cpp`.
 
 ## Fused BF16 decode helpers
 

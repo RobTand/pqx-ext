@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 // The trellis ring of a 16 x 16 tile (mul1, rtq1, utq1): window t of 16 bits ends at bit ((t + 1) * k2) >> 1 of a
 // circular MSB-first stream of 4 * k2 uint32 words. Lane L holds positions 8L .. 8L + 7 in the m16n8k16 B-fragment order.
-// Adapted from exllamav3 v1.7.4 (MIT, Copyright (c) 2025 Turboderp) quant/exl3_dq.cuh, for k2 = 3..14 and 16. Class A
+// Adapted from exllamav3 v1.7.4 (MIT, Copyright (c) 2025 Turboderp) quant/exl3_dq.cuh, for k2 = 2..14 and 16. Class A
 // (k2 <= 13): 8 windows from 3 words. Class B (k2 14, 16): two halves of 4. Host code with -DPQX_COMPAT_HOST_TEST.
 
 #include <utility>

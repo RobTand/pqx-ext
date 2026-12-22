@@ -702,7 +702,8 @@ __global__ __launch_bounds__(kUtqThreads) void utq_act_gemm(UtqActParams p)
 #endif  // PQX_HIP
 
 // Exponent-safe fallback for INT8 / IU4 rows whose non-zero groups span > 2^108 (min_eg - er < -100):
-// returns immediately when *p.wide_flag == 0 (zero overhead on normal rows, 100% CUDAGraph-safe).
+// the host always launches it, and each thread returns after one read when *p.wide_flag == 0. A call without a wide row
+// thus pays the flag clear, one launch and that read. The launch sequence does not depend on the data (CUDA graphs).
 __global__ __launch_bounds__(kUtqThreads) void utq_act_wide_fixup(UtqActParams p, int is_i4)
 {
     if (*p.wide_flag == 0u) return;
