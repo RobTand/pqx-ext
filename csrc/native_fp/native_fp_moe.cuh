@@ -2,7 +2,7 @@
 
 // SPDX-License-Identifier: MIT
 // Zero-spill fused MoE kernels for pqx_ext._native_fp supporting homogeneous and
-// heterogeneous per-expert codec tables (nvfp4, mxfp4, fp8_e4m3 channel/block, mxfp8_e4m3, bf16, fp16)
+// heterogeneous per-expert codec tables (fp8_e4m3 channel/block, bf16, fp16)
 // and hybrid UTQ1+NativeFP composition via g2l (-1 skips remote/other-codec experts) + accumulate flag.
 
 #include "native_fp/native_fp_kernels.cuh"
@@ -10,13 +10,12 @@
 struct alignas(16) NativeFpExpertEntry {
     const void*  weight;         // [out_dim, in_packed]
     const void*  scale;          // scale tensor (nullptr for bf16/fp16)
-    const float* global_scale;   // [1] fp32 for nvfp4 (nullptr otherwise)
     int64_t      scale_k_stride; // K/16, K/32, ceil(K/128), or 0
-    int32_t      fmt;            // NativeFpFmt (1..7)
+    int32_t      fmt;            // NativeFpFmt (3, 4, 6 or 7)
     int32_t      out_dim;        // 2*I (or I for relu2) for gate_up; H for down
     int32_t      in_dim;         // H for gate_up; I for down
     int32_t      _pad;
-    uint64_t     _pad64[2];      // pad to 64 B cacheline
+    uint64_t     _pad64[3];      // pad to 64 B cacheline
 };
 static_assert(sizeof(NativeFpExpertEntry) == 64, "64 bytes per expert role entry");
 
@@ -98,18 +97,6 @@ __device__ __forceinline__ float nfp_apply_act(float g, float u, int act_kind, f
 }
 
 // Exponent-safe scaled dots against FP32 activation vector (for MoE decode down projection).
-__device__ __forceinline__ float nfp_dot8_e2m1_scaled_f32(uint32_t w, float sc, const float* x_row, int64_t k_pos)
-{
-    return (nfp_e2m1_to_f32((w >>  0) & 0xFu) * sc) * x_row[k_pos + 0]
-         + (nfp_e2m1_to_f32((w >>  4) & 0xFu) * sc) * x_row[k_pos + 1]
-         + (nfp_e2m1_to_f32((w >>  8) & 0xFu) * sc) * x_row[k_pos + 2]
-         + (nfp_e2m1_to_f32((w >> 12) & 0xFu) * sc) * x_row[k_pos + 3]
-         + (nfp_e2m1_to_f32((w >> 16) & 0xFu) * sc) * x_row[k_pos + 4]
-         + (nfp_e2m1_to_f32((w >> 20) & 0xFu) * sc) * x_row[k_pos + 5]
-         + (nfp_e2m1_to_f32((w >> 24) & 0xFu) * sc) * x_row[k_pos + 6]
-         + (nfp_e2m1_to_f32((w >> 28) & 0xFu) * sc) * x_row[k_pos + 7];
-}
-
 __device__ __forceinline__ float nfp_dot4_fp8_scaled_f32(uint32_t w, float sc, const float* x_row, int64_t k_pos)
 {
     return (nfp_e4m3fn_to_f32(static_cast<uint8_t>((w >>  0) & 0xFFu)) * sc) * x_row[k_pos + 0]
@@ -125,19 +112,7 @@ __device__ __forceinline__ float nfp_moe_warp_dot_one(const NativeFpExpertEntry&
                                                       int x_is_bf16, int lane)
 {
     float acc = 0.0f;
-    if (ent.fmt == kNfpFmtNvfp4 || ent.fmt == kNfpFmtMxfp4) {
-        const uint8_t* w_row = static_cast<const uint8_t*>(ent.weight) + row * (k_dim >> 1);
-        const uint8_t* s_row = static_cast<const uint8_t*>(ent.scale) + row * ent.scale_k_stride;
-        const float g_div = (ent.fmt == kNfpFmtNvfp4) ? ent.global_scale[0] : 1.0f;
-        for (int64_t k = static_cast<int64_t>(lane) << 4; k < k_dim; k += 512) {
-            const uint2 wp = *reinterpret_cast<const uint2*>(w_row + (k >> 1));
-            const float sc = (ent.fmt == kNfpFmtNvfp4)
-                ? (nfp_e4m3fn_to_f32(s_row[k >> 4]) / g_div)
-                : nfp_ue8m0_to_f32(s_row[k >> 5]);
-            acc += nfp_dot8_e2m1_scaled(wp.x, sc, x_row, k, x_is_bf16)
-                 + nfp_dot8_e2m1_scaled(wp.y, sc, x_row, k + 8, x_is_bf16);
-        }
-    } else if (ent.fmt == kNfpFmtFp8Channel || ent.fmt == kNfpFmtFp8Block || ent.fmt == kNfpFmtMxfp8) {
+    if (nfp_fmt_is_valid_linear(ent.fmt)) {
         const uint8_t* w_row = static_cast<const uint8_t*>(ent.weight) + row * k_dim;
         const bool vec_ok = ((reinterpret_cast<uintptr_t>(w_row) & 7u) == 0u)
                          && ((reinterpret_cast<uintptr_t>(x_row) & 7u) == 0u)
@@ -146,22 +121,16 @@ __device__ __forceinline__ float nfp_moe_warp_dot_one(const NativeFpExpertEntry&
             ? static_cast<const float*>(ent.scale)[row] : 1.0f;
         const float* blk_s_row = (ent.fmt == kNfpFmtFp8Block)
             ? (static_cast<const float*>(ent.scale) + (row >> 7) * ent.scale_k_stride) : nullptr;
-        const uint8_t* mx_s_row = (ent.fmt == kNfpFmtMxfp8)
-            ? (static_cast<const uint8_t*>(ent.scale) + row * ent.scale_k_stride) : nullptr;
         if (vec_ok) {
             for (int64_t k = static_cast<int64_t>(lane) << 3; k < k_dim; k += 256) {
                 const uint2 wp = *reinterpret_cast<const uint2*>(w_row + k);
-                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale
-                               : (ent.fmt == kNfpFmtFp8Block)   ? blk_s_row[k >> 7]
-                               : nfp_ue8m0_to_f32(mx_s_row[k >> 5]);
+                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
                 acc += nfp_dot4_fp8_scaled(wp.x, sc, x_row, k, x_is_bf16)
                      + nfp_dot4_fp8_scaled(wp.y, sc, x_row, k + 4, x_is_bf16);
             }
         } else {
             for (int64_t k = lane; k < k_dim; k += 32) {
-                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale
-                               : (ent.fmt == kNfpFmtFp8Block)   ? blk_s_row[k >> 7]
-                               : nfp_ue8m0_to_f32(mx_s_row[k >> 5]);
+                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
                 acc += (nfp_e4m3fn_to_f32(w_row[k]) * sc) * nfp_load_f16_or_bf16(x_row, k, x_is_bf16);
             }
         }
@@ -181,41 +150,23 @@ __device__ __forceinline__ float nfp_moe_warp_dot_one_f32(const NativeFpExpertEn
                                                           const float* x_row, int64_t k_dim, int lane)
 {
     float acc = 0.0f;
-    if (ent.fmt == kNfpFmtNvfp4 || ent.fmt == kNfpFmtMxfp4) {
-        const uint8_t* w_row = static_cast<const uint8_t*>(ent.weight) + row * (k_dim >> 1);
-        const uint8_t* s_row = static_cast<const uint8_t*>(ent.scale) + row * ent.scale_k_stride;
-        const float g_div = (ent.fmt == kNfpFmtNvfp4) ? ent.global_scale[0] : 1.0f;
-        for (int64_t k = static_cast<int64_t>(lane) << 4; k < k_dim; k += 512) {
-            const uint2 wp = *reinterpret_cast<const uint2*>(w_row + (k >> 1));
-            const float sc = (ent.fmt == kNfpFmtNvfp4)
-                ? (nfp_e4m3fn_to_f32(s_row[k >> 4]) / g_div)
-                : nfp_ue8m0_to_f32(s_row[k >> 5]);
-            acc += nfp_dot8_e2m1_scaled_f32(wp.x, sc, x_row, k)
-                 + nfp_dot8_e2m1_scaled_f32(wp.y, sc, x_row, k + 8);
-        }
-    } else if (ent.fmt == kNfpFmtFp8Channel || ent.fmt == kNfpFmtFp8Block || ent.fmt == kNfpFmtMxfp8) {
+    if (nfp_fmt_is_valid_linear(ent.fmt)) {
         const uint8_t* w_row = static_cast<const uint8_t*>(ent.weight) + row * k_dim;
         const bool vec_ok = ((reinterpret_cast<uintptr_t>(w_row) & 7u) == 0u) && ((k_dim & 7LL) == 0LL);
         const float ch_scale = (ent.fmt == kNfpFmtFp8Channel)
             ? static_cast<const float*>(ent.scale)[row] : 1.0f;
         const float* blk_s_row = (ent.fmt == kNfpFmtFp8Block)
             ? (static_cast<const float*>(ent.scale) + (row >> 7) * ent.scale_k_stride) : nullptr;
-        const uint8_t* mx_s_row = (ent.fmt == kNfpFmtMxfp8)
-            ? (static_cast<const uint8_t*>(ent.scale) + row * ent.scale_k_stride) : nullptr;
         if (vec_ok) {
             for (int64_t k = static_cast<int64_t>(lane) << 3; k < k_dim; k += 256) {
                 const uint2 wp = *reinterpret_cast<const uint2*>(w_row + k);
-                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale
-                               : (ent.fmt == kNfpFmtFp8Block)   ? blk_s_row[k >> 7]
-                               : nfp_ue8m0_to_f32(mx_s_row[k >> 5]);
+                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
                 acc += nfp_dot4_fp8_scaled_f32(wp.x, sc, x_row, k)
                      + nfp_dot4_fp8_scaled_f32(wp.y, sc, x_row, k + 4);
             }
         } else {
             for (int64_t k = lane; k < k_dim; k += 32) {
-                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale
-                               : (ent.fmt == kNfpFmtFp8Block)   ? blk_s_row[k >> 7]
-                               : nfp_ue8m0_to_f32(mx_s_row[k >> 5]);
+                const float sc = (ent.fmt == kNfpFmtFp8Channel) ? ch_scale : blk_s_row[k >> 7];
                 acc += (nfp_e4m3fn_to_f32(w_row[k]) * sc) * x_row[k];
             }
         }

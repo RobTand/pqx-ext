@@ -304,7 +304,7 @@ def extensions(modules: list):
         own = ["-O3", "-DUSE_ROCM=1", "-DPQX_NO_VENDOR", "-Rpass-analysis=kernel-resource-usage"]
         own += fmap + (["--offload-compress"] if compress else [])
         no_vendor = lambda m: m.startswith("utq") or m == "native_fp"
-        # No FP32 denormal flush in the UTQ and native_fp modules: a BF16-scaled FP32 product, UE8M0 2^-127 and FP8
+        # No FP32 denormal flush in the UTQ and native_fp modules: a BF16-scaled FP32 product and FP8
         # subnormals must stay exact (R1 P0-1); the encoder also needs no contraction.
         # UTQ code objects honor PYTORCH_ROCM_ARCH filtered to wave32 WMMA targets (gfx11xx/gfx12xx; explicit
         # --offload-arch flags keep cpp_extension from adding non-WMMA gfx10xx arches), and the HIP resource gate
@@ -361,7 +361,7 @@ def extensions(modules: list):
                          "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + reglvl + ["-DPQX_NO_VENDOR"] + utq_cubin_def},
                 "utq_encode": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,
                                 "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + ["-fmad=false", "-DPQX_NO_VENDOR"]},
-                "native_fp": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,  # IEEE: exact UE8M0 & FP8 subnormals
+                "native_fp": {"cxx": ["-O3", "-fvisibility=hidden", "-DPQX_NO_VENDOR"] + fmap,  # IEEE: exact FP8 subnormals
                               "nvcc": [f for f in dev if f != "--use_fast_math"] + hidden + reglvl + ["-DPQX_NO_VENDOR"]}}
         srcs = {"C": M["sources"]["cuda"], **{m: M["sources"][m] for m in MODULES[1:]}}
         def cuda_libs(m):

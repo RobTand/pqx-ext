@@ -2,7 +2,7 @@
 
 // SPDX-License-Identifier: MIT
 // Host-testable format definitions, bit-exact IEEE-754 decoders/encoders, and workspace/dispatch
-// invariants for pqx_ext._native_fp (nvfp4, mxfp4, fp8_e4m3 channel/128x128 block, mxfp8_e4m3).
+// invariants for pqx_ext._native_fp (fp8_e4m3 channel/128x128 block).
 // Zero CUDA/HIP/PyTorch header dependencies so host C++ unit tests compile cleanly with g++.
 
 #include <cmath>
@@ -20,11 +20,8 @@
 static constexpr int kNfpAbiVersion = 1;
 
 enum NativeFpFmt : int32_t {
-    kNfpFmtNvfp4      = 1, // uint8 [N, K/2], scale float8_e4m3fn [N, K/16], global_scale fp32 [1] (divisor)
-    kNfpFmtMxfp4      = 2, // uint8 [N, K/2], scale uint8 UE8M0 [N, K/32]
     kNfpFmtFp8Channel = 3, // float8_e4m3fn [N, K], scale fp32 [N, 1] or [N] (multiplier)
     kNfpFmtFp8Block   = 4, // float8_e4m3fn [N, K], scale_inv fp32 [ceil(N/128), ceil(K/128)] (multiplier)
-    kNfpFmtMxfp8      = 5, // float8_e4m3fn [N, K], scale uint8 UE8M0 [N, K/32]
     kNfpFmtBf16       = 6, // bfloat16 [N, K] (MoE heterogeneous passthrough)
     kNfpFmtFp16       = 7, // float16  [N, K] (MoE heterogeneous passthrough)
 };
@@ -47,7 +44,6 @@ enum NativeFpBackend : int32_t {
     kNfpBackendGemv        = 1,
     kNfpBackendDequantBlas = 2,
     kNfpBackendHwFp8       = 3,
-    kNfpBackendHwFp4       = 4,
 };
 
 static constexpr size_t  kNfpWsAlign            = 256u;
@@ -57,7 +53,6 @@ static constexpr size_t  kNfpC32StripBudget     = 32u << 20;
 static constexpr int64_t kNfpGemvMaxM           = 8;
 static constexpr int     kNfpMaxKsplit          = 16;
 static constexpr int     kNfpHwFp8MinM          = 32;
-static constexpr int     kNfpHwFp4MinM          = 64;
 static constexpr int     kNfpBlockSize          = 128;
 static constexpr int64_t kNfpI32Max             = 2147483647LL;
 
@@ -154,18 +149,6 @@ NFP_HD uint16_t nfp_f64_to_bf16_rn(double d)
     return nfp_f32_to_bf16_rn(nfp_f64_to_f32_rto(d));
 }
 
-// Exact E2M1 4-bit decode -> FP32 (zero LUT memory access, zero spill risk).
-// Magnitude LUT for code & 7: {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}, sign = (code & 8).
-// Preserves -0.0f for code == 8 to match dequant_native_reference bit-for-bit.
-NFP_HD float nfp_e2m1_to_f32(uint32_t code)
-{
-    const uint32_t mag = code & 7u;
-    const uint32_t bits =
-        (mag <= 1u) ? (mag * 0x3F000000u)
-                    : ((((mag >> 1) + 126u) << 23) | ((mag & 1u) << 22));
-    return nfp_bits_to_f32(bits | ((code & 8u) << 28));
-}
-
 // Exact IEEE-like FP8 E4M3fn decode -> FP32 (zero LUT memory access, exact on all 256 byte values).
 // Bias = 7, no Inf, 0x7F and 0xFF are NaN, max finite = 448.0, subnormals = (-1)^s * man * 2^-9.
 NFP_HD float nfp_e4m3fn_to_f32(uint8_t b)
@@ -182,17 +165,6 @@ NFP_HD float nfp_e4m3fn_to_f32(uint8_t b)
     // Subnormal: man in 1..7, value = (-1)^s * man * 2^-9 (exact power-of-2 multiply).
     const float mag = static_cast<float>(man) * 0.001953125f; // 2^-9
     return nfp_bits_to_f32(nfp_f32_to_bits(mag) | sign);
-}
-
-// Exact OCP MX UE8M0 decode -> FP32.
-// e in [1, 254] -> 2^(e - 127) (exact normal power of 2).
-// e == 0        -> 2^-127 (exact FP32 subnormal 0x00400000; preserved with FTZ off).
-// e == 0xFF     -> qNaN (0x7FC00000).
-NFP_HD float nfp_ue8m0_to_f32(uint8_t e)
-{
-    if (e == 0xFFu) return nfp_bits_to_f32(0x7FC00000u);
-    if (e == 0u)    return nfp_bits_to_f32(0x00400000u);
-    return nfp_bits_to_f32(static_cast<uint32_t>(e) << 23);
 }
 
 // Exact round-to-nearest-even FP32 -> FP8 E4M3fn with saturation to +/-448.0f (NaN -> 0x7F/0xFF).
@@ -238,78 +210,24 @@ NFP_HD uint8_t nfp_f32_to_e4m3fn_rn(float x)
     return static_cast<uint8_t>(sign | (exp8 << 3) | man8);
 }
 
-// Exact round-to-nearest-even FP32 -> E2M1 4-bit nibble (saturates at +/-6.0f, NaN -> 0).
-NFP_HD uint8_t nfp_f32_to_e2m1_rn(float x)
-{
-    const uint32_t u = nfp_f32_to_bits(x);
-    const uint8_t sign = static_cast<uint8_t>((u >> 28) & 0x8u);
-    const uint32_t absu = u & 0x7FFFFFFFu;
-    if (absu > 0x7F800000u) return 0u; // NaN -> 0
-    const float a = nfp_bits_to_f32(absu);
-    uint8_t code;
-    if      (a <= 0.25f) code = 0u; // 0.0 (even LSB 0)
-    else if (a <  0.75f) code = 1u; // 0.5 (odd LSB 1)
-    else if (a <= 1.25f) code = 2u; // 1.0 (even LSB 0)
-    else if (a <  1.75f) code = 3u; // 1.5 (odd LSB 1)
-    else if (a <= 2.50f) code = 4u; // 2.0 (even LSB 0)
-    else if (a <  3.50f) code = 5u; // 3.0 (odd LSB 1)
-    else if (a <= 5.00f) code = 6u; // 4.0 (even LSB 0)
-    else                 code = 7u; // 6.0 (saturated)
-    return static_cast<uint8_t>(sign | code);
-}
-
-// Compute OCP MX UE8M0 scale byte for a block amax (smallest power of 2 such that amax / scale <= max_val).
-// max_val = 6.0f for MXFP4, 448.0f for MXFP8.
-NFP_HD uint8_t nfp_amax_to_ue8m0(float amax, float max_val)
-{
-    const uint32_t au = nfp_f32_to_bits(amax);
-    if (!(amax > 0.0f) || ((au & 0x7F800000u) == 0x7F800000u)) return 127u; // scale = 1.0
-    const float ratio = amax / max_val;
-    const uint32_t u = nfp_f32_to_bits(ratio);
-    int exp = static_cast<int>((u >> 23) & 0xFFu);
-    const uint32_t man = u & 0x7FFFFFu;
-    if (exp == 0) {
-        // Subnormal ratio in [0, 2^-126). UE8M0 e=0 represents 2^-127 (0x00400000).
-        // Ratios strictly > 2^-127 require e=1 (2^-126) so amax / 2^(e-127) <= max_val.
-        return (man > 0x00400000u) ? 1u : 0u;
-    }
-    if (man != 0u) exp += 1; // ceil to next power of 2 so amax / 2^(e-127) <= max_val
-    if (exp > 254) exp = 254;
-    if (exp < 0) exp = 0;
-    return static_cast<uint8_t>(exp);
-}
-
-NFP_HD bool nfp_fmt_is_packed4(int fmt)
-{
-    return fmt == kNfpFmtNvfp4 || fmt == kNfpFmtMxfp4;
-}
-
 NFP_HD bool nfp_fmt_is_valid_linear(int fmt)
 {
-    return fmt >= kNfpFmtNvfp4 && fmt <= kNfpFmtMxfp8;
+    return fmt == kNfpFmtFp8Channel || fmt == kNfpFmtFp8Block;
 }
 
 NFP_HD bool nfp_fmt_is_valid_moe(int fmt)
 {
-    return fmt >= kNfpFmtNvfp4 && fmt <= kNfpFmtFp16;
-}
-
-NFP_HD int64_t nfp_k_align(int fmt)
-{
-    if (fmt == kNfpFmtNvfp4) return 16;
-    if (fmt == kNfpFmtMxfp4 || fmt == kNfpFmtMxfp8) return 32;
-    return 1;
+    return nfp_fmt_is_valid_linear(fmt) || fmt == kNfpFmtBf16 || fmt == kNfpFmtFp16;
 }
 
 // Deterministic ksplit selection for decode GEMV (4 output rows per CTA).
-NFP_HD int nfp_choose_ksplit(int64_t n, int64_t k, int sm_count, int fmt)
+NFP_HD int nfp_choose_ksplit(int64_t n, int64_t k, int sm_count)
 {
     const int64_t row_ctas = nfp_cdiv64(n, 4);
     const int64_t target_ctas = nfp_imax64(static_cast<int64_t>(sm_count) * 4, 64);
     if (row_ctas >= target_ctas) return 1;
-    // Minimum K chunk per split so each warp stays productive (at least 512 cols for 4-bit, 256 for 8-bit).
-    const int64_t min_k_chunk = nfp_fmt_is_packed4(fmt) ? 512 : 256;
-    const int64_t max_by_k = k / min_k_chunk;
+    // At least 256 columns per split, so each warp stays productive.
+    const int64_t max_by_k = k / 256;
     if (max_by_k <= 1) return 1;
     int64_t want = nfp_cdiv64(target_ctas, row_ctas);
     want = nfp_imin64(want, max_by_k);
@@ -358,7 +276,7 @@ NFP_HD bool nfp_linear_workspace_bytes_checked(
     out_bytes = 0u;
     if (m < 0 || n < 0 || k < 0 || out_elem_bytes <= 0) return false;
     if (m > kNfpI32Max || n > kNfpI32Max || k > kNfpI32Max) return false;
-    if (backend < kNfpBackendAuto || backend > kNfpBackendHwFp4) return false;
+    if (backend < kNfpBackendAuto || backend > kNfpBackendHwFp8) return false;
     if (!nfp_fmt_is_valid_linear(fmt)) return false;
     if (m == 0 || n == 0 || k == 0) return true;
 
@@ -409,44 +327,18 @@ NFP_HD bool nfp_linear_workspace_bytes_checked(
         return true;
     };
 
-    auto calc_hw_fp4 = [&](size_t& res) -> bool {
-        res = 0u;
-        if (!nfp_fmt_is_packed4(fmt) || k < 32) return true;
-        const int64_t gsize = (fmt == kNfpFmtNvfp4) ? 16 : 32;
-        int64_t m_tiles = 0, n_tiles = 0, k_tiles = 0;
-        if (!nfp_checked_cdiv64(m, 128, m_tiles) || !nfp_checked_cdiv64(n, 128, n_tiles) ||
-            !nfp_checked_cdiv64(k / gsize, 4, k_tiles)) return false;
-        size_t m_pad = 0u, n_pad = 0u, k_sf_pad = 0u;
-        if (!nfp_checked_mul(static_cast<size_t>(m_tiles), 128u, m_pad)) return false;
-        if (!nfp_checked_mul(static_cast<size_t>(n_tiles), 128u, n_pad)) return false;
-        if (!nfp_checked_mul(static_cast<size_t>(k_tiles), 4u, k_sf_pad)) return false;
-        size_t x4 = 0u, x4a = 0u, sfa = 0u, sfaa = 0u, sfb = 0u, sfba = 0u, c32 = 0u, c32a = 0u, sum = 0u;
-        if (!nfp_checked_mul(mu, static_cast<size_t>(k / 2), x4) || !nfp_checked_align_up(x4, kNfpWsAlign, x4a)) return false;
-        if (!nfp_checked_mul(m_pad, k_sf_pad, sfa) || !nfp_checked_align_up(sfa, kNfpWsAlign, sfaa)) return false;
-        if (!nfp_checked_mul(n_pad, k_sf_pad, sfb) || !nfp_checked_align_up(sfb, kNfpWsAlign, sfba)) return false;
-        if (!nfp_checked_mul(mu, nu, c32) || !nfp_checked_mul(c32, sizeof(float), c32) || !nfp_checked_align_up(c32, kNfpWsAlign, c32a)) return false;
-        if (!nfp_checked_add(x4a, sfaa, sum) || !nfp_checked_add(sum, sfba, sum) ||
-            !nfp_checked_add(sum, c32a, sum) || !nfp_checked_add(sum, kNfpWsAlign, sum) ||
-            !nfp_checked_add(sum, kNfpBlasWsBytes, res)) return false;
-        return true;
-    };
-
     if (backend == kNfpBackendGemv) {
         if (m > kNfpGemvMaxM) return false;
         return calc_gemv(out_bytes);
     }
     if (backend == kNfpBackendDequantBlas) return calc_dequant_blas(out_bytes);
     if (backend == kNfpBackendHwFp8) return calc_hw_fp8(out_bytes);
-    if (backend == kNfpBackendHwFp4) return calc_hw_fp4(out_bytes);
 
     // kNfpBackendAuto: monotone upper bound across eligible backends for (m, fmt)
     if (m <= kNfpGemvMaxM) return calc_gemv(out_bytes);
-    size_t blas_b = 0u, fp8_b = 0u, fp4_b = 0u;
-    if (!calc_dequant_blas(blas_b) || !calc_hw_fp8(fp8_b) || !calc_hw_fp4(fp4_b)) return false;
-    size_t best = blas_b;
-    if (fp8_b > best) best = fp8_b;
-    if (fp4_b > best) best = fp4_b;
-    out_bytes = best;
+    size_t blas_b = 0u, fp8_b = 0u;
+    if (!calc_dequant_blas(blas_b) || !calc_hw_fp8(fp8_b)) return false;
+    out_bytes = fp8_b > blas_b ? fp8_b : blas_b;
     return true;
 }
 
@@ -456,20 +348,6 @@ NFP_HD size_t nfp_linear_workspace_bytes(int64_t m, int64_t n, int64_t k, int fm
     size_t out = 0u;
     if (!nfp_linear_workspace_bytes_checked(m, n, k, fmt, out_elem_bytes, backend, out)) return 0u;
     return out;
-}
-
-// Swizzled 128x4 block scale offset for Blackwell cublasLt VEC16_UE4M3 / VEC32_UE8M0.
-// Matrix logical scale shape: [rows, k_blocks], padded to [ceil(rows/128)*128, ceil(k_blocks/4)*4].
-NFP_HD int64_t nfp_blackwell_sf_offset(int64_t row, int64_t k_blk, int64_t k_blk_padded)
-{
-    const int64_t tile_r = row >> 7;        // row / 128
-    const int64_t tile_k = k_blk >> 2;      // k_blk / 4
-    const int64_t r_in   = row & 127;       // row % 128
-    const int64_t sub_r  = r_in & 31;       // r_in % 32
-    const int64_t sub_g  = r_in >> 5;       // (r_in / 32) in 0..3
-    const int64_t k_in   = k_blk & 3;       // k_blk % 4
-    const int64_t tiles_k = k_blk_padded >> 2;
-    return ((tile_r * tiles_k + tile_k) << 9) + (sub_r << 4) + (sub_g << 2) + k_in;
 }
 
 // Single authoritative MoE workspace layout shared by sizing AND execution (zero drift, zero overlap).

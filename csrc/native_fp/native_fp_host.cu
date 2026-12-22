@@ -88,66 +88,6 @@ static void nfp_blas_set_workspace(cublasHandle_t h, void* ws, size_t bytes)
 #endif
 }
 
-#if !PQX_HIP && defined(CUDA_VERSION) && CUDA_VERSION >= 12080
-static std::pair<int, int> nfp_probe_blackwell_fp4(int dev, bool allow_init)
-{
-    static std::mutex probe_mu;
-    static std::unordered_map<int, std::pair<int, int>> probe_cache;
-    std::lock_guard<std::mutex> lk(probe_mu);
-    auto it = probe_cache.find(dev);
-    if (it != probe_cache.end()) return it->second;
-    if (!allow_init) return {0, 0};
-
-    NfpBlasSlot& slot = nfp_blas_slot(dev);
-    std::lock_guard<std::mutex> blk(slot.mu);
-    if (!slot.lt) return {0, 0};
-
-    auto probe_mode = [&](cublasLtMatmulMatrixScale_t smode) -> int {
-        const cudaDataType_t out_candidates[2] = {CUDA_R_16BF, CUDA_R_32F};
-        for (int ci = 0; ci < 2; ++ci) {
-            cublasLtMatmulDesc_t desc = nullptr;
-            cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layD = nullptr;
-            cublasLtMatmulPreference_t pref = nullptr;
-            bool ok = (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS);
-            const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-            const void* dummy_ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x10000u));
-            if (ok) {
-                ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode)) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode)) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dummy_ptr, sizeof(dummy_ptr)) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dummy_ptr, sizeof(dummy_ptr)) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, 128, 128, 128) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, 128, 128, 128) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatrixLayoutCreate(&layD, out_candidates[ci], 128, 128, 128) == CUBLAS_STATUS_SUCCESS);
-                ok = ok && (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS);
-                const size_t ws_lim = kNfpBlasWsBytes;
-                ok = ok && (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim)) == CUBLAS_STATUS_SUCCESS);
-            }
-            bool found = false;
-            if (ok) {
-                cublasLtMatmulHeuristicResult_t res{};
-                int returned = 0;
-                if (cublasLtMatmulAlgoGetHeuristic(slot.lt, desc, layA, layB, layD, layD, pref, 1, &res, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
-                    found = true;
-                }
-            }
-            if (pref) cublasLtMatmulPreferenceDestroy(pref);
-            if (layD) cublasLtMatrixLayoutDestroy(layD);
-            if (layB) cublasLtMatrixLayoutDestroy(layB);
-            if (layA) cublasLtMatrixLayoutDestroy(layA);
-            if (desc) cublasLtMatmulDescDestroy(desc);
-            if (found) return 1;
-        }
-        return 0;
-    };
-    const int nv = probe_mode(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
-    const int mx = probe_mode(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
-    return probe_cache.emplace(dev, std::make_pair(nv, mx)).first->second;
-}
-#endif
-
 void nfp_prepare_blas_device(int64_t device_i64)
 {
     int count = 0;
@@ -207,17 +147,6 @@ void nfp_prepare_blas_device(int64_t device_i64)
 #endif
         }
     }
-
-#if !PQX_HIP && defined(CUDA_VERSION) && CUDA_VERSION >= 12080
-    if (!capturing) {
-        cudaDeviceProp prop;
-        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess && prop.major >= 10) {
-            (void) nfp_probe_blackwell_fp4(device, true);
-        } else {
-            (void) cudaGetLastError();
-        }
-    }
-#endif
 }
 
 static void nfp_blas_gemm_tn(int device, cudaStream_t st, void* blas_ws, size_t blas_ws_bytes,
@@ -299,8 +228,6 @@ NativeFpCaps nfp_device_capabilities(int64_t device_i64)
     c.arch = gcn;
     const bool is_gfx12 = gcn.rfind("gfx12", 0) == 0;
     const bool is_gfx11 = gcn.rfind("gfx11", 0) == 0;
-    c.has_hw_fp4 = 0;
-    c.has_hw_mxfp4 = 0;
     c.has_hw_fp8 = is_gfx12 ? 1 : 0;
     c.has_hw_fp16_tc = (is_gfx12 || is_gfx11) ? 1 : 0;
     if (gcn == "gfx1151" || gcn == "gfx1150") c.is_uma = 1; // Strix Halo / Strix Point APU
@@ -314,23 +241,6 @@ NativeFpCaps nfp_device_capabilities(int64_t device_i64)
     }
     c.has_hw_fp16_tc = (cc >= 80) ? 1 : 0;
     c.has_hw_fp8 = (cc >= 89) ? 1 : 0;
-    #if defined(CUDA_VERSION) && CUDA_VERSION >= 12080
-        if (prop.major >= 10) {
-            const bool capturing = nfp_is_capturing(nfp_stream(dev), "nfp_device_capabilities");
-            if (!capturing && !nfp_blas_is_prepared(dev)) {
-                nfp_prepare_blas_device(dev);
-            }
-            const auto probed = nfp_probe_blackwell_fp4(dev, !capturing);
-            c.has_hw_fp4 = probed.first;
-            c.has_hw_mxfp4 = probed.second;
-        } else {
-            c.has_hw_fp4 = 0;
-            c.has_hw_mxfp4 = 0;
-        }
-    #else
-        c.has_hw_fp4 = 0;
-        c.has_hw_mxfp4 = 0;
-    #endif
 #endif
     return c;
 }
@@ -392,23 +302,19 @@ struct NfpWeightSpec {
     int64_t n = 0;
     int64_t k = 0;
     int64_t scale_k_stride = 0;
-    const float* gs_ptr = nullptr;
 };
 
 static NfpWeightSpec nfp_validate_weight(
     const at::Tensor& w,
     const std::optional<at::Tensor>& s_opt,
-    const std::optional<at::Tensor>& gs_opt,
     int fmt,
     int device,
     const char* who)
 {
     TORCH_CHECK(nfp_fmt_is_valid_moe(fmt), who, ": invalid fmt ", fmt);
-    // Packed 4-bit uses 8-byte vector loads (K % 16 == 0 -> row stride multiple of 8 B);
     // FP8 kernels check alignment dynamically and fall back to scalar loads (supports unaligned stacked slices);
     // BF16/FP16 passthrough requires 2-byte natural alignment.
-    const int64_t w_align = nfp_fmt_is_packed4(fmt) ? 8
-                          : ((fmt == kNfpFmtBf16 || fmt == kNfpFmtFp16) ? 2 : 1);
+    const int64_t w_align = (fmt == kNfpFmtBf16 || fmt == kNfpFmtFp16) ? 2 : 1;
     nfp_check_dense(w, "weight", device, w_align);
     TORCH_CHECK(w.dim() == 2 && w.size(0) > 0 && w.size(1) > 0, who, ": weight must be non-empty 2D [N, K_packed]");
 
@@ -416,35 +322,7 @@ static NfpWeightSpec nfp_validate_weight(
     spec.n = w.size(0);
     TORCH_CHECK(spec.n <= kNfpI32Max, who, ": weight N exceeds int32 limit");
 
-    if (fmt == kNfpFmtNvfp4) {
-        TORCH_CHECK(w.scalar_type() == at::kByte, who, ": nvfp4 weight must be uint8");
-        TORCH_CHECK(w.size(1) <= (kNfpI32Max / 2), who, ": nvfp4 K exceeds int32 limit");
-        spec.k = w.size(1) * 2;
-        TORCH_CHECK(spec.k % 16 == 0, who, ": nvfp4 K must be divisible by 16");
-        TORCH_CHECK(s_opt.has_value(), who, ": nvfp4 requires weight_scale");
-        nfp_check_dense(*s_opt, "weight_scale", device, 1);
-        TORCH_CHECK(s_opt->scalar_type() == at::kFloat8_e4m3fn || s_opt->scalar_type() == at::kByte,
-                    who, ": nvfp4 weight_scale must be float8_e4m3fn (or uint8)");
-        TORCH_CHECK(s_opt->dim() == 2 && s_opt->size(0) == spec.n && s_opt->size(1) == spec.k / 16,
-                    who, ": nvfp4 weight_scale shape mismatch");
-        TORCH_CHECK(gs_opt.has_value(), who, ": nvfp4 requires weight_global_scale");
-        nfp_check_dense(*gs_opt, "weight_global_scale", device, 4);
-        TORCH_CHECK(gs_opt->scalar_type() == at::kFloat && gs_opt->numel() == 1 && gs_opt->dim() <= 1,
-                    who, ": nvfp4 weight_global_scale must be float32 [1]");
-        spec.scale_k_stride = spec.k / 16;
-        spec.gs_ptr = gs_opt->data_ptr<float>();
-    } else if (fmt == kNfpFmtMxfp4) {
-        TORCH_CHECK(w.scalar_type() == at::kByte, who, ": mxfp4 weight must be uint8");
-        TORCH_CHECK(w.size(1) <= (kNfpI32Max / 2), who, ": mxfp4 K exceeds int32 limit");
-        spec.k = w.size(1) * 2;
-        TORCH_CHECK(spec.k % 32 == 0, who, ": mxfp4 K must be divisible by 32");
-        TORCH_CHECK(s_opt.has_value(), who, ": mxfp4 requires weight_scale");
-        nfp_check_dense(*s_opt, "weight_scale", device, 1);
-        TORCH_CHECK(s_opt->scalar_type() == at::kByte, who, ": mxfp4 weight_scale must be uint8 UE8M0");
-        TORCH_CHECK(s_opt->dim() == 2 && s_opt->size(0) == spec.n && s_opt->size(1) == spec.k / 32,
-                    who, ": mxfp4 weight_scale shape mismatch");
-        spec.scale_k_stride = spec.k / 32;
-    } else if (fmt == kNfpFmtFp8Channel) {
+    if (fmt == kNfpFmtFp8Channel) {
         TORCH_CHECK(w.scalar_type() == at::kFloat8_e4m3fn || w.scalar_type() == at::kByte,
                     who, ": fp8_e4m3_channel weight must be float8_e4m3fn");
         spec.k = w.size(1);
@@ -469,18 +347,6 @@ static NfpWeightSpec nfp_validate_weight(
         TORCH_CHECK(s_opt->dim() == 2 && s_opt->size(0) == bn && s_opt->size(1) == bk,
                     who, ": fp8_e4m3_block weight_scale_inv must be [ceil(N/128), ceil(K/128)]");
         spec.scale_k_stride = bk;
-    } else if (fmt == kNfpFmtMxfp8) {
-        TORCH_CHECK(w.scalar_type() == at::kFloat8_e4m3fn || w.scalar_type() == at::kByte,
-                    who, ": mxfp8_e4m3 weight must be float8_e4m3fn");
-        spec.k = w.size(1);
-        TORCH_CHECK(spec.k <= kNfpI32Max, who, ": mxfp8_e4m3 K exceeds int32 limit");
-        TORCH_CHECK(spec.k % 32 == 0, who, ": mxfp8_e4m3 K must be divisible by 32");
-        TORCH_CHECK(s_opt.has_value(), who, ": mxfp8_e4m3 requires weight_scale");
-        nfp_check_dense(*s_opt, "weight_scale", device, 1);
-        TORCH_CHECK(s_opt->scalar_type() == at::kByte, who, ": mxfp8_e4m3 weight_scale must be uint8 UE8M0");
-        TORCH_CHECK(s_opt->dim() == 2 && s_opt->size(0) == spec.n && s_opt->size(1) == spec.k / 32,
-                    who, ": mxfp8_e4m3 weight_scale shape mismatch");
-        spec.scale_k_stride = spec.k / 32;
     } else if (fmt == kNfpFmtBf16) {
         TORCH_CHECK(w.scalar_type() == at::kBFloat16, who, ": bf16 passthrough weight must be bfloat16");
         spec.k = w.size(1);
@@ -502,12 +368,11 @@ struct NfpLinearArgs {
     const void* bias_ptr = nullptr;
 };
 
-// Single shared validator for ALL linear entrypoints (gemv, dequant_blas, hw_fp8, hw_fp4).
+// Single shared validator for ALL linear entrypoints (gemv, dequant_blas, hw_fp8).
 static NfpLinearArgs nfp_validate_linear_args(
     const at::Tensor& x,
     const at::Tensor& weight,
     const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
     const std::optional<at::Tensor>& bias,
     int fmt,
     const at::Tensor& out,
@@ -532,7 +397,7 @@ static NfpLinearArgs nfp_validate_linear_args(
     a.m = x.size(0);
     a.is_bf16 = (x.scalar_type() == at::kBFloat16) ? 1 : 0;
 
-    a.ws = nfp_validate_weight(weight, weight_scale, weight_global_scale, fmt, a.device, who);
+    a.ws = nfp_validate_weight(weight, weight_scale, fmt, a.device, who);
     TORCH_CHECK(x.size(1) == a.ws.k, who, ": x.size(1) (", x.size(1), ") != K (", a.ws.k, ")");
 
     nfp_check_dense(out, "out", a.device, 16);
@@ -551,7 +416,6 @@ static NfpLinearArgs nfp_validate_linear_args(
     nfp_check_no_overlap(out, "out", x, "x", who);
     nfp_check_no_overlap(out, "out", weight, "weight", who);
     nfp_check_no_overlap(out, "out", weight_scale, "weight_scale", who);
-    if (weight_global_scale.has_value()) nfp_check_no_overlap(out, "out", *weight_global_scale, "weight_global_scale", who);
     if (bias.has_value()) nfp_check_no_overlap(out, "out", *bias, "bias", who);
 
     if (check_work) {
@@ -559,7 +423,6 @@ static NfpLinearArgs nfp_validate_linear_args(
         nfp_check_no_overlap(work, "work", x, "x", who);
         nfp_check_no_overlap(work, "work", weight, "weight", who);
         nfp_check_no_overlap(work, "work", weight_scale, "weight_scale", who);
-        if (weight_global_scale.has_value()) nfp_check_no_overlap(work, "work", *weight_global_scale, "weight_global_scale", who);
         if (bias.has_value()) nfp_check_no_overlap(work, "work", *bias, "bias", who);
         nfp_check_no_overlap(work, "work", out, "out", who);
     }
@@ -567,30 +430,21 @@ static NfpLinearArgs nfp_validate_linear_args(
 }
 
 static void nfp_launch_dequant_strip(
-    const void* w, const void* s, const float* gs, void* out,
+    const void* w, const void* s, void* out,
     int64_t n_total, int64_t k, int64_t n_offset, int64_t n_rows,
     int64_t scale_k_stride, int fmt, int out_dtype, cudaStream_t st)
 {
     NfpDequantParams p{};
-    p.w = w; p.s = s; p.gs = gs; p.out = out;
+    p.w = w; p.s = s; p.out = out;
     p.n_total = n_total; p.k = k; p.n_offset = n_offset; p.n_rows = n_rows;
     p.scale_k_stride = scale_k_stride; p.out_dtype = out_dtype;
 
-    if (fmt == kNfpFmtNvfp4) {
-        const dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(nfp_cdiv64(k / 16, 256)));
-        nfp_dequant_nvfp4<<<grid, 256, 0, st>>>(p);
-    } else if (fmt == kNfpFmtMxfp4) {
-        const dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(nfp_cdiv64(k / 16, 256)));
-        nfp_dequant_mxfp4<<<grid, 256, 0, st>>>(p);
-    } else if (fmt == kNfpFmtFp8Channel) {
+    if (fmt == kNfpFmtFp8Channel) {
         const dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(nfp_cdiv64(nfp_cdiv64(k, 4), 256)));
         nfp_dequant_fp8_ch<<<grid, 256, 0, st>>>(p);
     } else if (fmt == kNfpFmtFp8Block) {
         const dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(nfp_cdiv64(nfp_cdiv64(k, 4), 256)));
         nfp_dequant_fp8_blk<<<grid, 256, 0, st>>>(p);
-    } else if (fmt == kNfpFmtMxfp8) {
-        const dim3 grid(static_cast<unsigned>(n_rows), static_cast<unsigned>(nfp_cdiv64(k / 8, 256)));
-        nfp_dequant_mxfp8<<<grid, 256, 0, st>>>(p);
     } else {
         TORCH_CHECK(false, "nfp_launch_dequant_strip: unsupported fmt ", fmt);
     }
@@ -602,7 +456,7 @@ static void nfp_launch_cast_h16_strip(
     int64_t n_offset, int64_t n_rows, int src_is_bf16, int out_dtype, cudaStream_t st)
 {
     NfpDequantParams p{};
-    p.w = w; p.s = nullptr; p.gs = nullptr; p.out = out;
+    p.w = w; p.s = nullptr; p.out = out;
     p.n_total = n_total; p.k = k; p.n_offset = n_offset; p.n_rows = n_rows;
     p.scale_k_stride = src_is_bf16;
     p.out_dtype = out_dtype;
@@ -618,7 +472,6 @@ static void nfp_launch_cast_h16_strip(
 void nfp_dequant_into(
     const at::Tensor& weight,
     const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
     int64_t fmt_i64,
     at::Tensor& out)
 {
@@ -628,15 +481,12 @@ void nfp_dequant_into(
     const int device = weight.device().index();
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device));
 
-    const NfpWeightSpec ws = nfp_validate_weight(weight, weight_scale, weight_global_scale, fmt, device, "nfp_dequant_into");
+    const NfpWeightSpec ws = nfp_validate_weight(weight, weight_scale, fmt, device, "nfp_dequant_into");
     nfp_check_dense(out, "out", device, 16);
     TORCH_CHECK(out.dim() == 2 && out.size(0) == ws.n && out.size(1) == ws.k,
                 "nfp_dequant_into: out shape must be [N, K]");
     nfp_check_no_overlap(out, "out", weight, "weight", "nfp_dequant_into");
     nfp_check_no_overlap(out, "out", weight_scale, "weight_scale", "nfp_dequant_into");
-    if (weight_global_scale.has_value()) {
-        nfp_check_no_overlap(out, "out", *weight_global_scale, "weight_global_scale", "nfp_dequant_into");
-    }
 
     const int out_dt = nfp_dtype_code(out.scalar_type(), "nfp_dequant_into");
     const cudaStream_t st = nfp_stream(device);
@@ -645,7 +495,7 @@ void nfp_dequant_into(
         const int64_t nr = nfp_imin64(32768, ws.n - n0);
         const size_t elem_b = static_cast<size_t>(out.element_size());
         void* out_ptr = static_cast<uint8_t*>(out.data_ptr()) + static_cast<size_t>(n0) * static_cast<size_t>(ws.k) * elem_b;
-        nfp_launch_dequant_strip(weight.data_ptr(), weight_scale.data_ptr(), ws.gs_ptr, out_ptr,
+        nfp_launch_dequant_strip(weight.data_ptr(), weight_scale.data_ptr(), out_ptr,
                                  ws.n, ws.k, n0, nr, ws.scale_k_stride, fmt, out_dt, st);
     }
 }
@@ -654,7 +504,6 @@ void nfp_gemv_into(
     const at::Tensor& x,
     const at::Tensor& weight,
     const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
     const std::optional<at::Tensor>& bias,
     int64_t fmt_i64,
     at::Tensor& out,
@@ -662,12 +511,12 @@ void nfp_gemv_into(
 {
     const int fmt = static_cast<int>(fmt_i64);
     const NfpLinearArgs a = nfp_validate_linear_args(
-        x, weight, weight_scale, weight_global_scale, bias, fmt, out, work, false, kNfpGemvMaxM, "nfp_gemv_into");
+        x, weight, weight_scale, bias, fmt, out, work, false, kNfpGemvMaxM, "nfp_gemv_into");
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(a.device));
 
     int sm_count = 0;
     NFP_CUDA(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, a.device));
-    const int ksplit = nfp_choose_ksplit(a.ws.n, a.ws.k, sm_count, fmt);
+    const int ksplit = nfp_choose_ksplit(a.ws.n, a.ws.k, sm_count);
 
     float* partials = nullptr;
     if (ksplit > 1) {
@@ -675,7 +524,6 @@ void nfp_gemv_into(
         nfp_check_no_overlap(work, "work", x, "x", "nfp_gemv_into");
         nfp_check_no_overlap(work, "work", weight, "weight", "nfp_gemv_into");
         nfp_check_no_overlap(work, "work", weight_scale, "weight_scale", "nfp_gemv_into");
-        if (weight_global_scale.has_value()) nfp_check_no_overlap(work, "work", *weight_global_scale, "weight_global_scale", "nfp_gemv_into");
         if (bias.has_value()) nfp_check_no_overlap(work, "work", *bias, "bias", "nfp_gemv_into");
         nfp_check_no_overlap(work, "work", out, "out", "nfp_gemv_into");
         size_t t1 = 0u, t2 = 0u, need = 0u;
@@ -692,7 +540,6 @@ void nfp_gemv_into(
     p.x = x.data_ptr();
     p.w = weight.data_ptr();
     p.s = weight_scale.data_ptr();
-    p.gs = a.ws.gs_ptr;
     p.bias = a.bias_ptr;
     p.out = out.data_ptr();
     p.partials = partials;
@@ -708,35 +555,17 @@ void nfp_gemv_into(
     const dim3 grid(static_cast<unsigned>(nfp_cdiv64(a.ws.n, 4)), static_cast<unsigned>(ksplit));
     const bool r1 = (a.m == 1);
 
-    if (fmt == kNfpFmtNvfp4) {
-        if (r1) {
-            nfp_gemv_nvfp4_r1<<<grid, 128, 0, st>>>(p);
-        } else {
-            nfp_gemv_nvfp4_r8<<<grid, 128, 0, st>>>(p);
-        }
-    } else if (fmt == kNfpFmtMxfp4) {
-        if (r1) {
-            nfp_gemv_mxfp4_r1<<<grid, 128, 0, st>>>(p);
-        } else {
-            nfp_gemv_mxfp4_r8<<<grid, 128, 0, st>>>(p);
-        }
-    } else if (fmt == kNfpFmtFp8Channel) {
+    if (fmt == kNfpFmtFp8Channel) {
         if (r1) {
             nfp_gemv_fp8_ch_r1<<<grid, 128, 0, st>>>(p);
         } else {
             nfp_gemv_fp8_ch_r8<<<grid, 128, 0, st>>>(p);
         }
-    } else if (fmt == kNfpFmtFp8Block) {
+    } else {
         if (r1) {
             nfp_gemv_fp8_blk_r1<<<grid, 128, 0, st>>>(p);
         } else {
             nfp_gemv_fp8_blk_r8<<<grid, 128, 0, st>>>(p);
-        }
-    } else {
-        if (r1) {
-            nfp_gemv_mxfp8_r1<<<grid, 128, 0, st>>>(p);
-        } else {
-            nfp_gemv_mxfp8_r8<<<grid, 128, 0, st>>>(p);
         }
     }
     nfp_launched("nfp_gemv");
@@ -752,7 +581,6 @@ void nfp_dequant_blas_into(
     const at::Tensor& x,
     const at::Tensor& weight,
     const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
     const std::optional<at::Tensor>& bias,
     int64_t fmt_i64,
     at::Tensor& out,
@@ -760,7 +588,7 @@ void nfp_dequant_blas_into(
 {
     const int fmt = static_cast<int>(fmt_i64);
     const NfpLinearArgs a = nfp_validate_linear_args(
-        x, weight, weight_scale, weight_global_scale, bias, fmt, out, work, true, 0, "nfp_dequant_blas_into");
+        x, weight, weight_scale, bias, fmt, out, work, true, 0, "nfp_dequant_blas_into");
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(a.device));
     const cudaStream_t st = nfp_stream(a.device);
 
@@ -798,7 +626,7 @@ void nfp_dequant_blas_into(
 
     for (int64_t n0 = 0; n0 < a.ws.n; n0 += n_strip) {
         const int64_t nr = nfp_imin64(n_strip, a.ws.n - n0);
-        nfp_launch_dequant_strip(weight.data_ptr(), weight_scale.data_ptr(), a.ws.gs_ptr, w_strip_buf,
+        nfp_launch_dequant_strip(weight.data_ptr(), weight_scale.data_ptr(), w_strip_buf,
                                  a.ws.n, a.ws.k, n0, nr, a.ws.scale_k_stride, fmt, out_dt, st);
         if (a.bias_ptr) {
             nfp_blas_gemm_tn(a.device, st, blas_ws, kNfpBlasWsBytes, a.m, nr, a.ws.k,
@@ -834,7 +662,7 @@ bool nfp_hw_fp8_gemm_into(
 {
     const int fmt = static_cast<int>(fmt_i64);
     const NfpLinearArgs a = nfp_validate_linear_args(
-        x, weight, weight_scale, std::nullopt, bias, fmt, out, work, true, 0, "nfp_hw_fp8_gemm_into");
+        x, weight, weight_scale, bias, fmt, out, work, true, 0, "nfp_hw_fp8_gemm_into");
     if (fmt != kNfpFmtFp8Channel) return false;
 
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(a.device));
@@ -879,8 +707,7 @@ bool nfp_hw_fp8_gemm_into(
     qp.x = x.data_ptr();
     qp.q_out = x8_buf;
     qp.scale_out = sa_buf;
-    qp.global_scale = nullptr;
-    qp.m = m; qp.k = k; qp.k_sf_padded = 0; qp.x_is_bf16 = a.is_bf16;
+    qp.m = m; qp.k = k; qp.x_is_bf16 = a.is_bf16;
     nfp_quant_act_fp8_rowwise<<<static_cast<unsigned>(nfp_cdiv64(m, 4)), 128, 0, st>>>(qp);
     nfp_launched("nfp_quant_act_fp8_rowwise");
 
@@ -1096,216 +923,14 @@ bool nfp_hw_fp8_gemm_into(
 }
 
 // ============================================================================
-// Native Hardware FP4 Tensor Core GEMM (Blackwell sm_100/sm_120/sm_121a cublasLt)
-// ============================================================================
-
-bool nfp_hw_fp4_gemm_into(
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
-    const std::optional<at::Tensor>& input_global_scale,
-    const std::optional<at::Tensor>& bias,
-    int64_t fmt_i64,
-    at::Tensor& out,
-    at::Tensor& work)
-{
-    const int fmt = static_cast<int>(fmt_i64);
-    const NfpLinearArgs a = nfp_validate_linear_args(
-        x, weight, weight_scale, weight_global_scale, bias, fmt, out, work, true, 0, "nfp_hw_fp4_gemm_into");
-    if (fmt != kNfpFmtNvfp4 && fmt != kNfpFmtMxfp4) return false;
-
-    if (fmt == kNfpFmtNvfp4 && input_global_scale.has_value()) {
-        nfp_check_dense(*input_global_scale, "input_global_scale", a.device, 4);
-        TORCH_CHECK(input_global_scale->scalar_type() == at::kFloat &&
-                    input_global_scale->numel() == 1 && input_global_scale->dim() <= 1,
-                    "nfp_hw_fp4_gemm_into: input_global_scale must be float32 [1]");
-        nfp_check_no_overlap(out, "out", *input_global_scale, "input_global_scale", "nfp_hw_fp4_gemm_into");
-        nfp_check_no_overlap(work, "work", *input_global_scale, "input_global_scale", "nfp_hw_fp4_gemm_into");
-    }
-
-#if PQX_HIP || !defined(CUDA_VERSION) || CUDA_VERSION < 12080
-    return false;
-#else
-    const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(a.device));
-    const cudaStream_t st = nfp_stream(a.device);
-    // Check capture BEFORE any capability probe or BLAS init.
-    const bool capturing = nfp_is_capturing(st, "nfp_hw_fp4_gemm_into");
-    if (capturing) {
-        // NVFP4 needs D2H host alpha; unprepared handles cannot be created under capture.
-        if (fmt == kNfpFmtNvfp4 || !nfp_blas_is_prepared(a.device)) return false;
-    }
-
-    const NativeFpCaps caps = nfp_device_capabilities(a.device);
-    if (fmt == kNfpFmtNvfp4 && !caps.has_hw_fp4) return false;
-    if (fmt == kNfpFmtMxfp4 && !caps.has_hw_mxfp4) return false;
-
-    const int64_t m = a.m;
-    const int64_t n = a.ws.n;
-    const int64_t k = a.ws.k;
-    if ((k % 32) != 0 || (n % 16) != 0) return false;
-    if ((reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15u) != 0u) return false;
-
-    const float* in_gs_ptr = (fmt == kNfpFmtNvfp4 && input_global_scale.has_value())
-        ? input_global_scale->data_ptr<float>() : nullptr;
-
-    const int64_t gsize = (fmt == kNfpFmtNvfp4) ? 16 : 32;
-    const int64_t k_blk = k / gsize;
-    int64_t m_tiles = 0, n_tiles = 0, k_tiles = 0;
-    if (!nfp_checked_cdiv64(m, 128, m_tiles) || !nfp_checked_cdiv64(n, 128, n_tiles) ||
-        !nfp_checked_cdiv64(k_blk, 4, k_tiles)) return false;
-    const int64_t k_sf_pad = k_tiles * 4;
-    const int64_t m_pad = m_tiles * 128;
-    const int64_t n_pad = n_tiles * 128;
-
-    size_t x4_bytes = 0u, sfa_bytes = 0u, sfb_bytes = 0u, c32_bytes = 0u, need = 0u, tmp = 0u;
-    if (!nfp_checked_mul(static_cast<size_t>(m), static_cast<size_t>(k / 2), tmp) ||
-        !nfp_checked_align_up(tmp, kNfpWsAlign, x4_bytes)) return false;
-    if (!nfp_checked_mul(static_cast<size_t>(m_pad), static_cast<size_t>(k_sf_pad), tmp) ||
-        !nfp_checked_align_up(tmp, kNfpWsAlign, sfa_bytes)) return false;
-    if (!nfp_checked_mul(static_cast<size_t>(n_pad), static_cast<size_t>(k_sf_pad), tmp) ||
-        !nfp_checked_align_up(tmp, kNfpWsAlign, sfb_bytes)) return false;
-    if (!nfp_checked_mul(static_cast<size_t>(m), static_cast<size_t>(n), tmp) ||
-        !nfp_checked_mul(tmp, sizeof(float), tmp) ||
-        !nfp_checked_align_up(tmp, kNfpWsAlign, c32_bytes)) return false;
-    if (!nfp_checked_add(x4_bytes, sfa_bytes, need) ||
-        !nfp_checked_add(need, sfb_bytes, need) ||
-        !nfp_checked_add(need, c32_bytes, need) ||
-        !nfp_checked_add(need, kNfpWsAlign, need) ||
-        !nfp_checked_add(need, kNfpBlasWsBytes, need)) return false;
-    if (static_cast<size_t>(work.nbytes()) < need) return false;
-
-    if (!capturing) nfp_prepare_blas_device(a.device);
-
-    float alpha = 1.0f;
-    const float beta = 0.0f;
-    if (fmt == kNfpFmtNvfp4) {
-        float w_gs = 1.0f, in_gs = 1.0f;
-        NFP_CUDA(cudaMemcpyAsync(&w_gs, a.ws.gs_ptr, sizeof(float), cudaMemcpyDeviceToHost, st));
-        if (in_gs_ptr) NFP_CUDA(cudaMemcpyAsync(&in_gs, in_gs_ptr, sizeof(float), cudaMemcpyDeviceToHost, st));
-        NFP_CUDA(cudaStreamSynchronize(st));
-        if (!(w_gs > 0.0f) || !std::isfinite(w_gs) || !(in_gs > 0.0f) || !std::isfinite(in_gs)) return false;
-        alpha = 1.0f / (w_gs * in_gs);
-    }
-
-    uint8_t* wbase = static_cast<uint8_t*>(work.data_ptr());
-    void* x4_buf = wbase;
-    uint8_t* sfa_buf = wbase + x4_bytes;
-    uint8_t* sfb_buf = sfa_buf + sfa_bytes;
-    float* c32_buf = reinterpret_cast<float*>(sfb_buf + sfb_bytes);
-    void* blas_ws = sfb_buf + sfb_bytes + c32_bytes + kNfpWsAlign;
-
-    NFP_CUDA(cudaMemsetAsync(sfa_buf, 0, sfa_bytes, st));
-
-    NfpActQuantParams qp{};
-    qp.x = x.data_ptr();
-    qp.q_out = x4_buf;
-    qp.scale_out = sfa_buf;
-    qp.global_scale = in_gs_ptr;
-    qp.m = m; qp.k = k; qp.k_sf_padded = k_sf_pad; qp.x_is_bf16 = a.is_bf16;
-    if (fmt == kNfpFmtNvfp4) {
-        const dim3 qg(static_cast<unsigned>(m), static_cast<unsigned>(nfp_cdiv64(k_blk, 256)));
-        nfp_quant_act_nvfp4<<<qg, 256, 0, st>>>(qp);
-        nfp_launched("nfp_quant_act_nvfp4");
-    } else {
-        const dim3 qg(static_cast<unsigned>(m), static_cast<unsigned>(nfp_cdiv64(k_blk, 256)));
-        nfp_quant_act_mxfp4<<<qg, 256, 0, st>>>(qp);
-        nfp_launched("nfp_quant_act_mxfp4");
-    }
-
-    NfpSwizzleParams sp{};
-    sp.src = static_cast<const uint8_t*>(weight_scale.data_ptr());
-    sp.dst = sfb_buf;
-    sp.rows = n; sp.k_blk = k_blk; sp.k_blk_padded = k_sf_pad;
-    const dim3 sg(static_cast<unsigned>(n_pad), static_cast<unsigned>(nfp_cdiv64(k_sf_pad, 64)));
-    nfp_swizzle_sf_u8<<<sg, 64, 0, st>>>(sp);
-    nfp_launched("nfp_swizzle_sf_u8");
-
-    NfpBlasSlot& slot = nfp_blas_slot(a.device);
-    std::lock_guard<std::mutex> lk(slot.mu);
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatrixLayout_t layA = nullptr, layB = nullptr, layD = nullptr;
-    cublasLtMatmulPreference_t pref = nullptr;
-    const cudaDataType_t out_dt = a.bias_ptr ? CUDA_R_32F : (a.is_bf16 ? CUDA_R_16BF : CUDA_R_16F);
-    const cublasLtMatmulMatrixScale_t smode =
-        (fmt == kNfpFmtNvfp4) ? CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3 : CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-
-    bool ok = (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS);
-    const cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
-    if (ok) {
-        const void* a_sf = sfb_buf;
-        const void* b_sf = sfa_buf;
-        ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &smode, sizeof(smode)) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &smode, sizeof(smode)) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &a_sf, sizeof(a_sf)) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &b_sf, sizeof(b_sf)) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatrixLayoutCreate(&layA, CUDA_R_4F_E2M1, k, n, k) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatrixLayoutCreate(&layB, CUDA_R_4F_E2M1, k, m, k) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatrixLayoutCreate(&layD, out_dt, n, m, n) == CUBLAS_STATUS_SUCCESS);
-        ok = ok && (cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS);
-        const size_t ws_lim = kNfpBlasWsBytes;
-        ok = ok && (cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_lim, sizeof(ws_lim)) == CUBLAS_STATUS_SUCCESS);
-    }
-    bool ran = false;
-    bool used_c32 = (a.bias_ptr != nullptr);
-    if (ok) {
-        cublasLtMatmulHeuristicResult_t res{};
-        int returned = 0;
-        if (cublasLtMatmulAlgoGetHeuristic(slot.lt, desc, layA, layB, layD, layD, pref, 1, &res, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
-            void* d_ptr = used_c32 ? static_cast<void*>(c32_buf) : out.data_ptr();
-            if (cublasLtMatmul(slot.lt, desc, &alpha, weight.data_ptr(), layA, x4_buf, layB, &beta, d_ptr, layD, d_ptr, layD,
-                               &res.algo, blas_ws, kNfpBlasWsBytes, st) == CUBLAS_STATUS_SUCCESS) {
-                ran = true;
-            }
-        } else if (!used_c32) {
-            cublasLtMatrixLayout_t layD32 = nullptr;
-            if (cublasLtMatrixLayoutCreate(&layD32, CUDA_R_32F, n, m, n) == CUBLAS_STATUS_SUCCESS) {
-                returned = 0;
-                if (cublasLtMatmulAlgoGetHeuristic(slot.lt, desc, layA, layB, layD32, layD32, pref, 1, &res, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
-                    if (cublasLtMatmul(slot.lt, desc, &alpha, weight.data_ptr(), layA, x4_buf, layB, &beta, c32_buf, layD32, c32_buf, layD32,
-                                       &res.algo, blas_ws, kNfpBlasWsBytes, st) == CUBLAS_STATUS_SUCCESS) {
-                        ran = true;
-                        used_c32 = true;
-                    }
-                }
-                cublasLtMatrixLayoutDestroy(layD32);
-            }
-        }
-    }
-    if (pref) cublasLtMatmulPreferenceDestroy(pref);
-    if (layD) cublasLtMatrixLayoutDestroy(layD);
-    if (layB) cublasLtMatrixLayoutDestroy(layB);
-    if (layA) cublasLtMatrixLayoutDestroy(layA);
-    if (desc) cublasLtMatmulDescDestroy(desc);
-    if (!ran) return false;
-
-    if (used_c32) {
-        NfpEpilogueParams ep{};
-        ep.c32 = c32_buf; ep.scale_a = nullptr; ep.scale_b = nullptr;
-        ep.bias = a.bias_ptr; ep.out = out.data_ptr();
-        ep.m = m; ep.n_total = n; ep.n_offset = 0; ep.n_strip = n;
-        ep.out_is_bf16 = a.is_bf16; ep.bias_dtype = a.bias_dt;
-        const dim3 egrid(static_cast<unsigned>(m), static_cast<unsigned>(nfp_cdiv64(n, 256)));
-        nfp_bias_cast_epilogue<<<egrid, 256, 0, st>>>(ep);
-        nfp_launched("nfp_bias_cast_epilogue");
-    }
-    return true;
-#endif
-}
-
-// ============================================================================
 // NativeFpMoeDevicePlan (Homogeneous + Heterogeneous Per-Expert Mixed Codecs)
 // ============================================================================
 
 NativeFpMoeDevicePlan::NativeFpMoeDevicePlan(
     const std::vector<at::Tensor>& gate_up_weights,
     const std::vector<std::optional<at::Tensor>>& gate_up_scales,
-    const std::vector<std::optional<at::Tensor>>& gate_up_global_scales,
     const std::vector<at::Tensor>& down_weights,
     const std::vector<std::optional<at::Tensor>>& down_scales,
-    const std::vector<std::optional<at::Tensor>>& down_global_scales,
     const std::vector<int64_t>& expert_formats,
     const std::optional<at::Tensor>& g2l,
     int64_t h,
@@ -1317,8 +942,8 @@ NativeFpMoeDevicePlan::NativeFpMoeDevicePlan(
     TORCH_CHECK(!gate_up_weights.empty(), "NativeFpMoeDevicePlan: empty expert list");
     const size_t E = gate_up_weights.size();
     TORCH_CHECK(E <= static_cast<size_t>(kNfpI32Max / 4), "NativeFpMoeDevicePlan: expert count exceeds limit");
-    TORCH_CHECK(gate_up_scales.size() == E && gate_up_global_scales.size() == E &&
-                down_weights.size() == E && down_scales.size() == E && down_global_scales.size() == E &&
+    TORCH_CHECK(gate_up_scales.size() == E &&
+                down_weights.size() == E && down_scales.size() == E &&
                 expert_formats.size() == E,
                 "NativeFpMoeDevicePlan: all per-expert lists must have equal length E");
     TORCH_CHECK(h_ > 0 && h_ <= kNfpI32Max && i_dim_ > 0 && i_dim_ <= (kNfpI32Max / 2),
@@ -1347,15 +972,14 @@ NativeFpMoeDevicePlan::NativeFpMoeDevicePlan(
 
     for (size_t e = 0; e < E; ++e) {
         const int fmt = static_cast<int>(expert_formats[e]);
-        const NfpWeightSpec gu_sp = nfp_validate_weight(gate_up_weights[e], gate_up_scales[e], gate_up_global_scales[e], fmt, device_, "NativeFpMoe.gate_up");
-        const NfpWeightSpec dn_sp = nfp_validate_weight(down_weights[e], down_scales[e], down_global_scales[e], fmt, device_, "NativeFpMoe.down");
+        const NfpWeightSpec gu_sp = nfp_validate_weight(gate_up_weights[e], gate_up_scales[e], fmt, device_, "NativeFpMoe.gate_up");
+        const NfpWeightSpec dn_sp = nfp_validate_weight(down_weights[e], down_scales[e], fmt, device_, "NativeFpMoe.down");
         TORCH_CHECK(gu_sp.n == expect_gu_out && gu_sp.k == h_, "NativeFpMoe: gate_up shape mismatch for expert ", e);
         TORCH_CHECK(dn_sp.n == h_ && dn_sp.k == i_dim_, "NativeFpMoe: down shape mismatch for expert ", e);
 
         NativeFpExpertEntry eg{};
         eg.weight = gate_up_weights[e].data_ptr();
         eg.scale = gate_up_scales[e].has_value() ? gate_up_scales[e]->data_ptr() : nullptr;
-        eg.global_scale = gu_sp.gs_ptr;
         eg.scale_k_stride = gu_sp.scale_k_stride;
         eg.fmt = fmt;
         eg.out_dim = static_cast<int32_t>(gu_sp.n);
@@ -1365,7 +989,6 @@ NativeFpMoeDevicePlan::NativeFpMoeDevicePlan(
         NativeFpExpertEntry ed{};
         ed.weight = down_weights[e].data_ptr();
         ed.scale = down_scales[e].has_value() ? down_scales[e]->data_ptr() : nullptr;
-        ed.global_scale = dn_sp.gs_ptr;
         ed.scale_k_stride = dn_sp.scale_k_stride;
         ed.fmt = fmt;
         ed.out_dim = static_cast<int32_t>(dn_sp.n);
@@ -1373,8 +996,8 @@ NativeFpMoeDevicePlan::NativeFpMoeDevicePlan(
         host_table[2 * e + 1] = ed;
     }
 
-    gu_w_ = gate_up_weights; gu_s_ = gate_up_scales; gu_gs_ = gate_up_global_scales;
-    dn_w_ = down_weights;    dn_s_ = down_scales;    dn_gs_ = down_global_scales;
+    gu_w_ = gate_up_weights; gu_s_ = gate_up_scales;
+    dn_w_ = down_weights;    dn_s_ = down_scales;
     fmts_ = expert_formats;
 
     // Allocate exact 128 * E bytes resident device table (zero padding for 0 B reconciliation).
@@ -1455,6 +1078,12 @@ void NativeFpMoeDevicePlan::run_into(
     nfp_check_no_overlap(work, "work", out, "out", "NativeFpMoe.run_into");
     nfp_check_no_overlap(work, "work", table_, "table", "NativeFpMoe.run_into");
     if (g2l_.has_value()) nfp_check_no_overlap(work, "work", *g2l_, "g2l", "NativeFpMoe.run_into");
+    const auto check_kept = [&](const at::Tensor& t) {
+        nfp_check_no_overlap(out, "out", t, "expert tensor", "NativeFpMoe.run_into");
+        nfp_check_no_overlap(work, "work", t, "expert tensor", "NativeFpMoe.run_into");
+    };
+    for (const auto* kept : {&gu_w_, &dn_w_}) for (const auto& t : *kept) check_kept(t);
+    for (const auto* kept : {&gu_s_, &dn_s_}) for (const auto& t : *kept) if (t.has_value()) check_kept(*t);
 
     NfpMoeLayout L{};
     TORCH_CHECK(nfp_compute_moe_layout(m, h_, i_dim_, e_local_, topk, 2, L),
@@ -1600,12 +1229,11 @@ void NativeFpMoeDevicePlan::run_into(
                 }
             }
         } else {
-            const int64_t sc_k = (fmt == kNfpFmtNvfp4) ? (h_ / 16) : (fmt == kNfpFmtFp8Block) ? nfp_cdiv64(h_, 128) : (fmt == kNfpFmtFp8Channel) ? 1 : (h_ / 32);
-            const float* gs = gu_gs_[e].has_value() ? gu_gs_[e]->data_ptr<float>() : nullptr;
+            const int64_t sc_k = (fmt == kNfpFmtFp8Block) ? nfp_cdiv64(h_, 128) : (fmt == kNfpFmtFp8Channel) ? 1 : (h_ / 32);
             const int64_t ns = nfp_max_n_strip(gu_out_dim, h_, 2);
             for (int64_t n0 = 0; n0 < gu_out_dim; n0 += ns) {
                 const int64_t nr = nfp_imin64(ns, gu_out_dim - n0);
-                nfp_launch_dequant_strip(gu_w_[e].data_ptr(), gu_s_[e]->data_ptr(), gs, w_strip_buf,
+                nfp_launch_dequant_strip(gu_w_[e].data_ptr(), gu_s_[e]->data_ptr(), w_strip_buf,
                                          gu_out_dim, h_, n0, nr, sc_k, fmt, x_dt, st);
                 nfp_blas_gemm_tn(device_, st, blas_ws, kNfpBlasWsBytes, cnt, nr, h_,
                                  xe, w_strip_buf, gue + n0, x_dt, 1, gu_out_dim);
@@ -1650,12 +1278,11 @@ void NativeFpMoeDevicePlan::run_into(
                 }
             }
         } else {
-            const int64_t sc_k = (fmt == kNfpFmtNvfp4) ? (i_dim_ / 16) : (fmt == kNfpFmtFp8Block) ? nfp_cdiv64(i_dim_, 128) : (fmt == kNfpFmtFp8Channel) ? 1 : (i_dim_ / 32);
-            const float* gs = dn_gs_[e].has_value() ? dn_gs_[e]->data_ptr<float>() : nullptr;
+            const int64_t sc_k = (fmt == kNfpFmtFp8Block) ? nfp_cdiv64(i_dim_, 128) : (fmt == kNfpFmtFp8Channel) ? 1 : (i_dim_ / 32);
             const int64_t ns = nfp_max_n_strip(h_, i_dim_, dn_elem_bytes);
             for (int64_t n0 = 0; n0 < h_; n0 += ns) {
                 const int64_t nr = nfp_imin64(ns, h_ - n0);
-                nfp_launch_dequant_strip(dn_w_[e].data_ptr(), dn_s_[e]->data_ptr(), gs, w_strip_buf,
+                nfp_launch_dequant_strip(dn_w_[e].data_ptr(), dn_s_[e]->data_ptr(), w_strip_buf,
                                          h_, i_dim_, n0, nr, sc_k, fmt, dn_in_dt, st);
                 nfp_blas_gemm_tn(device_, st, blas_ws, kNfpBlasWsBytes, cnt, nr, i_dim_,
                                  ae, w_strip_buf, dne + n0, dn_in_dt, 1, h_);

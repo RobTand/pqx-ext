@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Hardware-maximal native 4-bit (nvfp4, mxfp4) and 8-bit (fp8_e4m3, mxfp8_e4m3) kernels
+"""Hardware-maximal native 8-bit (fp8_e4m3) kernels
 for CUDA (sm_80..sm_121a) and ROCm (gfx1151, gfx1201).
 
 Matches NATIVE_FP_ABI.md (NATIVE_FP_ABI_VERSION = 1) and vllm_pqx.delegate.dequant_native_reference."""
@@ -14,11 +14,8 @@ from . import _native_fp
 NATIVE_FP_ABI_VERSION: int = int(_native_fp.NATIVE_FP_ABI_VERSION)
 
 _FMT_TO_ID = {
-    "nvfp4": int(_native_fp.FMT_NVFP4),
-    "mxfp4": int(_native_fp.FMT_MXFP4),
     "fp8_e4m3_channel": int(_native_fp.FMT_FP8_CHANNEL),
     "fp8_e4m3_block": int(_native_fp.FMT_FP8_BLOCK),
-    "mxfp8_e4m3": int(_native_fp.FMT_MXFP8),
     "bf16": int(_native_fp.FMT_BF16),
     "fp16": int(_native_fp.FMT_FP16),
 }
@@ -33,11 +30,10 @@ _ACT_TO_ID = {
 }
 
 _BACKEND_TO_ID = {
-    "auto": int(getattr(_native_fp, "BACKEND_AUTO", 0)),
-    "gemv": int(getattr(_native_fp, "BACKEND_GEMV", 1)),
-    "dequant_blas": int(getattr(_native_fp, "BACKEND_DEQUANT_BLAS", 2)),
-    "hw_fp8": int(getattr(_native_fp, "BACKEND_HW_FP8", 3)),
-    "hw_fp4": int(getattr(_native_fp, "BACKEND_HW_FP4", 4)),
+    "auto": int(_native_fp.BACKEND_AUTO),
+    "gemv": int(_native_fp.BACKEND_GEMV),
+    "dequant_blas": int(_native_fp.BACKEND_DEQUANT_BLAS),
+    "hw_fp8": int(_native_fp.BACKEND_HW_FP8),
 }
 
 
@@ -81,55 +77,18 @@ def resolve_native_fmt(
     return fmt, _FMT_TO_ID[fmt]
 
 
-def _validate_scale_values(
-    fmt_name: str,
-    weight_scale: torch.Tensor | None,
-    weight_global_scale: torch.Tensor | None,
-    input_global_scale: torch.Tensor | None = None,
-) -> None:
-    """Strict OCP MX / NVFP4 scale value checks (matching dequant_native_reference)."""
-    if fmt_name in ("mxfp4", "mxfp8_e4m3"):
-        if weight_scale is None:
-            raise ValueError(f"{fmt_name} requires weight_scale")
-        if bool((weight_scale == 0xFF).any().item()):
-            raise ValueError(f"{fmt_name}: invalid reserved E8M0 scale byte 0xFF (NaN)")
-    elif fmt_name == "nvfp4":
-        if weight_global_scale is None:
-            raise ValueError("nvfp4 requires weight_global_scale")
-        if weight_global_scale.dim() > 1 or weight_global_scale.numel() != 1:
-            raise ValueError(f"nvfp4: weight_global_scale must be scalar or shape (1,), got {tuple(weight_global_scale.shape)}")
-        gs = weight_global_scale.detach().float()
-        if not bool((torch.isfinite(gs) & (gs > 0)).all().item()):
-            raise ValueError("nvfp4: invalid weight_global_scale (must be finite and > 0)")
-        if input_global_scale is not None:
-            if input_global_scale.dim() > 1 or input_global_scale.numel() != 1:
-                raise ValueError(f"nvfp4: input_global_scale must be scalar or shape (1,), got {tuple(input_global_scale.shape)}")
-            igs = input_global_scale.detach().float()
-            if not bool((torch.isfinite(igs) & (igs > 0)).all().item()):
-                raise ValueError("nvfp4: invalid input_global_scale (must be finite and > 0)")
-
-
 def native_fp_capabilities(device: int = -1) -> dict:
-    """Query live hardware capabilities for native 4/8-bit kernels (zero hardcoded hostnames)."""
+    """Query live hardware capabilities for native 8-bit kernels (zero hardcoded hostnames)."""
     caps = dict(_native_fp.device_capabilities(int(device)))
     uma = bool(caps.get("is_unified_memory", caps.get("is_uma", False)))
     caps["is_unified_memory"] = uma
     caps["is_uma"] = uma
-    has_fp4 = bool(caps.get("has_hw_fp4", False))
-    has_mxfp4 = bool(caps.get("has_hw_mxfp4", False))
     has_fp8 = bool(caps.get("has_hw_fp8", False))
-    caps["has_hw_mxfp4"] = has_mxfp4
     caps["preferred_decode_backend"] = {
-        "nvfp4": "w4a16_gemv",
-        "mxfp4": "w4a16_gemv",
         "fp8_e4m3": "w8a16_gemv",
-        "mxfp8_e4m3": "w8a16_gemv",
     }
     caps["preferred_prefill_backend"] = {
-        "nvfp4": "hw_fp4_gemm" if has_fp4 else "w4a16_dequant_blas",
-        "mxfp4": "hw_fp4_gemm" if has_mxfp4 else "w4a16_dequant_blas",
         "fp8_e4m3": "hw_fp8_gemm" if has_fp8 else "w8a16_dequant_blas",
-        "mxfp8_e4m3": "w8a16_dequant_blas",
     }
     return caps
 
@@ -171,26 +130,21 @@ def native_fp_dequant(
     weight_scale: torch.Tensor,
     fmt: str,
     *,
-    weight_global_scale: torch.Tensor | None = None,
     scale_strategy: str | None = None,
     out_dtype: torch.dtype | None = None,
     out: torch.Tensor | None = None,
-    validate_scales: bool = True,
 ) -> torch.Tensor:
     """Bit-exact dequantization [N, K_packed] -> [N, K] matching dequant_native_reference."""
     if out_dtype is None:
         out_dtype = torch.float16
     w = weight.contiguous()
     s = weight_scale.contiguous()
-    gs = weight_global_scale.contiguous() if weight_global_scale is not None else None
-    fmt_name, fmt_id = resolve_native_fmt(fmt, w.shape, s.shape, scale_strategy)
-    if validate_scales:
-        _validate_scale_values(fmt_name, s, gs)
+    _, fmt_id = resolve_native_fmt(fmt, w.shape, s.shape, scale_strategy)
     n = w.size(0)
-    k = w.size(1) * 2 if fmt_name in ("nvfp4", "mxfp4") else w.size(1)
+    k = w.size(1)
     if out is None:
         out = torch.empty((n, k), dtype=out_dtype, device=w.device)
-    _native_fp.dequant_into(w, s, gs, fmt_id, out)
+    _native_fp.dequant_into(w, s, fmt_id, out)
     return out
 
 
@@ -200,14 +154,11 @@ def _native_fp_linear_impl(
     weight_scale: torch.Tensor,
     fmt: str,
     *,
-    weight_global_scale: torch.Tensor | None = None,
-    input_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     scale_strategy: str | None = None,
     out: torch.Tensor | None = None,
     workspace: torch.Tensor | None = None,
     backend: str = "auto",
-    validate_scales: bool = False,
 ) -> tuple[torch.Tensor, str]:
     if backend not in _BACKEND_TO_ID:
         raise ValueError(f"native_fp_linear: unknown backend {backend!r}")
@@ -217,19 +168,9 @@ def _native_fp_linear_impl(
     x2 = x.reshape(-1, orig_shape[-1]).contiguous()
     w = weight.contiguous()
     s = weight_scale.contiguous()
-    gs = weight_global_scale.contiguous() if weight_global_scale is not None else None
-    in_gs = input_global_scale.contiguous() if input_global_scale is not None else None
     b = bias.contiguous() if bias is not None else None
 
     fmt_name, fmt_id = resolve_native_fmt(fmt, w.shape, s.shape, scale_strategy)
-    if in_gs is not None:
-        if in_gs.dim() > 1 or in_gs.numel() != 1 or in_gs.dtype != torch.float32:
-            raise ValueError(
-                f"native_fp_linear: input_global_scale must be float32 scalar or shape (1,), "
-                f"got {in_gs.dtype} {tuple(in_gs.shape)}"
-            )
-    if validate_scales:
-        _validate_scale_values(fmt_name, s, gs, in_gs)
 
     m, k = x2.size(0), x2.size(1)
     n = w.size(0)
@@ -252,37 +193,26 @@ def _native_fp_linear_impl(
     work = _alloc_aligned_workspace(need, x2.device) if workspace is None else workspace
 
     if backend == "gemv":
-        _native_fp.gemv_into(x2, w, s, gs, b, fmt_id, out2, work)
+        _native_fp.gemv_into(x2, w, s, b, fmt_id, out2, work)
         return out_ret, "gemv"
     if backend == "dequant_blas":
-        _native_fp.dequant_blas_into(x2, w, s, gs, b, fmt_id, out2, work)
+        _native_fp.dequant_blas_into(x2, w, s, b, fmt_id, out2, work)
         return out_ret, "dequant_blas"
     if backend == "hw_fp8":
         if not _native_fp.hw_fp8_gemm_into(x2, w, s, b, fmt_id, out2, work):
             raise RuntimeError(f"native_fp_linear: backend='hw_fp8' unavailable for fmt={fmt_name}, shape=({m},{n},{k})")
         return out_ret, "hw_fp8"
-    if backend == "hw_fp4":
-        if not _native_fp.hw_fp4_gemm_into(x2, w, s, gs, in_gs, b, fmt_id, out2, work):
-            raise RuntimeError(f"native_fp_linear: backend='hw_fp4' unavailable for fmt={fmt_name}, shape=({m},{n},{k})")
-        return out_ret, "hw_fp4"
-
     # backend == "auto": hardware-maximal dispatch
     if m <= 8:
-        _native_fp.gemv_into(x2, w, s, gs, b, fmt_id, out2, work)
+        _native_fp.gemv_into(x2, w, s, b, fmt_id, out2, work)
         return out_ret, "gemv"
 
     caps = _native_fp.device_capabilities(x2.device.index)
-    if fmt_name == "nvfp4" and caps.get("has_hw_fp4", False) and m >= int(caps["hw_fp4_m_threshold"]):
-        if _native_fp.hw_fp4_gemm_into(x2, w, s, gs, in_gs, b, fmt_id, out2, work):
-            return out_ret, "hw_fp4"
-    if fmt_name == "mxfp4" and caps.get("has_hw_mxfp4", False) and m >= int(caps["hw_fp4_m_threshold"]):
-        if _native_fp.hw_fp4_gemm_into(x2, w, s, gs, in_gs, b, fmt_id, out2, work):
-            return out_ret, "hw_fp4"
     if fmt_name == "fp8_e4m3_channel" and caps["has_hw_fp8"] and m >= int(caps["hw_fp8_m_threshold"]):
         if _native_fp.hw_fp8_gemm_into(x2, w, s, b, fmt_id, out2, work):
             return out_ret, "hw_fp8"
 
-    _native_fp.dequant_blas_into(x2, w, s, gs, b, fmt_id, out2, work)
+    _native_fp.dequant_blas_into(x2, w, s, b, fmt_id, out2, work)
     return out_ret, "dequant_blas"
 
 
@@ -292,29 +222,23 @@ def native_fp_linear(
     weight_scale: torch.Tensor,
     fmt: str,
     *,
-    weight_global_scale: torch.Tensor | None = None,
-    input_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     scale_strategy: str | None = None,
     out: torch.Tensor | None = None,
     workspace: torch.Tensor | None = None,
     backend: str = "auto",
-    validate_scales: bool = False,
 ) -> torch.Tensor:
-    """Hardware-maximal native 4-bit / 8-bit linear projection x @ W^T (+ bias)."""
+    """Hardware-maximal native 8-bit linear projection x @ W^T (+ bias)."""
     out_ret, _ = _native_fp_linear_impl(
         x,
         weight,
         weight_scale,
         fmt,
-        weight_global_scale=weight_global_scale,
-        input_global_scale=input_global_scale,
         bias=bias,
         scale_strategy=scale_strategy,
         out=out,
         workspace=workspace,
         backend=backend,
-        validate_scales=validate_scales,
     )
     return out_ret
 
@@ -325,14 +249,11 @@ def native_fp_linear_with_backend(
     weight_scale: torch.Tensor,
     fmt: str,
     *,
-    weight_global_scale: torch.Tensor | None = None,
-    input_global_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     scale_strategy: str | None = None,
     out: torch.Tensor | None = None,
     workspace: torch.Tensor | None = None,
     backend: str = "auto",
-    validate_scales: bool = False,
 ) -> tuple[torch.Tensor, str]:
     """Same as native_fp_linear, additionally returning the exact backend name that executed."""
     return _native_fp_linear_impl(
@@ -340,14 +261,11 @@ def native_fp_linear_with_backend(
         weight,
         weight_scale,
         fmt,
-        weight_global_scale=weight_global_scale,
-        input_global_scale=input_global_scale,
         bias=bias,
         scale_strategy=scale_strategy,
         out=out,
         workspace=workspace,
         backend=backend,
-        validate_scales=validate_scales,
     )
 
 
@@ -391,13 +309,10 @@ class NativeFpMoePlan:
         down_scales: torch.Tensor | Sequence[torch.Tensor | None] | None,
         *,
         expert_formats: str | Sequence[str],
-        gate_up_global_scales: torch.Tensor | Sequence[torch.Tensor | None] | None = None,
-        down_global_scales: torch.Tensor | Sequence[torch.Tensor | None] | None = None,
         scale_strategies: str | Sequence[str | None] | None = None,
         activation: str = "silu",
         limit: float = 0.0,
         g2l: torch.Tensor | None = None,
-        validate_scales: bool = True,
     ) -> None:
         if activation not in _ACT_TO_ID:
             raise ValueError(f"NativeFpMoePlan: unknown activation {activation!r}")
@@ -415,8 +330,6 @@ class NativeFpMoePlan:
         dn_w = _as_expert_list(down_weights, e_count, allow_none=False)
         gu_s = _as_expert_list(gate_up_scales, e_count, allow_none=True)
         dn_s = _as_expert_list(down_scales, e_count, allow_none=True)
-        gu_gs = _as_expert_list(gate_up_global_scales, e_count, allow_none=True)
-        dn_gs = _as_expert_list(down_global_scales, e_count, allow_none=True)
 
         fmts_raw = [expert_formats] * e_count if isinstance(expert_formats, str) else list(expert_formats)
         if len(fmts_raw) != e_count:
@@ -434,9 +347,6 @@ class NativeFpMoePlan:
         for i in range(e_count):
             s_shape = gu_s[i].shape if gu_s[i] is not None else None
             fn, fid = resolve_native_fmt(fmts_raw[i], gu_w[i].shape, s_shape, strats[i])
-            if validate_scales:
-                _validate_scale_values(fn, gu_s[i], gu_gs[i])
-                _validate_scale_values(fn, dn_s[i], dn_gs[i])
             fmt_names.append(fn)
             fmt_ids.append(fid)
 
@@ -450,7 +360,7 @@ class NativeFpMoePlan:
         self.i_dim = i_dim
         self.e_local = e_count
         self._plan = _native_fp.NativeFpMoeDevicePlan(
-            gu_w, gu_s, gu_gs, dn_w, dn_s, dn_gs, fmt_ids, g2l_c, h, i_dim, act_id, float(limit)
+            gu_w, gu_s, dn_w, dn_s, fmt_ids, g2l_c, h, i_dim, act_id, float(limit)
         )
 
     def resolve_mode(self, rows: int, topk: int, backend: str = "auto") -> str:
@@ -512,8 +422,6 @@ def native_fp_moe(
     down_scales: torch.Tensor | Sequence[torch.Tensor | None] | None,
     *,
     expert_formats: str | Sequence[str],
-    gate_up_global_scales: torch.Tensor | Sequence[torch.Tensor | None] | None = None,
-    down_global_scales: torch.Tensor | Sequence[torch.Tensor | None] | None = None,
     scale_strategies: str | Sequence[str | None] | None = None,
     activation: str = "silu",
     limit: float = 0.0,
@@ -522,7 +430,6 @@ def native_fp_moe(
     workspace: torch.Tensor | None = None,
     backend: str = "auto",
     accumulate: bool = False,
-    validate_scales: bool = True,
 ) -> torch.Tensor:
     """Functional MoE entrypoint wrapping NativeFpMoePlan (prefer caching NativeFpMoePlan in hot loops)."""
     if accumulate and out is None:
@@ -533,13 +440,10 @@ def native_fp_moe(
         down_weights,
         down_scales,
         expert_formats=expert_formats,
-        gate_up_global_scales=gate_up_global_scales,
-        down_global_scales=down_global_scales,
         scale_strategies=scale_strategies,
         activation=activation,
         limit=limit,
         g2l=g2l,
-        validate_scales=validate_scales,
     )
     x2 = x.contiguous()
     if out is None:

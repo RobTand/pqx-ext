@@ -1,6 +1,7 @@
 graft csrc
 include LICENSE THIRD_PARTY_NOTICES.md PROVENANCE.txt manifest.json
 prune scripts
+prune tests
 prune runs
 prune build
 exclude REPORT.md SHA256SUMS

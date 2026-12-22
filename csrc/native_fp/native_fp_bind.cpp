@@ -18,13 +18,10 @@ static py::dict caps_to_dict(const NativeFpCaps& c)
     d["is_unified_memory"] = static_cast<bool>(c.is_uma);
     d["max_smem_per_sm"] = c.max_smem_per_sm;
     d["max_smem_per_block"] = c.max_smem_per_block;
-    d["has_hw_fp4"] = static_cast<bool>(c.has_hw_fp4);
-    d["has_hw_mxfp4"] = static_cast<bool>(c.has_hw_mxfp4);
     d["has_hw_fp8"] = static_cast<bool>(c.has_hw_fp8);
     d["has_hw_fp16_tc"] = static_cast<bool>(c.has_hw_fp16_tc);
     d["decode_m_threshold"] = kNfpGemvMaxM;
     d["hw_fp8_m_threshold"] = kNfpHwFp8MinM;
-    d["hw_fp4_m_threshold"] = kNfpHwFp4MinM;
     return d;
 }
 
@@ -42,11 +39,8 @@ static py::dict module_info()
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.attr("NATIVE_FP_ABI_VERSION") = kNfpAbiVersion;
-    m.attr("FMT_NVFP4") = static_cast<int>(kNfpFmtNvfp4);
-    m.attr("FMT_MXFP4") = static_cast<int>(kNfpFmtMxfp4);
     m.attr("FMT_FP8_CHANNEL") = static_cast<int>(kNfpFmtFp8Channel);
     m.attr("FMT_FP8_BLOCK") = static_cast<int>(kNfpFmtFp8Block);
-    m.attr("FMT_MXFP8") = static_cast<int>(kNfpFmtMxfp8);
     m.attr("FMT_BF16") = static_cast<int>(kNfpFmtBf16);
     m.attr("FMT_FP16") = static_cast<int>(kNfpFmtFp16);
 
@@ -59,7 +53,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("BACKEND_GEMV") = static_cast<int>(kNfpBackendGemv);
     m.attr("BACKEND_DEQUANT_BLAS") = static_cast<int>(kNfpBackendDequantBlas);
     m.attr("BACKEND_HW_FP8") = static_cast<int>(kNfpBackendHwFp8);
-    m.attr("BACKEND_HW_FP4") = static_cast<int>(kNfpBackendHwFp4);
 
     m.def("info", &module_info, "Build facts of pqx_ext._native_fp");
     m.def("device_capabilities", [](int64_t device) { return caps_to_dict(nfp_device_capabilities(device)); },
@@ -70,41 +63,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("out_elem_bytes") = 2, py::arg("backend") = static_cast<int64_t>(kNfpBackendAuto));
 
     m.def("dequant_into", &nfp_dequant_into,
-          py::arg("weight"), py::arg("weight_scale"), py::arg("weight_global_scale"),
+          py::arg("weight"), py::arg("weight_scale"),
           py::arg("fmt"), py::arg("out"));
     m.def("gemv_into", &nfp_gemv_into,
           py::arg("x"), py::arg("weight"), py::arg("weight_scale"),
-          py::arg("weight_global_scale"), py::arg("bias"),
+          py::arg("bias"),
           py::arg("fmt"), py::arg("out"), py::arg("work"));
     m.def("dequant_blas_into", &nfp_dequant_blas_into,
           py::arg("x"), py::arg("weight"), py::arg("weight_scale"),
-          py::arg("weight_global_scale"), py::arg("bias"),
+          py::arg("bias"),
           py::arg("fmt"), py::arg("out"), py::arg("work"));
     m.def("hw_fp8_gemm_into", &nfp_hw_fp8_gemm_into,
           py::arg("x"), py::arg("weight"), py::arg("weight_scale"),
-          py::arg("bias"), py::arg("fmt"), py::arg("out"), py::arg("work"));
-    m.def("hw_fp4_gemm_into", &nfp_hw_fp4_gemm_into,
-          py::arg("x"), py::arg("weight"), py::arg("weight_scale"),
-          py::arg("weight_global_scale"), py::arg("input_global_scale"),
           py::arg("bias"), py::arg("fmt"), py::arg("out"), py::arg("work"));
 
     py::class_<NativeFpMoeDevicePlan>(m, "NativeFpMoeDevicePlan")
         .def(py::init<
                  const std::vector<at::Tensor>&,
                  const std::vector<std::optional<at::Tensor>>&,
-                 const std::vector<std::optional<at::Tensor>>&,
                  const std::vector<at::Tensor>&,
-                 const std::vector<std::optional<at::Tensor>>&,
                  const std::vector<std::optional<at::Tensor>>&,
                  const std::vector<int64_t>&,
                  const std::optional<at::Tensor>&,
                  int64_t, int64_t, int64_t, double>(),
              py::arg("gate_up_weights"),
              py::arg("gate_up_scales"),
-             py::arg("gate_up_global_scales"),
              py::arg("down_weights"),
              py::arg("down_scales"),
-             py::arg("down_global_scales"),
              py::arg("expert_formats"),
              py::arg("g2l"),
              py::arg("h"),

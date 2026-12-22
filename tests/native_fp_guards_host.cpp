@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Host C++ unit tests for csrc/native_fp/native_fp_guards.h:
-// Verifies bit-exact E2M1, FP8 E4M3fn (all 256 bytes), UE8M0 (all 256 bytes incl. 0->2^-127 and 0xFF->NaN),
-// BF16 RNE rounding, Blackwell 128x4 swizzle bijection, and workspace invariants.
+// Verifies bit-exact FP8 E4M3fn (all 256 bytes),
+// BF16 RNE rounding, and workspace invariants.
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <set>
 #include <vector>
 #include "native_fp/native_fp_guards.h"
 
@@ -25,17 +24,6 @@ static double ref_e4m3fn(uint8_t b)
 
 int main()
 {
-    // 1. All 16 E2M1 codes (including -0.0 at code == 8)
-    const float expected_mag[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    for (uint32_t c = 0; c < 16; ++c) {
-        const float got = nfp_e2m1_to_f32(c);
-        const float want = (c >= 8) ? -expected_mag[c & 7u] : expected_mag[c & 7u];
-        CHECK(nfp_f32_to_bits(got) == nfp_f32_to_bits(want), "E2M1 bit mismatch");
-        // Round-trip encode
-        const uint8_t enc = nfp_f32_to_e2m1_rn(got);
-        CHECK((enc & 0xFu) == c, "E2M1 round-trip encode mismatch");
-    }
-
     // 2. All 256 FP8 E4M3fn bytes (decode + round-trip encode)
     for (int b = 0; b < 256; ++b) {
         const float got = nfp_e4m3fn_to_f32(static_cast<uint8_t>(b));
@@ -56,34 +44,11 @@ int main()
     CHECK(nfp_f32_to_e4m3fn_rn(-1000.0f) == 0xFEu, "E4M3fn -sat");
     CHECK(nfp_f32_to_e4m3fn_rn(INFINITY) == 0x7Eu, "E4M3fn +inf sat");
 
-    // 3. All 256 UE8M0 bytes (including 0 -> 2^-127 subnormal, 255 -> NaN)
-    for (int e = 0; e < 256; ++e) {
-        const float got = nfp_ue8m0_to_f32(static_cast<uint8_t>(e));
-        if (e == 255) {
-            CHECK(std::isnan(got), "UE8M0 0xFF must be NaN");
-        } else {
-            const double ref = std::ldexp(1.0, e - 127);
-            CHECK(static_cast<double>(got) == ref, "UE8M0 power-of-2 mismatch");
-        }
-    }
-
     // 4. BF16 round-to-nearest-even (tie to even)
     const float half_tie_even = nfp_bits_to_f32(0x3F808000u); // 1.0 + 0.5 ulp_bf16 (lsb=0 -> rounds down to 1.0)
     const float half_tie_odd  = nfp_bits_to_f32(0x3F818000u); // 1.0 + 1.5 ulp_bf16 (lsb=1 -> rounds up to 0x3F82)
     CHECK(nfp_f32_to_bf16_rn(half_tie_even) == 0x3F80u, "BF16 tie-to-even down");
     CHECK(nfp_f32_to_bf16_rn(half_tie_odd)  == 0x3F82u, "BF16 tie-to-even up");
-
-    // 5. Blackwell 128x4 swizzle is an exact bijection on [rows_pad, k_pad]
-    const int64_t rows = 256, k_pad = 12;
-    std::set<int64_t> seen;
-    for (int64_t r = 0; r < rows; ++r) {
-        for (int64_t k = 0; k < k_pad; ++k) {
-            const int64_t off = nfp_blackwell_sf_offset(r, k, k_pad);
-            CHECK(off >= 0 && off < rows * k_pad, "swizzle out of bounds");
-            CHECK(seen.insert(off).second, "swizzle collision");
-        }
-    }
-    CHECK(static_cast<int64_t>(seen.size()) == rows * k_pad, "swizzle not surjective");
 
     // 6. Boldo-Melquiond single-rounded binary64 -> FP16/BF16 (P0-09 counterexamples)
     {
@@ -113,24 +78,16 @@ int main()
         CHECK(nfp_f64_to_bf16_rn(bf_mid_up) == 0x3F81u, "P0-09 single-rounded BF16 midpoint up");
     }
 
-    // 7. UE8M0 subnormal scale selection (P0-10): ratio > 2^-127 must return e=1 (2^-126), <= 2^-127 returns e=0 (2^-127)
-    {
-        const float amax_lo = static_cast<float>(std::ldexp(6.0, -127)); // ratio == 2^-127
-        const float amax_hi = static_cast<float>(std::ldexp(6.0, -127) * 1.25); // ratio = 1.25 * 2^-127 > 2^-127
-        CHECK(nfp_amax_to_ue8m0(amax_lo, 6.0f) == 0u, "UE8M0 subnormal exact 2^-127 -> e=0");
-        CHECK(nfp_amax_to_ue8m0(amax_hi, 6.0f) == 1u, "UE8M0 subnormal > 2^-127 -> e=1");
-    }
-
     // 8. Checked workspace arithmetic & bounds (P0-04, P1-05)
     {
         size_t out_b = 0u;
         // Overflowing K=2^62 must fail cleanly
         CHECK(!nfp_linear_workspace_bytes_checked(1, 16, (1LL << 62), kNfpFmtFp8Channel, 4, kNfpBackendAuto, out_b),
               "P0-04 overflow K=2^62 must fail");
-        CHECK(!nfp_linear_workspace_bytes_checked(16, 16, 32, kNfpFmtNvfp4, 2, kNfpBackendGemv, out_b),
+        CHECK(!nfp_linear_workspace_bytes_checked(16, 16, 32, kNfpFmtFp8Block, 2, kNfpBackendGemv, out_b),
               "GEMV workspace must reject M > 8");
         // dequant_blas must stay <= 64 MiB even with bias at 4096^3 (P1-05)
-        CHECK(nfp_linear_workspace_bytes_checked(4096, 4096, 4096, kNfpFmtNvfp4, 2, kNfpBackendDequantBlas, out_b),
+        CHECK(nfp_linear_workspace_bytes_checked(4096, 4096, 4096, kNfpFmtFp8Block, 2, kNfpBackendDequantBlas, out_b),
               "dequant_blas 4096^3 valid");
         CHECK(out_b <= (64u << 20), "P1-05 dequant_blas must stay <= 64 MiB at 4096^3");
     }
@@ -149,13 +106,14 @@ int main()
     }
 
     // 10. Workspace bounds positive and aligned
-    for (int fmt = kNfpFmtNvfp4; fmt <= kNfpFmtMxfp8; ++fmt) {
+    for (int fmt : {1, 2, 5, 8}) CHECK(!nfp_fmt_is_valid_moe(fmt) && !nfp_fmt_is_valid_linear(fmt), "4-bit and MX format IDs are refused");
+    for (int fmt = kNfpFmtFp8Channel; fmt <= kNfpFmtFp8Block; ++fmt) {
         const size_t ws1 = nfp_linear_workspace_bytes(1, 4096, 4096, fmt, 2);
         const size_t ws4k = nfp_linear_workspace_bytes(4096, 9728, 2560, fmt, 2);
         CHECK(ws1 > 0 && (ws1 % kNfpWsAlign) == 0, "ws1 align");
         CHECK(ws4k >= ws1 && (ws4k % kNfpWsAlign) == 0, "ws4k align");
     }
 
-    std::printf("NATIVE_FP_GUARDS_HOST_PASS (all 16 E2M1 + 256 E4M3fn + 256 UE8M0 + BF16/FP16 RNE + RTO + UE8M0 subnorm + swizzle + checked ws + MoE layout)\n");
+    std::printf("NATIVE_FP_GUARDS_HOST_PASS (256 E4M3fn + BF16/FP16 RNE + RTO + checked ws + MoE layout)\n");
     return 0;
 }

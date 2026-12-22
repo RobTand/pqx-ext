@@ -407,7 +407,7 @@ for m in ("_C", "_optionb", "_ext_rates", "_utq", "_native_fp"):
     mod = types.ModuleType("pqx_ext." + m); mod.info = (lambda m=m: {"module": m}); mod.sym = m
     if m == "_native_fp":
         mod.NATIVE_FP_ABI_VERSION = 1
-        for k, v in (("FMT_NVFP4", 1), ("FMT_MXFP4", 2), ("FMT_FP8_CHANNEL", 3), ("FMT_FP8_BLOCK", 4), ("FMT_MXFP8", 5), ("FMT_BF16", 6), ("FMT_FP16", 7), ("ACT_SILU", 0), ("ACT_GELU", 1), ("ACT_RELU2", 2), ("ACT_SWIGLU_OAI", 3), ("BACKEND_AUTO", 0), ("BACKEND_GEMV", 1), ("BACKEND_DEQUANT_BLAS", 2), ("BACKEND_HW_FP8", 3), ("BACKEND_HW_FP4", 4)):
+        for k, v in (("FMT_FP8_CHANNEL", 3), ("FMT_FP8_BLOCK", 4), ("FMT_BF16", 6), ("FMT_FP16", 7), ("ACT_SILU", 0), ("ACT_GELU", 1), ("ACT_RELU2", 2), ("ACT_SWIGLU_OAI", 3), ("BACKEND_AUTO", 0), ("BACKEND_GEMV", 1), ("BACKEND_DEQUANT_BLAS", 2), ("BACKEND_HW_FP8", 3)):
             setattr(mod, k, v)
     sys.modules["pqx_ext." + m] = mod
 spec = importlib.util.spec_from_file_location("pqx_ext", pkg + "/pqx_ext/__init__.py", submodule_search_locations=[pkg + "/pqx_ext"])

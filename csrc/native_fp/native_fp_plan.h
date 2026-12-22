@@ -20,8 +20,6 @@ struct NativeFpCaps {
     int is_uma = 0;
     int64_t max_smem_per_sm = 0;
     int64_t max_smem_per_block = 0;
-    int has_hw_fp4 = 0;
-    int has_hw_mxfp4 = 0;
     int has_hw_fp8 = 0;
     int has_hw_fp16_tc = 0;
 };
@@ -36,7 +34,6 @@ int64_t nfp_linear_workspace_bytes_host(int64_t m, int64_t n, int64_t k, int64_t
 void nfp_dequant_into(
     const at::Tensor& weight,
     const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
     int64_t fmt,
     at::Tensor& out);
 
@@ -44,7 +41,6 @@ void nfp_gemv_into(
     const at::Tensor& x,
     const at::Tensor& weight,
     const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
     const std::optional<at::Tensor>& bias,
     int64_t fmt,
     at::Tensor& out,
@@ -54,7 +50,6 @@ void nfp_dequant_blas_into(
     const at::Tensor& x,
     const at::Tensor& weight,
     const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
     const std::optional<at::Tensor>& bias,
     int64_t fmt,
     at::Tensor& out,
@@ -70,28 +65,14 @@ bool nfp_hw_fp8_gemm_into(
     at::Tensor& out,
     at::Tensor& work);
 
-// Returns true if native hardware FP4 Tensor Core GEMM (Blackwell) executed; false if caller should fall back.
-bool nfp_hw_fp4_gemm_into(
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& weight_scale,
-    const std::optional<at::Tensor>& weight_global_scale,
-    const std::optional<at::Tensor>& input_global_scale,
-    const std::optional<at::Tensor>& bias,
-    int64_t fmt,
-    at::Tensor& out,
-    at::Tensor& work);
-
 // Stateful MoE device plan holding a single exact-sized NativeFpExpertEntry[2*E] device table + optional g2l.
 class NativeFpMoeDevicePlan {
 public:
     NativeFpMoeDevicePlan(
         const std::vector<at::Tensor>& gate_up_weights,
         const std::vector<std::optional<at::Tensor>>& gate_up_scales,
-        const std::vector<std::optional<at::Tensor>>& gate_up_global_scales,
         const std::vector<at::Tensor>& down_weights,
         const std::vector<std::optional<at::Tensor>>& down_scales,
-        const std::vector<std::optional<at::Tensor>>& down_global_scales,
         const std::vector<int64_t>& expert_formats,
         const std::optional<at::Tensor>& g2l,
         int64_t h,
@@ -126,10 +107,8 @@ private:
     // Keep Python tensor references alive for the lifetime of the plan (zero-copy pointers in device table).
     std::vector<at::Tensor> gu_w_;
     std::vector<std::optional<at::Tensor>> gu_s_;
-    std::vector<std::optional<at::Tensor>> gu_gs_;
     std::vector<at::Tensor> dn_w_;
     std::vector<std::optional<at::Tensor>> dn_s_;
-    std::vector<std::optional<at::Tensor>> dn_gs_;
     std::vector<int64_t> fmts_;
 
     at::Tensor table_;               // uint8 [2 * E_local * 64] exact resident table

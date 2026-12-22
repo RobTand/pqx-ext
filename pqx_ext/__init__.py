@@ -1,10 +1,10 @@
-"""pqx_ext: standalone EXL3, UTQ1 and native FP4/FP8 inference kernels for CUDA and ROCm (MIT).
+"""pqx_ext: standalone EXL3, UTQ1 and native FP8 inference kernels for CUDA and ROCm (MIT).
 
 pqx_ext._C          dense GEMM/GEMV, INT8 prefill, Hadamard, reconstruct, mul1_ring/ngram, uniform-K MoE
 pqx_ext._optionb    OptionBMoePlan (alias MixedRateMoEPlan): mixed-K MoE decode (dp4a + MMA; MMA emulated on ROCm)
 pqx_ext._ext_rates  ExtRatesPlan: extended half rates (gemv, reconstruct; mma on CUDA only)
 pqx_ext._utq        UTQ1 serving ABI v1: UTQ1_ABI_VERSION, utq1_target, Utq1LinearPlan (sm_80/86/89/90/120/121a, gfx1201/1151/1100)
-pqx_ext._native_fp  Native 4-bit (nvfp4, mxfp4) and 8-bit (fp8_e4m3, mxfp8_e4m3) kernels (sm_80..sm_121a, gfx1151, gfx1201)
+pqx_ext._native_fp  Native 8-bit (fp8_e4m3) kernels (sm_80..sm_121a, gfx1151, gfx1201)
 The public names of the compiled modules and native_fp facade are re-exported here."""
 import torch
 
