@@ -57,7 +57,7 @@ __device__ __forceinline__ void utq_eval_q8(uint4 xa, uint4 sa, int x_bf16, int 
     {
         const uint16_t xh = static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1)));
         const uint16_t sh = static_cast<uint16_t>(sw[j >> 1] >> (16 * (j & 1)));
-        const float qv = pqx_bf16_fmul(utq_h2f(xh, x_bf16), utq_h2f(sh, s_bf16));
+        const float qv = pqx_bf16_fmul_hw(utq_h2f(xh, x_bf16), utq_h2f(sh, s_bf16));
         q[j] = qv;
         const uint32_t b = pqx_bf16_fbits(qv) & 0x7FFFFFFFu;
         bad |= b >= 0x7F800000u;
@@ -65,7 +65,7 @@ __device__ __forceinline__ void utq_eval_q8(uint4 xa, uint4 sa, int x_bf16, int 
     }
 }
 
-__device__ __forceinline__ uint4 utq_pack_xs8(uint4 xa, uint4 sa, int x_bf16, int s_bf16, float s1, float s2, bool subnorm)
+__device__ __forceinline__ uint4 utq_pack_xs8(uint4 xa, uint4 sa, int x_bf16, int s_bf16, float s1, float s2)
 {
     const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
     float qtmp[8];
@@ -74,13 +74,13 @@ __device__ __forceinline__ uint4 utq_pack_xs8(uint4 xa, uint4 sa, int x_bf16, in
     {
         const uint16_t xh = static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1)));
         const uint16_t sh = static_cast<uint16_t>(sw[j >> 1] >> (16 * (j & 1)));
-        const float xf = utq_h2f(xh, x_bf16), sf = utq_h2f(sh, s_bf16);
-        qtmp[j] = subnorm ? pqx_bf16_fmul(xf, sf) : pqx_bf16_fmul_hw(xf, sf);
+        qtmp[j] = pqx_bf16_fmul_hw(utq_h2f(xh, x_bf16), utq_h2f(sh, s_bf16));
     }
     return utq_pack_q8(qtmp, s1, s2);
 }
 
-__device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_t row, int s_beg, int s_end, bool use_smem,
+__device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_t row, int s_beg, int s_end,
+                                                 bool use_q_smem, bool use_x_smem,
                                                  int lane, int warp,
                                                  uint32_t (&s_max)[kUtqWarps], uint32_t (&s_bad)[kUtqWarps], int& s_e,
                                                  uint4* s_x)
@@ -95,12 +95,13 @@ __device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_
         if (v0 < nvec) x0 = xr[v0];
         if (v1 < nvec) x1 = xr[v1];
     }
-    else if (use_smem)
+    else if (use_x_smem)
     {
         int iter = 0;
         for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
             s_x[iter * kUtqThreads + threadIdx.x] = xr[v];
     }
+    float4* s_q = reinterpret_cast<float4*>(s_x);
     for (int s = s_beg; s < s_end; ++s)
     {
         int li = 0;
@@ -115,7 +116,17 @@ __device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_
             if (v0 < nvec) utq_eval_q8(x0, sr[v0], p.x_bf16, L.scale_bf16, q0, amax, bad);
             if (v1 < nvec) utq_eval_q8(x1, sr[v1], p.x_bf16, L.scale_bf16, q1, amax, bad);
         }
-        else if (use_smem)
+        else if (use_q_smem)
+        {
+            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
+            {
+                float qtmp[8];
+                utq_eval_q8(xr[v], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
+                s_q[2 * v]     = make_float4(qtmp[0], qtmp[1], qtmp[2], qtmp[3]);
+                s_q[2 * v + 1] = make_float4(qtmp[4], qtmp[5], qtmp[6], qtmp[7]);
+            }
+        }
+        else if (use_x_smem)
         {
             int iter = 0;
             for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
@@ -148,25 +159,36 @@ __device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_
             p.row_exp[static_cast<int64_t>(s) * p.m + row] = s_e;
         }
         __syncthreads();
-        const int e = s_e, e1 = -e < 127 ? -e : 127;                    // -e >= -114: e1 normal, -e - e1 in 0..35
-        const float s1 = utq_pow2(e1), s2 = utq_pow2(-e - e1);
-        const bool subnorm = e < -112;
-        uint4* ar = reinterpret_cast<uint4*>(p.a16 + (static_cast<int64_t>(s) * p.m + row) * p.k);
-        if (p.k <= 4096)
+        if (p.a16 != nullptr)
         {
-            if (v0 < nvec) ar[v0] = utq_pack_q8(q0, s1, s2);
-            if (v1 < nvec) ar[v1] = utq_pack_q8(q1, s1, s2);
-        }
-        else if (use_smem)
-        {
-            int iter = 0;
-            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
-                ar[v] = utq_pack_xs8(s_x[iter * kUtqThreads + threadIdx.x], sr[v], p.x_bf16, L.scale_bf16, s1, s2, subnorm);
-        }
-        else
-        {
-            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
-                ar[v] = utq_pack_xs8(xr[v], sr[v], p.x_bf16, L.scale_bf16, s1, s2, subnorm);
+            const int e = s_e, e1 = -e < 127 ? -e : 127;                    // -e >= -114: e1 normal, -e - e1 in 0..35
+            const float s1 = utq_pow2(e1), s2 = utq_pow2(-e - e1);
+            uint4* ar = reinterpret_cast<uint4*>(p.a16 + (static_cast<int64_t>(s) * p.m + row) * p.k);
+            if (p.k <= 4096)
+            {
+                if (v0 < nvec) ar[v0] = utq_pack_q8(q0, s1, s2);
+                if (v1 < nvec) ar[v1] = utq_pack_q8(q1, s1, s2);
+            }
+            else if (use_q_smem)
+            {
+                for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
+                {
+                    const float4 f0 = s_q[2 * v], f1 = s_q[2 * v + 1];
+                    const float qtmp[8] = { f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w };
+                    ar[v] = utq_pack_q8(qtmp, s1, s2);
+                }
+            }
+            else if (use_x_smem)
+            {
+                int iter = 0;
+                for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
+                    ar[v] = utq_pack_xs8(s_x[iter * kUtqThreads + threadIdx.x], sr[v], p.x_bf16, L.scale_bf16, s1, s2);
+            }
+            else
+            {
+                for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
+                    ar[v] = utq_pack_xs8(xr[v], sr[v], p.x_bf16, L.scale_bf16, s1, s2);
+            }
         }
         __syncthreads();                                              // s_max, s_bad, s_e are reused by the next su/row
     }
@@ -183,9 +205,11 @@ void utq_row_exp(UtqLinearParams p)
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int s_beg = gridDim.y > 1 ? static_cast<int>(blockIdx.y) : 0;
     const int s_end = gridDim.y > 1 ? s_beg + 1 : p.num_su;
-    const bool use_smem = p.k > 4096 && p.k <= 16384 && ((gridDim.y == 1 && p.num_su > 1) || p.m >= 512);
+    const bool use_q_smem = (p.a16 != nullptr) && (p.num_su == 1) && p.k > 4096 && p.k <= 12288;
+    const bool use_x_smem = !use_q_smem && p.k > 4096 && p.k <= 16384 &&
+                            ((gridDim.y == 1 && p.num_su > 1) || (p.a16 != nullptr && p.m >= 512));
     for (int64_t row = blockIdx.x; row < p.m; row += gridDim.x)      // grid-stride
-        utq_row_exp_row(p, row, s_beg, s_end, use_smem, lane, warp, s_max, s_bad, s_e, s_x);
+        utq_row_exp_row(p, row, s_beg, s_end, use_q_smem, use_x_smem, lane, warp, s_max, s_bad, s_e, s_x);
 }
 
 // CUDA at 16 and 64 rows: A and the trellis tiles of 3 k steps in a cp.async ring (utq_mma_kloop_ring); otherwise A

@@ -16,7 +16,7 @@ constexpr int kUtqMGemv = 8;                       // rows served by the F32 GEM
 constexpr int kUtqMBlas = 256;                     // rows > 256 use dequant-once + TN BLAS + exact Mode H16 epilogue
 constexpr int64_t kUtqBlasMaxK = 262144;           // synthetic huge-K guard; normal projections always stay well below
 constexpr int64_t kUtqBlasWCapBytes = 48LL << 20;  // 48 MiB cap on decoded W_f16 [N_strip, K]
-constexpr int64_t kUtqBlasCCapBytes = 80LL << 20;  // 80 MiB target cap on C_f32 [M_strip, N_strip] (keeps gate/up M=2048 & q_proj M=4096 single-shot)
+constexpr int64_t kUtqBlasCCapBytes = 40LL << 20;  // 40 MiB cap on C_f32 [M_strip, N_strip] (keeps C_f32 L3-hot on gfx1201: gate/up M=1024, q M=2048, o/down M=4096)
 constexpr int64_t kUtqBlasMinMStrip = 256;         // keep BLAS M-strips large enough for TensorCore/WMMA wave occupancy
 constexpr int64_t kUtqBlasWsBytes = 32LL << 20;    // 32 MiB caller-owned BLAS scratch slice inside work
 constexpr int kUtqGroupCols = 64;                  // output columns of one GEMV or MMA block (4 tiles)

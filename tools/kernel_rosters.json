@@ -20,6 +20,7 @@
   "_Z16utq_mma_tiled_c115UtqLinearParams",
   "_Z16utq_mma_tiled_c215UtqLinearParams",
   "_Z16utq_moe_down_mma12UtqMoeParams",
+  "_Z16utq_prefill_gemm20UtqPrefillGemmParams",
   "_Z17utq_splitk_reduce15UtqLinearParams"
  ],
  "utq_encode": [

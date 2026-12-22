@@ -20,6 +20,9 @@
 #include "utq/utq_mma.cuh"
 #include "utq/utq_prefill.cuh"
 #include "utq/utq_moe.cuh"
+#if PQX_HIP
+#include <hipblaslt/hipblaslt.h>
+#endif
 
 #define UTQ_CUDA(call)                                                                          \
     do {                                                                                         \
@@ -40,10 +43,45 @@ static cudaStream_t utq_stream(int device) { return at::cuda::getCurrentCUDAStre
 // Dedicated per-device BLAS handle prepared once during Utq1LinearPlan construction (outside graph capture).
 // Using a plan-prepared handle with caller-owned workspace from work avoids PyTorch's per-stream CublasHandlePool
 // lazy allocations and stream-switch workspace resets, keeping run_into allocation-free and sync-free on every stream.
+#if PQX_HIP
+struct UtqHipBlasLtKey
+{
+    int n_strip, m_strip, k;
+    bool operator==(const UtqHipBlasLtKey& o) const { return n_strip == o.n_strip && m_strip == o.m_strip && k == o.k; }
+};
+
+struct UtqHipBlasLtKeyHash
+{
+    size_t operator()(const UtqHipBlasLtKey& x) const
+    {
+        size_t h = static_cast<size_t>(x.n_strip);
+        h = h * 1315423911u ^ static_cast<size_t>(x.m_strip);
+        h = h * 1315423911u ^ static_cast<size_t>(x.k);
+        return h;
+    }
+};
+
+struct UtqHipBlasLtEntry
+{
+    hipblasLtMatmulDesc_t desc = nullptr;
+    hipblasLtMatrixLayout_t a_layout = nullptr;
+    hipblasLtMatrixLayout_t b_layout = nullptr;
+    hipblasLtMatrixLayout_t c_layout = nullptr;
+    hipblasLtMatmulAlgo_t algo{};
+    bool has_algo = false;
+};
+#endif
+
 struct UtqBlasSlot
 {
     std::mutex mu;
+    bool prepared = false;
+#if PQX_HIP
     cublasHandle_t h = nullptr;
+    hipblasLtHandle_t lt = nullptr;
+    hipblasLtMatmulPreference_t lt_pref = nullptr;
+    std::unordered_map<UtqHipBlasLtKey, UtqHipBlasLtEntry, UtqHipBlasLtKeyHash> lt_cache;
+#endif
 };
 
 static UtqBlasSlot& utq_blas_slot(int device)
@@ -56,23 +94,136 @@ static UtqBlasSlot& utq_blas_slot(int device)
     return *ptr;
 }
 
+#if PQX_HIP
 static void utq_blas_set_workspace(cublasHandle_t h, void* ws, size_t bytes)
 {
-#if PQX_HIP
     TORCH_CUDABLAS_CHECK(hipblasSetWorkspace(h, ws, bytes));
-#else
-    TORCH_CUDABLAS_CHECK(cublasSetWorkspace(h, ws, bytes));
-#endif
 }
+// Plan-construction-time (outside graph capture) hipblasLt heuristic selector for large prefill shapes.
+// On gfx1201, heur[0] can pick a suboptimal tile (e.g. MT64x64x64 at 108 TF vs heur[6] at 131 TF on down_proj).
+// Times up to 10 heuristic candidates once per unique (n_strip, m_strip, k) per device using an RAII temporary buffer
+// and publishes a candidate in slot.lt_cache only after warmup, timed execution and event completion succeed.
+// run_into performs strictly read-only lookup and falls back to prepared hipBLAS with caller workspace on any miss.
+static void utq_hipblaslt_tune_shape(int device, int n_strip, int m_strip, int k)
+{
+    if (n_strip < 1024 || k < 2048 || static_cast<int64_t>(n_strip) * m_strip * k < (1LL << 30)) return;
+    UtqBlasSlot& slot = utq_blas_slot(device);
+    std::lock_guard<std::mutex> lk(slot.mu);
+    if (slot.lt == nullptr) return;
+    const UtqHipBlasLtKey key{n_strip, m_strip, k};
+    if (slot.lt_cache.find(key) != slot.lt_cache.end()) return;
+
+    UtqHipBlasLtEntry e{};
+    if (hipblasLtMatmulDescCreate(&e.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) != HIPBLAS_STATUS_SUCCESS) return;
+    hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
+    const bool ok =
+        hipblasLtMatmulDescSetAttribute(e.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatmulDescSetAttribute(e.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&e.a_layout, HIP_R_16F, k, n_strip, k) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&e.b_layout, HIP_R_16F, k, m_strip, k) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtMatrixLayoutCreate(&e.c_layout, HIP_R_32F, n_strip, m_strip, n_strip) == HIPBLAS_STATUS_SUCCESS;
+    hipblasLtMatmulHeuristicResult_t heur[12]{};
+    int returned = 0;
+    if (ok &&
+        hipblasLtMatmulAlgoGetHeuristic(slot.lt, e.desc, e.a_layout, e.b_layout, e.c_layout, e.c_layout,
+                                        slot.lt_pref, 12, heur, &returned) == HIPBLAS_STATUS_SUCCESS &&
+        returned > 0)
+    {
+        struct TuneGuard
+        {
+            hipStream_t st = nullptr;
+            hipEvent_t e0 = nullptr, e1 = nullptr;
+            void* buf = nullptr;
+            ~TuneGuard()
+            {
+                if (st) (void) hipStreamSynchronize(st);
+                if (e0) (void) hipEventDestroy(e0);
+                if (e1) (void) hipEventDestroy(e1);
+                if (st) (void) hipStreamDestroy(st);
+                if (buf) (void) hipFree(buf);
+            }
+        } tg;
+        const size_t w_b = static_cast<size_t>(utq_align(static_cast<int64_t>(n_strip) * k * 2));
+        const size_t a_b = static_cast<size_t>(utq_align(static_cast<int64_t>(m_strip) * k * 2));
+        const size_t c_b = static_cast<size_t>(utq_align(static_cast<int64_t>(m_strip) * n_strip * 4));
+        const size_t ws_b = static_cast<size_t>(kUtqBlasWsBytes);
+        if (hipStreamCreateWithFlags(&tg.st, hipStreamNonBlocking) == hipSuccess &&
+            hipEventCreate(&tg.e0) == hipSuccess &&
+            hipEventCreate(&tg.e1) == hipSuccess &&
+            hipMalloc(&tg.buf, w_b + a_b + c_b + ws_b) == hipSuccess &&
+            hipMemsetAsync(tg.buf, 0x38, w_b + a_b, tg.st) == hipSuccess)
+        {
+            auto* base = static_cast<uint8_t*>(tg.buf);
+            const void* w_p = base;
+            const void* a_p = base + w_b;
+            void* c_p = base + w_b + a_b;
+            void* ws_p = base + w_b + a_b + c_b;
+            const float alpha = 1.0f, beta = 0.0f;
+            float best_ms = 1e30f;
+            const int n_try = returned < 10 ? returned : 10;
+            for (int h = 0; h < n_try; ++h)
+            {
+                if (heur[h].state != HIPBLAS_STATUS_SUCCESS || heur[h].workspaceSize > ws_b) continue;
+                if (hipblasLtMatmul(slot.lt, e.desc, &alpha, w_p, e.a_layout, a_p, e.b_layout,
+                                    &beta, c_p, e.c_layout, c_p, e.c_layout,
+                                    &heur[h].algo, ws_p, ws_b, tg.st) != HIPBLAS_STATUS_SUCCESS)
+                    continue;
+                if (hipEventRecord(tg.e0, tg.st) != hipSuccess) continue;
+                bool run_ok = true;
+                for (int it = 0; it < 3; ++it)
+                {
+                    if (hipblasLtMatmul(slot.lt, e.desc, &alpha, w_p, e.a_layout, a_p, e.b_layout,
+                                        &beta, c_p, e.c_layout, c_p, e.c_layout,
+                                        &heur[h].algo, ws_p, ws_b, tg.st) != HIPBLAS_STATUS_SUCCESS)
+                    {
+                        run_ok = false;
+                        break;
+                    }
+                }
+                if (!run_ok || hipEventRecord(tg.e1, tg.st) != hipSuccess || hipEventSynchronize(tg.e1) != hipSuccess)
+                    continue;
+                float ms = 0.0f;
+                if (hipEventElapsedTime(&ms, tg.e0, tg.e1) == hipSuccess && ms > 0.0f && ms < best_ms)
+                {
+                    best_ms = ms;
+                    e.algo = heur[h].algo;
+                    e.has_algo = true;
+                }
+            }
+        }
+        else
+        {
+            (void) hipGetLastError();
+        }
+    }
+    if (!e.has_algo)
+    {
+        if (e.a_layout) (void) hipblasLtMatrixLayoutDestroy(e.a_layout);
+        if (e.b_layout) (void) hipblasLtMatrixLayoutDestroy(e.b_layout);
+        if (e.c_layout) (void) hipblasLtMatrixLayoutDestroy(e.c_layout);
+        if (e.desc) (void) hipblasLtMatmulDescDestroy(e.desc);
+        e = UtqHipBlasLtEntry{};
+    }
+    slot.lt_cache.emplace(key, e);
+}
+#endif
 
 static void utq_blas_prepare_device(int device)
 {
     UtqBlasSlot& slot = utq_blas_slot(device);
     std::lock_guard<std::mutex> lk(slot.mu);
-    if (slot.h) return;
+    if (slot.prepared) return;
+#if !PQX_HIP
+    // Opt in 48 KiB dynamic shared memory for the fused prefill GEMM and large-K single-pass row_exp once outside capture.
+    UTQ_CUDA(cudaFuncSetAttribute(utq_prefill_gemm, cudaFuncAttributeMaxDynamicSharedMemorySize, kUtqPrefillGemmSmem));
+    UTQ_CUDA(cudaFuncSetAttribute(utq_row_exp, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
+    slot.prepared = true;
+#else
     struct WarmupGuard
     {
         cublasHandle_t h = nullptr;
+        hipblasLtHandle_t lt = nullptr;
+        hipblasLtMatmulPreference_t lt_pref = nullptr;
         cudaStream_t st = nullptr;
         void* buf = nullptr;
         bool committed = false;
@@ -85,10 +236,20 @@ static void utq_blas_prepare_device(int device)
                 (void) cudaStreamDestroy(st);
             }
             if (buf) (void) cudaFree(buf);
-            if (!committed && h) (void) cublasDestroy(h);
+            if (!committed)
+            {
+                if (lt_pref) (void) hipblasLtMatmulPreferenceDestroy(lt_pref);
+                if (lt) (void) hipblasLtDestroy(lt);
+                if (h) (void) cublasDestroy(h);
+            }
         }
     } g;
     TORCH_CUDABLAS_CHECK(cublasCreate(&g.h));
+    TORCH_CUDABLAS_CHECK(hipblasLtCreate(&g.lt));
+    TORCH_CUDABLAS_CHECK(hipblasLtMatmulPreferenceCreate(&g.lt_pref));
+    const size_t max_ws = static_cast<size_t>(kUtqBlasWsBytes);
+    TORCH_CUDABLAS_CHECK(hipblasLtMatmulPreferenceSetAttribute(
+        g.lt_pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &max_ws, sizeof(max_ws)));
     UTQ_CUDA(cudaStreamCreateWithFlags(&g.st, cudaStreamNonBlocking));
     // Run one tiny 16x16x16 warmup GEMM on a temporary stream/buffer outside graph capture so BLAS kernel/heuristic
     // library initialization happens once at plan construction rather than inside run_into.
@@ -113,11 +274,46 @@ static void utq_blas_prepare_device(int device)
                 a16, CUDA_R_16F, 16,
         &beta,  c32, CUDA_R_32F, 16,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    {
+        hipblasLtMatmulDesc_t wd = nullptr;
+        hipblasLtMatrixLayout_t wa = nullptr, wb = nullptr, wc = nullptr;
+        hipblasLtMatmulPreference_t wp = nullptr;
+        if (hipblasLtMatmulDescCreate(&wd, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatmulPreferenceCreate(&wp) == HIPBLAS_STATUS_SUCCESS)
+        {
+            hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
+            (void) hipblasLtMatmulDescSetAttribute(wd, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            (void) hipblasLtMatmulDescSetAttribute(wd, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            (void) hipblasLtMatmulPreferenceSetAttribute(wp, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+            if (hipblasLtMatrixLayoutCreate(&wa, HIP_R_16F, 16, 16, 16) == HIPBLAS_STATUS_SUCCESS &&
+                hipblasLtMatrixLayoutCreate(&wb, HIP_R_16F, 16, 16, 16) == HIPBLAS_STATUS_SUCCESS &&
+                hipblasLtMatrixLayoutCreate(&wc, HIP_R_32F, 16, 16, 16) == HIPBLAS_STATUS_SUCCESS)
+            {
+                hipblasLtMatmulHeuristicResult_t hr{};
+                int returned = 0;
+                if (hipblasLtMatmulAlgoGetHeuristic(g.lt, wd, wa, wb, wc, wc, wp, 1, &hr, &returned) == HIPBLAS_STATUS_SUCCESS &&
+                    returned > 0 && hr.state == HIPBLAS_STATUS_SUCCESS)
+                {
+                    (void) hipblasLtMatmul(g.lt, wd, &alpha, w16, wa, a16, wb, &beta, c32, wc, c32, wc, &hr.algo, ws, ws_bytes, g.st);
+                }
+            }
+        }
+        if (wa) (void) hipblasLtMatrixLayoutDestroy(wa);
+        if (wb) (void) hipblasLtMatrixLayoutDestroy(wb);
+        if (wc) (void) hipblasLtMatrixLayoutDestroy(wc);
+        if (wp) (void) hipblasLtMatmulPreferenceDestroy(wp);
+        if (wd) (void) hipblasLtMatmulDescDestroy(wd);
+    }
     UTQ_CUDA(cudaStreamSynchronize(g.st));
     slot.h = g.h;
+    slot.lt = g.lt;
+    slot.lt_pref = g.lt_pref;
+    slot.prepared = true;
     g.committed = true;
+#endif
 }
 
+#if PQX_HIP
 static void utq_blas_gemm_tn(int device, cudaStream_t st, void* blas_ws, size_t blas_ws_bytes,
                              int m_strip, int n_strip, int k,
                              const uint16_t* a16, const uint16_t* w16, float* c32)
@@ -125,10 +321,26 @@ static void utq_blas_gemm_tn(int device, cudaStream_t st, void* blas_ws, size_t 
     UtqBlasSlot& slot = utq_blas_slot(device);
     std::lock_guard<std::mutex> lk(slot.mu);
     TORCH_CHECK(slot.h != nullptr, "Utq1LinearPlan.run_into: BLAS handle not prepared for cuda:", device);
+    const float alpha = 1.0f, beta = 0.0f;
+    if (slot.lt != nullptr)
+    {
+        const auto it = slot.lt_cache.find(UtqHipBlasLtKey{n_strip, m_strip, k});
+        if (it != slot.lt_cache.end() && it->second.has_algo)
+        {
+            const UtqHipBlasLtEntry& e = it->second;
+            TORCH_CUDABLAS_CHECK(hipblasLtMatmul(
+                slot.lt, e.desc,
+                &alpha, w16, e.a_layout,
+                        a16, e.b_layout,
+                &beta,  c32, e.c_layout,
+                        c32, e.c_layout,
+                &e.algo, blas_ws, blas_ws_bytes, st));
+            return;
+        }
+    }
     TORCH_CUDABLAS_CHECK(cublasSetStream(slot.h, st));
     utq_blas_set_workspace(slot.h, blas_ws, blas_ws_bytes);
     TORCH_CUDABLAS_CHECK(cublasSetPointerMode(slot.h, CUBLAS_POINTER_MODE_HOST));
-    const float alpha = 1.0f, beta = 0.0f;
     // Row-major C[m_strip, n_strip] = A[m_strip, k] @ W[n_strip, k]^T
     // Col-major view: C_cm[n_strip, m_strip] = W_cm[k, n_strip]^T @ A_cm[k, m_strip]
     TORCH_CUDABLAS_CHECK(cublasGemmEx(
@@ -139,6 +351,7 @@ static void utq_blas_gemm_tn(int device, cudaStream_t st, void* blas_ws, size_t 
         &beta,  c32, CUDA_R_32F, n_strip,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
+#endif
 
 int utq_is_hip() { return PQX_HIP; }
 
@@ -287,6 +500,32 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
     trellises_ = trellises;
     su_ = su;
     sv_ = sv;
+#if PQX_HIP
+    if (shape_.K <= kUtqBlasMaxK)
+    {
+        for (int li0 = 0; li0 < shape_.num_leaves; )
+        {
+            const int su_idx = leaf_[li0].su_idx;
+            int li1 = li0 + 1;
+            while (li1 < shape_.num_leaves && leaf_[li1].su_idx == su_idx) ++li1;
+            const int n_span = (leaf_[li1 - 1].col_offset + leaf_[li1 - 1].n) - leaf_[li0].col_offset;
+            const int64_t ms_probe[3] = {4096, 2048, 512};
+            for (int pi = 0; pi < 3; ++pi)
+            {
+                int64_t ns = 0, ms = 0;
+                utq_blas_strips(ms_probe[pi], shape_.K, n_span, ns, ms);
+                const int64_t ns_list[2] = {ns, n_span % ns};
+                const int64_t ms_list[2] = {ms, ms_probe[pi] % ms};
+                for (int ni = 0; ni < 2; ++ni)
+                    for (int mi = 0; mi < 2; ++mi)
+                        if (ns_list[ni] > 0 && ms_list[mi] > 0)
+                            utq_hipblaslt_tune_shape(device_, static_cast<int>(ns_list[ni]),
+                                                     static_cast<int>(ms_list[mi]), static_cast<int>(shape_.K));
+            }
+            li0 = li1;
+        }
+    }
+#endif
 }
 
 int64_t Utq1LinearPlan::workspace_bytes(int64_t rows, int64_t selected) const
@@ -410,15 +649,21 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
         p.h16 = 1;
         const unsigned su_grid = (c.M < 128 && p.num_su > 1) ? static_cast<unsigned>(p.num_su) : 1u;
         const dim3 re_grid(static_cast<unsigned>(utq_grid1d(c.M)), su_grid);
-        const bool re_smem = shape_.K > 4096 && shape_.K <= 16384 && ((su_grid == 1u && p.num_su > 1) || c.M >= 512);
-        const size_t row_exp_smem = re_smem ? static_cast<size_t>(utq_cdiv(shape_.K, 2048)) * 4096u : 0u;
+        const bool re_q_smem = (p.a16 != nullptr) && (p.num_su == 1) && shape_.K > 4096 && shape_.K <= 12288;
+        const bool re_x_smem = !re_q_smem && shape_.K > 4096 && shape_.K <= 16384 &&
+                               ((su_grid == 1u && p.num_su > 1) || (p.a16 != nullptr && c.M >= 512));
+        const size_t row_exp_smem = re_q_smem ? static_cast<size_t>(shape_.K) * 4u
+                                  : re_x_smem ? static_cast<size_t>(utq_cdiv(shape_.K, 2048)) * 4096u
+                                  : 0u;
         utq_row_exp<<<re_grid, kUtqThreads, row_exp_smem, st>>>(p);
         utq_launched(who);
         if (l.blas)
         {
             uint16_t* w16 = reinterpret_cast<uint16_t*>(wb + l.w16);
+#if PQX_HIP
             float* c32 = reinterpret_cast<float*>(wb + l.c32);
             void* blas_ws = wb + l.blas_ws;
+#endif
             for (int li0 = 0; li0 < shape_.num_leaves; )
             {
                 const int su_idx = leaf_[li0].su_idx;
@@ -449,6 +694,36 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
                     const unsigned deq_blocks = static_cast<unsigned>(utq_grid1d(static_cast<int64_t>(cur_n / 16) * dp.kb_count));
                     utq_dequant_nk<<<deq_blocks, kUtqThreads, 0, st>>>(dp);
                     utq_launched(who);
+#if !PQX_HIP
+                    const int64_t grid_n = utq_cdiv(cur_n, kUtqPrefillGemmBN);
+                    const int64_t max_m_tiles = kUtqGrid1D / grid_n;
+                    const int64_t max_m_grid = (max_m_tiles > 0 ? max_m_tiles : 1) * kUtqPrefillGemmBM;
+                    const int64_t max_m_u32 = ((int64_t(1) << 31) / shape_.K) & ~int64_t(kUtqPrefillGemmBM - 1);
+                    const int64_t max_m_u32_clamped = max_m_u32 >= kUtqPrefillGemmBM ? max_m_u32 : kUtqPrefillGemmBM;
+                    const int64_t max_m_chunk = max_m_grid < max_m_u32_clamped ? max_m_grid : max_m_u32_clamped;
+                    const int64_t out_elem_b = p.out_fmt == kUtqOutF32 ? 4 : 2;
+                    for (int64_t m0 = 0; m0 < c.M; m0 += max_m_chunk)
+                    {
+                        const int64_t cur_m = c.M - m0 < max_m_chunk ? c.M - m0 : max_m_chunk;
+                        UtqPrefillGemmParams gp{};
+                        for (int i = 0; i < kUtqMaxLeaves; ++i) gp.leaf[i] = leaf_[i];
+                        gp.a16 = a16_s + m0 * shape_.K;
+                        gp.w16 = w16;
+                        gp.row_exp = re_s + m0;
+                        gp.bias = p.bias;
+                        gp.out = static_cast<uint8_t*>(p.out) + m0 * p.n_total * out_elem_b;
+                        gp.num_leaves = shape_.num_leaves;
+                        gp.m = static_cast<int>(cur_m);
+                        gp.k = static_cast<int>(shape_.K);
+                        gp.n_total = p.n_total;
+                        gp.col_begin = dp.col_begin;
+                        gp.n_strip = cur_n;
+                        gp.out_fmt = p.out_fmt;
+                        const unsigned gemm_blocks = static_cast<unsigned>(utq_cdiv(cur_m, kUtqPrefillGemmBM) * grid_n);
+                        utq_prefill_gemm<<<gemm_blocks, kUtqThreads, kUtqPrefillGemmSmem, st>>>(gp);
+                        utq_launched(who);
+                    }
+#else
                     for (int64_t m0 = 0; m0 < c.M; m0 += m_strip)
                     {
                         const int cur_m = static_cast<int>(c.M - m0 < m_strip ? c.M - m0 : m_strip);
@@ -468,11 +743,13 @@ void Utq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const 
                         ep.col_begin = dp.col_begin;
                         ep.n_strip = cur_n;
                         ep.out_fmt = p.out_fmt;
-                        const int64_t vec8 = static_cast<int64_t>(cur_m) * (cur_n / 8);
-                        const unsigned epi_blocks = static_cast<unsigned>(utq_grid1d(utq_cdiv(vec8, kUtqThreads)));
-                        utq_h16_epilogue<<<epi_blocks, kUtqThreads, 0, st>>>(ep);
+                        const unsigned epi_gx = static_cast<unsigned>(utq_cdiv(cur_n >> 3, 64));
+                        const int64_t epi_gy_raw = utq_cdiv(cur_m, 16);
+                        const unsigned epi_gy = static_cast<unsigned>(epi_gy_raw < kUtqGridY ? epi_gy_raw : kUtqGridY);
+                        utq_h16_epilogue<<<dim3(epi_gx, epi_gy), dim3(64, 4), 0, st>>>(ep);
                         utq_launched(who);
                     }
+#endif
                 }
                 li0 = li1;
             }

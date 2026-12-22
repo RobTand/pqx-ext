@@ -227,6 +227,10 @@ __device__ __forceinline__ void pqx_stream_store_u4(void* p, uint4 v)
 {
     __stcs(reinterpret_cast<uint4*>(p), v);
 }
+__device__ __forceinline__ void pqx_stream_store_u2(void* p, uint2 v)
+{
+    __stcs(reinterpret_cast<uint2*>(p), v);
+}
 #else
 __device__ __forceinline__ uint4 pqx_stream_load_u4(const void* p)
 {
@@ -235,6 +239,10 @@ __device__ __forceinline__ uint4 pqx_stream_load_u4(const void* p)
 __device__ __forceinline__ void pqx_stream_store_u4(void* p, uint4 v)
 {
     *reinterpret_cast<uint4*>(p) = v;
+}
+__device__ __forceinline__ void pqx_stream_store_u2(void* p, uint2 v)
+{
+    *reinterpret_cast<uint2*>(p) = v;
 }
 #endif
 
@@ -414,6 +422,33 @@ __device__ __forceinline__ void pqx_cp16z(void* smem, const void* glob, bool val
 #if PQX_NATIVE_PTX
     const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(glob), "r"(valid ? 16u : 0u) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void pqx_cp16z_u32(uint32_t s, const void* glob, bool valid)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(glob), "r"(valid ? 16u : 0u) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void pqx_ldmatrix_x4_u32(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t s)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(s));
+#endif
+}
+
+__device__ __forceinline__ void pqx_mma_m16n8k16_f32(float& d0, float& d1, float& d2, float& d3,
+                                                     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                     uint32_t b0, uint32_t b1)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
 }
 
