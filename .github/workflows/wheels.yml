@@ -37,7 +37,7 @@ jobs:
       matrix:
         # The aarch64 leg is opt-in (include_arm64) on a private repository and always on in a public one.
         arch: ${{ fromJSON((inputs.include_arm64 == true || !github.event.repository.private) && '["x86_64","aarch64"]' || '["x86_64"]') }}
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 180
     permissions:
@@ -50,8 +50,8 @@ jobs:
       PY_VERSION: ${{ matrix.python-version }}
       IMAGE: nvidia/cuda:13.0.3-devel-ubuntu24.04
       TORCH_INDEX: https://download.pytorch.org/whl/cu130
-      # 2.9 is the first torch on the cu130 index and 2.14 the newest minor there; a new minor needs a review.
-      TORCH_SPEC: torch>=2.9,<2.15
+      # Pin to the torch 2.14 minor (matching vLLM 0.35.x); a new minor needs an ABI review.
+      TORCH_SPEC: torch>=2.14,<2.15
       PYTHONDONTWRITEBYTECODE: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
     steps:
@@ -162,7 +162,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
@@ -178,8 +178,8 @@ jobs:
       IMAGE: rocm/dev-ubuntu-24.04:7.14.1-full
       ROCM_HOME: /opt/rocm
       TORCH_INDEX: https://download.pytorch.org/whl/rocm7.14
-      # 2.14 is the first torch on the rocm7.14 index and 2.15 the newest minor there; a new minor needs a review.
-      TORCH_SPEC: torch>=2.14,<2.16
+      # Pin to the torch 2.14 minor (matching vLLM 0.35.x); a new minor needs an ABI review.
+      TORCH_SPEC: torch>=2.14,<2.15
       PYTHONDONTWRITEBYTECODE: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
     steps:

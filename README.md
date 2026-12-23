@@ -13,7 +13,7 @@ from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring e
   ```
 - **AMD ROCm (RDNA 3 / 3.5 / 4, `rocm714`, Linux `x86_64`):**
   ```bash
-  pip install pqx-ext --extra-index-url https://prismaquant.com/whl/rocm714
+  pip install pqx-ext --extra-index-url https://prismaquant.org/whl/rocm714
   ```
 
 ## Modules

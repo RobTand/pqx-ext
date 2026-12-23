@@ -24,12 +24,14 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = ["torch"]
 
 [project.urls]
-Homepage = "https://prismaquant.com"
+Homepage = "https://prismaquant.org"
 Repository = "https://github.com/RobTand/pqx-ext"
 Issues = "https://github.com/RobTand/pqx-ext/issues"
 
