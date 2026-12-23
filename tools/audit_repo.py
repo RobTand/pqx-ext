@@ -174,7 +174,7 @@ def _():
     assert _private_ip("10" + ".1.2.3") and _private_ip("192" + ".168.0.1") and not _private_ip("8" + ".8.8.8")
     assert any(r == "private IPv4 address" for r, _ in scan("x.txt", ("ip 172" + ".16.0.9 end").encode()))
     negatives = ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", "MIT License", "/usr/local/cuda",
-                 "/opt/rocm", "release 13.0, V13.0.88", "8.0;8.6;8.9;9.0;10.0a;12.0a;12.1a", "rocm/dev-ubuntu-24.04:7.1.1",
+                 "/opt/rocm", "release 13.0, V13.0.88", "8.0;8.6;8.9;9.0;10.0a;12.0a;12.1a", "rocm/dev-ubuntu-24.04:7.14.1-full",
                  "Copyright (c) 2026 PrismaQuant Contributors", "pqx_ring_dequant_kernel")
     hits = [(n, r) for n in negatives for r in scan("x.txt", n.encode())]
     assert not hits, hits

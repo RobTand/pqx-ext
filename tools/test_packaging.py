@@ -533,13 +533,13 @@ def retag_wheel_rewrites_tags_metadata_record_and_checks_needed():
                 assert digest == rw._record_hash(payload) and size == str(len(payload)), (member, digest, size)
 
         # ROCm local-version retag
-        rocm_whl = rw.retag_wheel(cuda_whl, manylinux="manylinux_2_39", local_version="rocm71", check_elf=False)
-        assert rocm_whl.name == "pqx_ext-0.3.0+rocm71-cp312-cp312-manylinux_2_39_x86_64.whl"
+        rocm_whl = rw.retag_wheel(cuda_whl, manylinux="manylinux_2_39", local_version="rocm714", check_elf=False)
+        assert rocm_whl.name == "pqx_ext-0.3.0+rocm714-cp312-cp312-manylinux_2_39_x86_64.whl"
         assert not cuda_whl.exists() and rocm_whl.is_file()
         with zipfile.ZipFile(rocm_whl) as z:
-            meta = z.read("pqx_ext-0.3.0+rocm71.dist-info/METADATA").decode()
-            assert "Version: 0.3.0+rocm71" in meta and "Body" in meta, meta
-            assert "Tag: cp312-cp312-manylinux_2_39_x86_64" in z.read("pqx_ext-0.3.0+rocm71.dist-info/WHEEL").decode()
+            meta = z.read("pqx_ext-0.3.0+rocm714.dist-info/METADATA").decode()
+            assert "Version: 0.3.0+rocm714" in meta and "Body" in meta, meta
+            assert "Tag: cp312-cp312-manylinux_2_39_x86_64" in z.read("pqx_ext-0.3.0+rocm714.dist-info/WHEEL").decode()
             assert not any(n.startswith("pqx_ext-0.3.0.dist-info/") for n in z.namelist())
 
         # Real ELF check via g++ + readelf when available
@@ -568,7 +568,7 @@ def generate_pep503_filters_rocm_and_cu130_with_hashes():
             "\n".join([
                 "a" * 64 + "  pqx_ext-0.3.0.tar.gz",
                 "b" * 64 + "  pqx_ext-0.3.0-cp312-cp312-manylinux_2_39_x86_64.whl",
-                "c" * 64 + "  pqx_ext-0.3.0+rocm71-cp312-cp312-manylinux_2_39_x86_64.whl",
+                "c" * 64 + "  pqx_ext-0.3.0+rocm714-cp312-cp312-manylinux_2_39_x86_64.whl",
                 "d" * 64 + "  pqx-ext-cuda-x86_64-cp3.12-cu130-utq_gate.json",
             ]) + "\n",
             encoding="utf-8",
@@ -578,7 +578,7 @@ def generate_pep503_filters_rocm_and_cu130_with_hashes():
         assert gp.main(["--sha256sums", str(sums), "--base-url", base, "--match", "rocm", "--out", str(rocm_out)]) == 0
         assert gp.main(["--sha256sums", str(sums), "--base-url", base, "--match", "cu130", "--out", str(cu_out)]) == 0
         rocm_html, cu_html = rocm_out.read_text(encoding="utf-8"), cu_out.read_text(encoding="utf-8")
-        assert "pqx_ext-0.3.0%2Brocm71-cp312-cp312-manylinux_2_39_x86_64.whl#sha256=" + "c" * 64 in rocm_html
+        assert "pqx_ext-0.3.0%2Brocm714-cp312-cp312-manylinux_2_39_x86_64.whl#sha256=" + "c" * 64 in rocm_html
         assert "tar.gz" not in rocm_html and "utq_gate.json" not in rocm_html and "b" * 64 not in rocm_html
         assert "pqx_ext-0.3.0.tar.gz#sha256=" + "a" * 64 in cu_html
         assert "pqx_ext-0.3.0-cp312-cp312-manylinux_2_39_x86_64.whl#sha256=" + "b" * 64 in cu_html
