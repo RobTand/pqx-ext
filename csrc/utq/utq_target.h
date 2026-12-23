@@ -6,7 +6,12 @@
 
 #include <string>
 #include <c10/cuda/CUDAGuard.h>
+#include "pqx_compat.cuh"
 #include "utq/utq_guards.h"
+
+#if !defined(PQX_HIP)
+#error "utq_target.h requires PQX_HIP from pqx_compat.cuh"
+#endif
 
 #define PQX_UTQ_STR_IMPL(x) #x
 #define PQX_UTQ_STR(x) PQX_UTQ_STR_IMPL(x)
