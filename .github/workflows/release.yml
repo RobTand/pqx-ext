@@ -394,10 +394,10 @@ jobs:
             (cd "$d" && sha256sum --check --strict SHA256SUMS)
             leg="$(basename "$d")"
             for f in "$d"/*.tar.gz "$d"/*.whl; do
-              cp "$f" release-assets/
+              if [ -e "$f" ]; then cp "$f" release-assets/; fi
             done
             for f in "$d"/*_gate.json "$d"/gated_so.sha256; do
-              cp "$f" "release-assets/${leg}-$(basename "$f")"
+              if [ -e "$f" ]; then cp "$f" "release-assets/${leg}-$(basename "$f")"; fi
             done
           done
           (cd release-assets && LC_ALL=C sha256sum -- * > ../SHA256SUMS.tmp && mv ../SHA256SUMS.tmp SHA256SUMS)
