@@ -10,7 +10,33 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
-#include "pqx_gemv_bf16_epilogue.cuh"   // PqxEpiSpan, pqx_epi_span, pqx_epi_check_spans
+
+struct PqxEpiSpan { uintptr_t lo, hi; uintptr_t align; const char* name; };
+
+static inline PqxEpiSpan pqx_epi_span(const void* p, int64_t bytes, uintptr_t align, const char* name)
+{
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    return { a, a + static_cast<uintptr_t>(bytes < 0 ? 0 : bytes), align, name };
+}
+
+// Every span with bytes is non-null, aligned and does not wrap; no written span meets another written or read span
+static inline const char* pqx_epi_check_spans(const PqxEpiSpan* w, int nw, const PqxEpiSpan* r, int nr)
+{
+    const auto ok = [] (const PqxEpiSpan& s) { return s.hi == s.lo || (s.lo != 0 && s.lo % s.align == 0 && s.hi > s.lo); };
+    const auto meet = [] (const PqxEpiSpan& a, const PqxEpiSpan& b) { return a.lo < a.hi && b.lo < b.hi && a.lo < b.hi && b.lo < a.hi; };
+    for (int i = 0; i < nw; ++i)
+        if (!ok(w[i])) return w[i].name;
+    for (int i = 0; i < nr; ++i)
+        if (!ok(r[i])) return r[i].name;
+    for (int i = 0; i < nw; ++i)
+    {
+        for (int j = i + 1; j < nw; ++j)
+            if (meet(w[i], w[j])) return "written buffers overlap";
+        for (int k = 0; k < nr; ++k)
+            if (meet(w[i], r[k])) return "a written buffer overlaps an input";
+    }
+    return nullptr;
+}
 
 constexpr int64_t kUtq1AbiVersion = 1;
 constexpr int kUtqMaxLeaves = 4;

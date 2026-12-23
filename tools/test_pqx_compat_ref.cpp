@@ -60,18 +60,16 @@ int main()
     for (int i = 0; i < 1000000; ++i)
     {
         const uint32_t a = (uint32_t) rng(), b = (uint32_t) rng(), c = (uint32_t) rng(), n = (uint32_t) rng();
-        uint64_t dot = c;
-        for (int k = 0; k < 4; ++k) dot += (uint64_t) ((a >> (8 * k)) & 255u) * ((b >> (8 * k)) & 255u);
+        uint64_t bsum = c;
+        for (int k = 0; k < 4; ++k) bsum += (uint64_t) ((a >> (8 * k)) & 255u);
         const uint32_t s = n & 31;
         const uint32_t fs = s ? (a >> s) | (b << (32 - s)) : a;
-        cases += 3;
-        bad += pqx_dp4a_uu_ref(a, b, c) != (uint32_t) dot;
-        bad += pqx_bytesum_add_ref(a, c) != pqx_dp4a_uu_ref(a, 0x01010101u, c);
+        cases += 2;
+        bad += pqx_bytesum_add_ref(a, c) != (uint32_t) bsum;
         bad += pqx_fshr_ref(a, b, n) != fs;
     }
-    // Accumulator wrap: c near 2^32 with the maximum product sum.
-    cases += 2;
-    bad += pqx_dp4a_uu_ref(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu) != (uint32_t) (0xFFFFFFFFull + 4ull * 255 * 255);
+    // Accumulator wrap: c near 2^32 with the maximum byte sum.
+    cases += 1;
     bad += pqx_bytesum_add_ref(0xFFFFFFFFu, 0xFFFFFFFFu) != (uint32_t) (0xFFFFFFFFull + 4ull * 255);
     std::printf("d2f_cases=%llu d2f_bad=%llu bitop_cases=%llu bitop_bad=%llu\n", (unsigned long long) d2f_cases,
                 (unsigned long long) d2f_bad, (unsigned long long) (cases - d2f_cases), (unsigned long long) (bad - d2f_bad));

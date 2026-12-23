@@ -53,41 +53,6 @@
   "_Z15utq_viterbi_k1612UtqVitParams",
   "_Z17utq_codeword_bookPt"
  ],
- "ext_rates": [
-  "_ZN9ext_rates13xr_mma_kernelILi4EEEvNS_8XrParamsE",
-  "_ZN9ext_rates13xr_mma_kernelILi5EEEvNS_8XrParamsE",
-  "_ZN9ext_rates13xr_mma_kernelILi6EEEvNS_8XrParamsE",
-  "_ZN9ext_rates13xr_rot_kernelENS_8XrParamsE",
-  "_ZN9ext_rates14xr_gemv_kernelILi4ELi1EEEvNS_8XrParamsE",
-  "_ZN9ext_rates14xr_gemv_kernelILi4ELi4EEEvNS_8XrParamsE",
-  "_ZN9ext_rates14xr_gemv_kernelILi5ELi1EEEvNS_8XrParamsE",
-  "_ZN9ext_rates14xr_gemv_kernelILi5ELi4EEEvNS_8XrParamsE",
-  "_ZN9ext_rates14xr_gemv_kernelILi6ELi1EEEvNS_8XrParamsE",
-  "_ZN9ext_rates14xr_gemv_kernelILi6ELi4EEEvNS_8XrParamsE",
-  "_ZN9ext_rates14xr_post_kernelENS_8XrParamsE",
-  "_ZN9ext_rates15xr_recon_kernelILi1EEEvNS_8XrParamsE",
-  "_ZN9ext_rates15xr_recon_kernelILi2EEEvNS_8XrParamsE",
-  "_ZN9ext_rates15xr_recon_kernelILi3EEEvNS_8XrParamsE",
-  "_ZN9ext_rates15xr_recon_kernelILi4EEEvNS_8XrParamsE",
-  "_ZN9ext_rates15xr_recon_kernelILi5EEEvNS_8XrParamsE",
-  "_ZN9ext_rates15xr_recon_kernelILi6EEEvNS_8XrParamsE"
- ],
- "optionb": [
-  "_ZN11optionb_moe15optb_rot_kernelENS_10OptbParamsE",
-  "_ZN11optionb_moe17optb_mma_a_kernelILb0EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe17optb_mma_a_kernelILb1EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe17optb_mma_b_kernelILb0EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe17optb_mma_b_kernelILb1EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe18optb_dp4a_a_kernelILb0ELb0EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe18optb_dp4a_a_kernelILb0ELb1EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe18optb_dp4a_a_kernelILb1ELb0EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe18optb_dp4a_a_kernelILb1ELb1EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe18optb_dp4a_b_kernelILb0ELb0EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe18optb_dp4a_b_kernelILb0ELb1EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe18optb_dp4a_b_kernelILb1ELb0EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe18optb_dp4a_b_kernelILb1ELb1EEEvNS_10OptbParamsE",
-  "_ZN11optionb_moe20optb_add_rows_kernelEPfiPKfiii"
- ],
  "native_fp": [
   "_Z15nfp_moe_act_mul15NfpMoeActParams",
   "_Z17nfp_moe_decode_gu12NfpMoeParams",
@@ -106,5 +71,8 @@
   "_Z22nfp_bias_cast_epilogue17NfpEpilogueParams",
   "_Z22nfp_moe_scatter_reduce12NfpMoeParams",
   "_Z25nfp_quant_act_fp8_rowwise17NfpActQuantParams"
+ ],
+ "ring": [
+  "_Z23pqx_ring_dequant_kernelPKsPKiPKtPviiibb"
  ]
 }

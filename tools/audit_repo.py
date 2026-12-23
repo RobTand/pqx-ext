@@ -4,10 +4,9 @@ Standard library only; PyYAML is optional (--check-workflows prints SKIP for the
 Run from anywhere with `python -I -B tools/audit_repo.py [options]`:
   --check-git [--strict-clean]  audit the files `git ls-files` lists (strict: no untracked file either)
   --check-workflows             pinned actions, minimal permissions, no expression inside a run: script
-  --check-k-guard               compile and run the reconstruct_slice K guard of csrc/bindings.cpp (needs g++)
   --sdist PATH                  audit the sdist members against the tree
-  --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the gated .so files: _utq and _utq_encode
-                                always, _optionb and _ext_rates with both or neither)
+  --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the four gated .so files:
+                                _utq, _utq_encode, _native_fp, _ring)
 Exit 0 when every check passes, 1 when one fails."""
 import argparse
 import ast
@@ -30,6 +29,7 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = "0.3.0"
 DIST = f"pqx_ext-{VERSION}"
+MODULES = ("utq", "utq_encode", "native_fp", "ring")
 results = {}
 
 
@@ -74,8 +74,17 @@ CHECKS = {
         r"(?<![A-Za-z0-9])AK" + r"IA[0-9A-Z]{16}(?![A-Za-z0-9])",
         "-----BEGIN " + "(?:RSA |EC |OPENSSH )?PRIVATE KEY-----"))),
     "entropy codec": re.compile(r"\br" + r"ANS\b", re.I),
+    "third-party legacy reference": re.compile("|".join((
+        r"\bTurbo" + r"derp\b",
+        r"\bAdel\s+" + r"Johar\b",
+        r"\brocm_wmma_" + r"gemm\b",
+        r"exlla" + r"mav3",
+        r"THIRD_PARTY_" + r"NOTICES",
+        r"PROVENANCE\." + r"txt",
+        r"csrc/" + r"vendor\b",
+    )), re.I),
 }
-BINARY_CHECKS = ("host path", "secret")   # a .so contains unrelated e-mail-shaped symbol/metadata strings
+BINARY_CHECKS = ("host path", "secret", "third-party legacy reference")
 IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)")
 MIT_BODY = (
     "Permission is hereby granted, free of charge, to any person obtaining a copy "
@@ -94,11 +103,8 @@ MIT_BODY = (
     "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE "
     "SOFTWARE."
 )
-LICENSE_SPECS = {   # path -> (required markers, minimum count of the MIT body)
-    "LICENSE": (("MIT License", "Copyright (c) 2025 Turboderp", "Copyright (c) 2026 pqx_ext contributors"), 1),
-    "THIRD_PARTY_NOTICES.md": (("Copyright (c) 2025 Turboderp", "Copyright (c) 2024 Adel Johar"), 2),
-    "csrc/vendor/LICENSE": (("MIT License",), 1),
-    "csrc/vendor/exllamav3_ext/rocm/vendor/rocm_wmma_gemm/LICENSE": (("MIT License",), 1),
+LICENSE_SPECS = {   # path -> (required markers, exact count of the MIT body)
+    "LICENSE": (("MIT License", "Copyright (c) 2026 PrismaQuant Contributors"), 1),
 }
 
 
@@ -145,33 +151,50 @@ def tracked_files(use_git: bool) -> list:
 def _():
     assert all("\x08" not in rx.pattern for rx in CHECKS.values()), "non-raw word boundary in a pattern"
     positives = {
-        "host path": "/" + "tmp" + "/x", "email address": "a" + "@" + "example.org",
-        "restrictive license": "A" + "G" + "PL-3.0", "secret": "gh" + "p_" + "A" * 36,
+        "host path": "/" + "tmp" + "/x",
+        "email address": "a" + "@" + "example.org",
+        "restrictive license": "A" + "G" + "PL-3.0",
+        "secret": "gh" + "p_" + "A" * 36,
         "entropy codec": "r" + "ANS",
+        "third-party legacy reference": "exlla" + "mav3",
     }
     for name, text in positives.items():
         assert CHECKS[name].search(text), f"positive control missed: {name}"
+    for legacy_sample in (
+        "Turbo" + "derp",
+        "Adel " + "Johar",
+        "rocm_wmma_" + "gemm",
+        "exlla" + "mav3_ext",
+        "THIRD_PARTY_" + "NOTICES.md",
+        "PROVENANCE" + ".txt",
+        "csrc/" + "vendor/file.cu",
+    ):
+        assert CHECKS["third-party legacy reference"].search(legacy_sample), legacy_sample
     assert not CHECKS["entropy codec"].search("transfer transform trans ran answer branch")
     assert _private_ip("10" + ".1.2.3") and _private_ip("192" + ".168.0.1") and not _private_ip("8" + ".8.8.8")
     assert any(r == "private IPv4 address" for r, _ in scan("x.txt", ("ip 172" + ".16.0.9 end").encode()))
     negatives = ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1", "MIT License", "/usr/local/cuda",
-                 "/opt/rocm", "release 13.0, V13.0.88", "8.0;8.6;8.9;9.0;10.0a;12.0a;12.1a", "rocm/dev-ubuntu-24.04:7.1.1")
+                 "/opt/rocm", "release 13.0, V13.0.88", "8.0;8.6;8.9;9.0;10.0a;12.0a;12.1a", "rocm/dev-ubuntu-24.04:7.1.1",
+                 "Copyright (c) 2026 PrismaQuant Contributors", "pqx_ring_dequant_kernel")
     hits = [(n, r) for n in negatives for r in scan("x.txt", n.encode())]
     assert not hits, hits
-    return {"positive_controls": len(positives) + 3, "negative_controls": len(negatives)}
+    return {"positive_controls": len(positives) + 10, "negative_controls": len(negatives)}
 
 
 @check("01_manifest")
 def _():
     assert M["version"] == VERSION and M["compat_header"] == "csrc/pqx_compat.cuh"
     assert M["files"] == CSRC, "manifest files map differs from csrc/"
+    assert M["include_dirs"] == ["csrc"], M["include_dirs"]
+    forbidden_keys = {"rocm_force_include", "rocm_include_dir", "upstream", "stats"}
+    present_bad = sorted(forbidden_keys & set(M))
+    assert not present_bad, f"legacy manifest keys present: {present_bad}"
     counts = {k: len(v) for k, v in M["sources"].items()}
-    assert counts == {"cuda": 128, "rocm": 107, "optionb": 6, "ext_rates": 2, "utq": 2, "utq_encode": 2, "native_fp": 2}, counts
-    both = [s for s in ("csrc/pqx_bf16_fused.cu", "csrc/pqx_gemv_bf16_epilogue.cu", "csrc/pqx_moe_bf16_swiglu.cu")
-            if s not in M["sources"]["cuda"] or s not in M["sources"]["rocm"]]
-    assert not both, f"not in the CUDA and the ROCm _C sources: {both}"
-    missing = [s for s in sum(M["sources"].values(), []) if s not in CSRC]
+    assert counts == {"utq": 2, "utq_encode": 2, "native_fp": 2, "ring": 3}, counts
+    all_srcs = sorted(set(sum(M["sources"].values(), [])))
+    missing = [s for s in all_srcs if s not in CSRC]
     assert not missing, missing
+    assert M.get("source_digests") == {s: CSRC[s] for s in all_srcs}, "manifest source_digests mismatch"
     enc = [s for k, v in M["sources"].items() if k != "utq_encode" for s in v if re.search(r"viterbi|quantize|encode", s, re.I)]
     assert not enc, enc
     return {"csrc_files": len(CSRC), "sources": counts}
@@ -184,25 +207,8 @@ INC = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
 def _():
     dirs = [ROOT / d for d in M["include_dirs"]]
     missing = []
-    for rocm in (False, True):
-        extra = [ROOT / M["rocm_include_dir"]] if rocm else []
-        todo = [ROOT / s for s in sum((M["sources"][k] for k in (("rocm" if rocm else "cuda"), "optionb", "ext_rates")), [])]
-        todo += [ROOT / M["rocm_force_include"]] if rocm else []
-        seen = set()
-        while todo:
-            f = todo.pop()
-            if f in seen:
-                continue
-            seen.add(f)
-            for inc in INC.findall(f.read_text(errors="replace")):
-                hit = next((c for c in [f.parent / inc] + [d / inc for d in dirs + extra] if c.is_file()), None)
-                if hit:
-                    todo.append(hit.resolve())
-                elif "hip" not in inc and "rocm" not in inc.lower():
-                    missing.append(f"{f.relative_to(ROOT)} -> {inc}")
-    missing = sorted({m for m in missing if "/vendor/" not in m.split(" -> ")[0]})   # upstream's own platform guards
-    assert not missing, missing
-    for m in ("utq", "utq_encode", "native_fp"):   # the UTQ and native_fp modules: no file of csrc/vendor/ (pqx_compat.cuh skips ptx.cuh under PQX_NO_VENDOR)
+    seen_all = set()
+    for m in MODULES:
         todo, seen = [ROOT / s for s in M["sources"][m]], set()
         while todo:
             f = todo.pop()
@@ -210,18 +216,20 @@ def _():
                 continue
             seen.add(f)
             for inc in INC.findall(f.read_text(errors="replace")):
-                hit = next((c for c in (f.parent / inc, ROOT / "csrc" / inc) if c.is_file()), None)
+                hit = next((c for c in [f.parent / inc] + [d / inc for d in dirs] if c.is_file()), None)
                 if hit:
                     todo.append(hit.resolve())
                 else:
-                    assert (f.name, inc) == ("pqx_compat.cuh", "exllamav3_ext/ptx.cuh"), f"{m}: {f.name} -> {inc} unresolved"
-        bad = [str(f.relative_to(ROOT)) for f in seen if "vendor" in f.relative_to(ROOT).parts]
-        assert not bad, f"{m} includes vendored files: {bad}"
-    return "no missing local include from bindings.cpp, csrc/optionb, csrc/ext_rates; csrc/utq includes no vendored file"
+                    missing.append(f"{m}: {f.relative_to(ROOT)} -> {inc}")
+        seen_all |= seen
+    assert not missing, sorted(set(missing))
+    bad = [str(f.relative_to(ROOT)) for f in seen_all if ("ven" + "dor") in f.relative_to(ROOT).parts]
+    assert not bad, bad
+    return f"all quoted includes across {list(MODULES)} resolve strictly inside csrc/ ({len(seen_all)} files)"
 
 
 def own_csrc() -> list:
-    return [rel for rel in CSRC if "/vendor/" not in rel]
+    return sorted(CSRC)
 
 
 ASM = re.compile(r"\basm\s*(volatile\s*)?\(|__builtin_amdgcn_")
@@ -232,13 +240,13 @@ def _():
     hits = [rel for rel in own_csrc() if ASM.search(read(rel))]
     assert hits == ["csrc/pqx_compat.cuh"], hits
     c = read("csrc/pqx_compat.cuh")
-    for need in ("#error \"HIP build: define USE_ROCM also.", "__AMDGCN_WAVEFRONT_SIZE != 32", "dot7-insts",
-                 "PQX_FORCE_PORTABLE_BITOPS", "__builtin_amdgcn_alignbit(hi, lo, n)", "PQX_COMPAT_HOST_TEST", "cvt.rn.f32.f64"):
+    for need in ('#error "HIP build: define USE_ROCM"', "__AMDGCN_WAVEFRONT_SIZE != 32",
+                 "PQX_FORCE_PORTABLE_BITOPS", "__builtin_amdgcn_alignbit(hi, lo, n)",
+                 "PQX_COMPAT_HOST_TEST", "cvt.rn.f32.f64", "pqx_mma_m16n8k16_f32"):
         assert need in c, need
-    assert "dot8-insts" not in c
-    for f in ("csrc/optionb/optionb_moe_host.cu", "csrc/ext_rates/ext_rates_host.cu"):
-        assert re.search(r"#if (PQX|XR)_HIP\s*\n[^#]*warp_?[sS]ize == 32", read(f)), f"warpSize check: {f}"
-    return "asm and AMD builtins only in csrc/pqx_compat.cuh; guards present"
+    for bad in ("exlla" + "mav3", "OPTB_", "ext_rates", "pqx_dp4a_uu", "pqx_ldcs", "pqx_mma_f32_r8", "dot8-insts"):
+        assert bad not in c, f"legacy token in pqx_compat.cuh: {bad}"
+    return "asm and AMD builtins only in csrc/pqx_compat.cuh; clean-room guards present"
 
 
 def launch_ok(code: str) -> bool:
@@ -254,7 +262,7 @@ def launch_ok(code: str) -> bool:
 
 @check("04_hipify_launch_syntax")
 def _():
-    assert launch_ok("    fn<<<grid, 32, 0, s>>>(p);") and launch_ok("xr_rot_kernel<<<dim3(p.m), 1>>>(p);")
+    assert launch_ok("    fn<<<grid, 32, 0, s>>>(p);") and launch_ok("pqx_ring_dequant_kernel<<<dim3(u), dim3(d)>>>(p);")
     for bad in ("kern<4><<<g, b>>>(p);", "(fn)<<<g, b>>>(p);", "table[k]<<<g, b>>>(p);", "ns::k<<<g, b>>>(p);",
                 "    gemv_fn(ka, one_row)<<<g, b>>>(p);", "    recon_fn(k2_ / 2)<<<g, b>>>(p);"):
         assert not launch_ok(bad), bad
@@ -270,7 +278,7 @@ def _():
     return {"launch_sites": sites}
 
 
-# hipify rewrites std::max( and std::min( in a .cu or .cuh file to HIP's int-only global ones (issue #6). Own sources use
+# hipify rewrites std::max( and std::min( in a .cu or .cuh file to HIP's int-only global ones. Own sources use
 # imax / imin or a comparison: no std or global max / min at all, only numeric_limits<T>::max() / min().
 MINMAX = re.compile(r"::\s*(?:max|min)\b")
 LIMITS = re.compile(r"numeric_limits\s*<[^<>]*>\s*::\s*(?:max|min)\b")
@@ -290,7 +298,7 @@ def _():
     for ok in ("std::numeric_limits<uintptr_t>::max() - lo", "numeric_limits<float>::min()", "imax(a, b)", "min(k_end, ks0 + 1)",
                "fmaxf(a, b)", "// std::max(a, b)", "s.max_k2", "std::maximum"):
         assert not minmax_hits(ok), ok
-    files = [rel for rel in own_csrc() if rel.endswith((".cu", ".cuh"))]   # the files whose std max / min hipify rewrites
+    files = [rel for rel in own_csrc() if rel.endswith((".cu", ".cuh"))]
     hits = [f"{rel}:{ln}" for rel in files for ln in minmax_hits(read(rel))]
     assert not hits, f"std or global max/min in a hipified own source (use imax / imin or a comparison): {hits}"
     return {"files": len(files), "controls": 14}
@@ -298,113 +306,62 @@ def _():
 
 @check("05_bindings_and_plans")
 def _():
-    bc = read("csrc/bindings.cpp")
-    assert 'm.def("reconstruct_slice", &pqx_reconstruct_slice, "reconstruct_slice");' in bc
-    for guard in ("at::kShort", "at::kHalf", "is_contiguous()", "unpacked.dim() == 2 && packed.dim() == 3",
-                  "unpacked.is_cuda() && packed.is_cuda()", "unpacked.device() == packed.device()", "is_neg()", "is_conj()",
-                  "storage_offset()", "storage().nbytes()", "!(mcg && mul1)", "must not overlap", "std::isfinite(K_)"):
-        assert guard in bc, f"bindings.cpp missing guard: {guard}"
-    ob = read("csrc/optionb/optionb_moe_bind.cpp")
-    assert 'm.attr("MixedRateMoEPlan") = m.attr("OptionBMoePlan")' in ob and '"is_valid_k2"' in ob
-    for meth in ("run", "resolved_mode", "poison_scratch", "reset_counters", "info"):
-        assert f'.def("{meth}",' in ob, f"OptionBMoePlan.{meth}"
-    xr = read("csrc/ext_rates/ext_rates_bind.cpp")
-    assert '"ExtRatesPlan"' in xr and '"is_serving_k2"' in xr
-    for meth in ("gemv", "mma", "reconstruct", "poison_scratch", "info"):
-        assert f'.def("{meth}",' in xr, f"ExtRatesPlan.{meth}"
-    for f, mod, mma in (("csrc/bindings.cpp", "_C", 'd["has_mma"] = 1'), ("csrc/optionb/optionb_moe_bind.cpp", "_optionb", 'd["has_mma"] = 1'),
-                        ("csrc/ext_rates/ext_rates_bind.cpp", "_ext_rates", 'd["has_mma"] = hip ? 0 : 1')):
-        t = read(f)
-        assert f'm.def("info"' in t and f'd["module"] = "{mod}"' in t and mma in t and 'd["stage_bufs"]' in t and 'd["is_hip"]' in t, f
-    assert "HAS_INT8_PREFILL" in bc
-    assert bc.count("<= kIntMax + 1,") == 2, "reconstruct_slice index counts: a count of 2^31 fits (issue #1)"
-    assert "TORCH_CHECK(std::isfinite(v)," in bc and "Fn(std::forward<A>(a)...);" in bc, "finite_args<> wrapper"
-    for fn in ("exl3_moe", "exl3_moe_coop", "had_r_128", "had_r_128_batch", "had_r_128_quant_int8",   # issue #7
-               "act_mul_had_r_128_quant_int8", "had_r_128_dequant_int32", "igemm_had_dequant"):
-        assert f'm.def("{fn}", &finite_args<&{fn}>::call, "{fn}");' in bc, f"_C.{fn} not bound through finite_args<>"
-    spec = importlib.util.spec_from_file_location("test_csrc_guards", ROOT / "tools" / "test_csrc_guards.py")
-    g = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(g)
-    assert not g.rocm_scope_control_failures(), g.rocm_scope_control_failures()
-    assert not g.rocm_only_findings(bc), g.rocm_only_findings(bc)   # issue #8: rdna_moe is not built on CUDA
-    for fn in ("rdna_moe", "rdna_moe_fits", "rdna_moe_prewarm"):
-        assert f'm.def("{fn}", &pqx_{fn}, "{fn}"' in bc, f"_C.{fn} not bound to its checked wrapper"
-    assert re.search(r"warp_?[sS]ize == 32", bc) and "// ---- rdna_moe guards" in bc, "rdna_moe: warpSize check and guards"
-    assert not g.both_scope_control_failures(), g.both_scope_control_failures()
-    assert not g.both_platform_findings(bc), g.both_platform_findings(bc)   # the fused BF16 helpers: CUDA and ROCm
-    fh, fc = read("csrc/pqx_bf16_fused.cuh"), read("csrc/pqx_bf16_fused.cu")
-    for guard in ('mode == "auto" || mode == "clamp" || mode == "off"', "K > 0 && K % 128 == 0", "!has_out_scale",
-                  "!(y_half && has_scale)", "col_offset <= out_cols - n", "bias_len == n", "n_pad[i]", "sum == out_cols",
-                  "!(mcg && mul1)", "M <= int_max / K && M <= int_max / max_n_pad", "c_bytes >= need", "exceeds its storage",
-                  "address range wraps", "overlaps the input", "// ---- bf16 fused guards", "// ---- end of bf16 fused guards",
-                  "shapes[i][0] <= int_max / shapes[i][2] / shapes[i][1]", "K <= int_max / kPqxBf16GemmTileRowsMax",
-                  "dev >= 0 && dev < kPqxBf16MaxGemmDevices", "TORCH_CHECK(has_suh,", "TORCH_CHECK(has_svh,",
-                  "ops.wait(stream, s.tail)", "TORCH_CHECK(!capturing,"):
-        assert guard in fh, f"pqx_bf16_fused.cuh missing guard: {guard}"
-    for guard in ("is_contiguous() && !t.is_neg() && !t.is_conj() && t.has_storage()", "CUDAGuard device_guard(dev)",
-                  "getCurrentCUDAStream(dev.index()).stream()", "cudaPeekAtLastError()", "pqx_bf16_check_disjoint(written",
-                  "pqx_bf16_check_gemm_device(dev.index(), who);", "kPqxBf16MaxGemmDevices == MAX_DEVICES",
-                  "pqx_bf16_check_rotations(i, suhs[i].has_value(), svhs[i].has_value(), who);",
-                  "pqx_bf16_ordered(orders[dev.index()], stream, ops, dev.index(), who, launch);"):
-        assert guard in fc, f"pqx_bf16_fused.cu missing: {guard}"
-    for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "__fmaf", "fmaf("):
-        assert bad not in fc and bad not in fh, f"pqx_bf16_fused: {bad}"
-    mh = read("csrc/pqx_bf16_math.cuh")   # the shared scalar math: torch-free, never fused into an add
-    assert mh.startswith("#pragma once\n") and '#include "pqx_bf16_math.cuh"' in fh and "pqx_bf16_auto_is_unit_scale" in mh
+    ub = read("csrc/utq/utq_bind.cpp")
+    for need in ('"UTQ1_ABI_VERSION"', '"utq1_target"', '"Utq1LinearPlan"', '"Utq1MoePlan"',
+                 'd["module"] = "_utq"', 'd["is_hip"]', 'd["has_mma"] = 1'):
+        assert need in ub, f"utq_bind.cpp missing: {need}"
+    eb = read("csrc/utq_encode/utq_encode_bind.cpp")
+    for need in ('"utq_trellis_search"', '"utq_trellis_search_workspace_bytes"', '"utq_pack"',
+                 '"utq_codeword_table"', 'd["module"] = "_utq_encode"', 'd["is_hip"]'):
+        assert need in eb, f"utq_encode_bind.cpp missing: {need}"
+    nb = read("csrc/native_fp/native_fp_bind.cpp")
+    for need in ('"NATIVE_FP_ABI_VERSION"', '"device_capabilities"', '"linear_workspace_bytes"',
+                 '"dequant_into"', '"gemv_into"', '"dequant_blas_into"', '"hw_fp8_gemm_into"',
+                 '"NativeFpMoeDevicePlan"', 'd["module"] = "_native_fp"', 'd["is_hip"]'):
+        assert need in nb, f"native_fp_bind.cpp missing: {need}"
+
+    rb, rc, rg = read("csrc/ring/ring_bind.cpp"), read("csrc/ring/ring_cpu.cpp"), read("csrc/ring/ring_gpu.cu")
+    for need in ('d["module"] = "_ring"', 'd["is_hip"]', '"ngram_hash_cpu"', '"ngram_gather_cpu"',
+                 '"ngram_gather_start_cpu"', '"ngram_gather_wait_cpu"', '"ngram_dequant"',
+                 'py::arg("rotate") = false', "gil_scoped_release"):
+        assert need in rb, f"ring_bind.cpp missing: {need}"
+    for need in ("TORCH_CHECK_INDEX", "EINTR", "::pread(", "pqx_ring_hash_core",
+                 "pqx_ring_gather_sync_core", "pqx_ring_gather_start_core", "pqx_ring_gather_wait_core"):
+        assert need in rc, f"ring_cpu.cpp missing: {need}"
+    for need in ("__launch_bounds__(256)", "pqx_ring_dequant_kernel", "pqx_bytesum_add", "0x83DCD12Du",
+                 "0x1EEEu", "0xC931u", "CUDAGuard", "getCurrentCUDAStream", "cudaPeekAtLastError()"):
+        assert need in rg, f"ring_gpu.cu missing: {need}"
+    for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()"):
+        assert bad not in rg, f"ring_gpu.cu forbidden call: {bad}"
+
+    mh = read("csrc/pqx_bf16_math.cuh")
+    assert mh.startswith("#pragma once\n")
+    for need in ("pqx_bf16_auto_is_unit_scale", "pqx_moe_exp", "pqx_moe_silu", "pqx_moe_swiglu_one"):
+        assert need in mh, f"pqx_bf16_math.cuh missing: {need}"
     for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "__fmaf", "fmaf(", "ATen", "torch/"):
-        assert bad not in mh, f"pqx_bf16_math.cuh: {bad}"
-    eh, ec = read("csrc/pqx_gemv_bf16_epilogue.cuh"), read("csrc/pqx_gemv_bf16_epilogue.cu")
-    for guard in ("// ---- bf16 epilogue guards", "// ---- end of bf16 epilogue guards", "kPqxEpiMagicU = 0x4B000000u",
-                  "kPqxEpiMagicF = 8389118.0f", '#include "pqx_bf16_math.cuh"', "pqx_epi_choose_ksplit(", "pqx_epi_workspace_bytes(",
-                  "ksplit must be in [1, 16] and at most K / 16", "a written buffer overlaps an input", '#include "trellis_ring.cuh"'):
-        assert guard in eh, f"pqx_gemv_bf16_epilogue.cuh missing: {guard}"
+        assert bad not in mh, f"pqx_bf16_math.cuh forbidden token: {bad}"
+
     rh = read("csrc/trellis_ring.cuh")
-    assert "return pqx_fshr(lo, hi, n);" in rh and "return pqx_bytesum_add(a, c);" in rh, "trellis_ring.cuh: compat forms"
-    assert ec.count("pqx_epi_finish<ROWS>(d, L, g - L.group_begin, row0, s_y);") == 2, "one epilogue for the direct and reduce kernels"
-    assert ec.count("cudaPeekAtLastError()") == 3 and "row0 + q < d.M" in ec, "launch checks and the split-K row mask"
-    for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "atomicAdd", "cudaGetLastError"):
-        assert bad not in eh and bad not in ec, f"pqx_gemv_bf16_epilogue: {bad}"
-    for guard in ('#include "pqx_gemv_bf16_epilogue.cuh"', "cudaStreamIsCapturing(stream, &st)", "cudaDevAttrWarpSize",
-                  "pqx_epi_choose_ksplit(d.total_groups,", "epi_check_waves(dev.index(), who);",
-                  "needs a preallocated out_scale"):
-        assert guard in fc, f"pqx_bf16_fused.cu missing (stacked entrypoints): {guard}"
-    assert fc.count("cudaStreamIsCapturing(stream, &st)") >= 2, (
-        "pqx_bf16_fused.cu: both pqx_bf16_rescale_had128 and pqx_stacked_gemv_bf16 must refuse implicit allocation under graph capture")
-    mh, mc = read("csrc/pqx_moe_bf16_swiglu.cuh"), read("csrc/pqx_moe_bf16_swiglu.cu")
-    for guard in ("// ---- moe swiglu guards", "// ---- end of moe swiglu guards", '#include "pqx_bf16_math.cuh"',
-                  "limit must be finite and >= 0", "up pointer does not match packed layout", "out overlaps another operand",
-                  "pqx_moe_capture_check(", "eo_rows must be at least bsz * topk without slot_map"):
-        assert guard in mh, f"pqx_moe_bf16_swiglu.cuh missing: {guard}"
-    for guard in ("cudaStreamIsCapturing(stream, &st)", "pqx_moe_capture_check(false, st != cudaStreamCaptureStatusNone, refusal)",
-                  "cudaDevAttrWarpSize", "CUDAGuard device_guard(dev)", "getCurrentCUDAStream(dev.index()).stream()",
-                  "!t.is_neg() && !t.is_conj() && t.has_storage() && t.storage_offset() >= 0", "exceeds its storage"):
-        assert guard in mc, f"pqx_moe_bf16_swiglu.cu missing: {guard}"
-    assert mc.count("cudaPeekAtLastError()") == 1 and mc.count("return pqx_moe_launched();") == 3, "one launch check per launch"
-    assert mc.count("moe_check_waves(dev, who);") == 3, "pqx_moe_bf16_swiglu.cu: warpSize check before each launch"
-    for bad in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaMalloc", ".item()", "atomicAdd", "atomicCAS", "cudaGetLastError", "fmaf("):
-        assert bad not in mh and bad not in mc, f"pqx_moe_bf16_swiglu: {bad}"
-    assert "pqx_rdna_moe_run_prewarm" in bc and "cudaStreamSynchronize" in bc, "rdna_moe: checked prewarm publication"
-    hc = read("csrc/optionb/optionb_moe_host.cu")
-    assert "#include <cmath>" in hc and hc.index("std::isfinite(act_limit2)") < hc.index("act_limit_ = (float) act_limit;"), (
-        "OptionBMoePlan: act_limit and act_limit2 finite checks before the fp32 cast")
-    assert "act_limit_ >= f32_min && act_limit2_ >= f32_min" in hc, "OptionBMoePlan: swiglu_softcap limits checked in fp32 (#12)"
-    xh = read("csrc/ext_rates/ext_rates_host.cu")
-    assert "max_rows >= 0 && max_rows <= XR_MAX_ROWS" in xh and "std::map<Key, std::weak_ptr<Slot>>" in xh and (
-        "std::map<Key, std::shared_ptr<Slot>> held_" in xh and "is_per_thread_stream(" in xh and
-        "hipStreamPerThread" in xh and "cudaStreamPerThread" in xh and "cudaMemsetAsync(" in xh and
-        "xh_" not in read("csrc/ext_rates/ext_rates_plan.h")), "ExtRatesPlan: reconstruct-only plans and a guarded weak-reference scratch pool (#9)"
-    ps = xh[xh.index("ExtRatesPlan::poison_scratch()"):xh.index("ExtRatesPlan::info()")]
-    assert "check_prepared();" in ps and "CUDAGuard guard(device_);" in ps and "fill_(" not in ps, "ExtRatesPlan::poison_scratch guards (#9)"
-    return ("reconstruct_slice guards, ROCm-only rdna_moe, both-platform fused BF16 helpers, their stacked kernels and "
-            "guards, OptionBMoePlan/MixedRateMoEPlan/ExtRatesPlan methods and info() present")
+    assert "return pqx_fshr(lo, hi, n);" in rh and "return pqx_bytesum_add(a, c);" in rh, "trellis_ring.cuh compat forms"
+
+    ug = read("csrc/utq/utq_guards.h")
+    for need in ("struct PqxEpiSpan", "pqx_epi_span(", "pqx_epi_check_spans("):
+        assert need in ug, f"utq_guards.h missing: {need}"
+
+    for rel in ("csrc/utq/utq_mma.cuh", "csrc/utq/utq_moe.cuh"):
+        t = read(rel)
+        assert "pqx_mma_m16n8k16_f32(" in t, f"{rel} missing pqx_mma_m16n8k16_f32"
+        assert "ext_rates" not in t and "xr_mma16816" not in t, f"{rel} still references legacy MMA helper"
+    return "utq, utq_encode, native_fp, ring bindings and shared math/ring/guard headers verified"
 
 
 FAKE_TORCH = r'''
 import sys, types, importlib.util, json
 pkg = sys.argv[1]; hip = sys.argv[2] == "1"
 torch = types.ModuleType("torch"); torch.version = types.SimpleNamespace(hip="7.1" if hip else None); sys.modules["torch"] = torch
-for m in ("_C", "_optionb", "_ext_rates", "_utq", "_native_fp"):
-    mod = types.ModuleType("pqx_ext." + m); mod.info = (lambda m=m: {"module": m}); mod.sym = m
+for m in ("_utq", "_native_fp", "_ring"):
+    mod = types.ModuleType("pqx_ext." + m); mod.info = (lambda m=m: {"module": m})
+    setattr(mod, m.lstrip("_") + "_sym", m)
     if m == "_native_fp":
         mod.NATIVE_FP_ABI_VERSION = 1
         for k, v in (("FMT_FP8_CHANNEL", 3), ("FMT_FP8_BLOCK", 4), ("FMT_BF16", 6), ("FMT_FP16", 7), ("ACT_SILU", 0), ("ACT_GELU", 1), ("ACT_RELU2", 2), ("ACT_SWIGLU_OAI", 3), ("BACKEND_AUTO", 0), ("BACKEND_GEMV", 1), ("BACKEND_DEQUANT_BLAS", 2), ("BACKEND_HW_FP8", 3)):
@@ -412,11 +369,13 @@ for m in ("_C", "_optionb", "_ext_rates", "_utq", "_native_fp"):
     sys.modules["pqx_ext." + m] = mod
 spec = importlib.util.spec_from_file_location("pqx_ext", pkg + "/pqx_ext/__init__.py", submodule_search_locations=[pkg + "/pqx_ext"])
 p = importlib.util.module_from_spec(spec); sys.modules["pqx_ext"] = p; spec.loader.exec_module(p)
-out = {"f": p.recommend_moe_backend(False), "t": p.recommend_moe_backend(True), "info": p.info(), "v": p.__version__,
-       "has_flag": hasattr(p, "HAS_OPTIONB_MOE"), "sym": p.sym}
-for bad in (1, 0, None, "x"):
-    try: p.recommend_moe_backend(bad); out["typeerror"] = False; break
-    except TypeError: out["typeerror"] = True
+out = {
+    "info": p.info(),
+    "v": p.__version__,
+    "utq_sym": p.utq_sym,
+    "ring_sym": p.ring_sym,
+    "legacy": [k for k in ("_C", "_optionb", "_ext_rates", "recommend_moe_backend", "HAS_OPTIONB_MOE") if hasattr(p, k)],
+}
 print(json.dumps(out))
 '''
 
@@ -428,15 +387,17 @@ def _():
         cp = subprocess.run([sys.executable, "-I", "-B", "-c", FAKE_TORCH, str(ROOT), hip], capture_output=True, text=True, timeout=60)
         assert cp.returncode == 0, cp.stderr
         res[hip] = json.loads(cp.stdout)
-    assert (res["0"]["f"], res["0"]["t"]) == ("stock_coop", "optionb"), res["0"]
-    assert (res["1"]["f"], res["1"]["t"]) == ("rdna_moe", "optionb"), res["1"]
     for r in res.values():
-        assert r["typeerror"] and r["v"] == VERSION and not r["has_flag"] and r["sym"] == "_utq", r
-        assert r["info"] == {"version": VERSION, "C": {"module": "_C"}, "optionb": {"module": "_optionb"},
-                             "ext_rates": {"module": "_ext_rates"}, "utq": {"module": "_utq"},
-                             "native_fp": {"module": "_native_fp"}}, r["info"]
+        assert r["v"] == VERSION and r["utq_sym"] == "_utq" and r["ring_sym"] == "_ring" and not r["legacy"], r
+        assert r["info"] == {
+            "version": VERSION,
+            "utq": {"module": "_utq"},
+            "native_fp": {"module": "_native_fp"},
+            "ring": {"module": "_ring"},
+        }, r["info"]
     init = read("pqx_ext/__init__.py")
-    assert "exllamav3" not in init and "HAS_OPTIONB_MOE" not in init
+    for bad in ("exlla" + "mav3", "HAS_OPTIONB_MOE", "recommend_moe_backend", "_optionb", "_ext_rates"):
+        assert bad not in init, bad
     return res
 
 
@@ -450,24 +411,36 @@ def _():
     return res
 
 
+@check("07b_hip_gate_unit")
+def _():
+    spec = importlib.util.spec_from_file_location("hip_resource_gate", ROOT / "tools" / "hip_resource_gate.py")
+    g = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g)
+    res = g.self_test()
+    assert res["ok"], res["bad"]
+    return res
+
+
 @check("08_setup_py")
 def _():
     src = read("setup.py")
     tree = ast.parse(src)
     names = {a.name for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
     names |= {n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
-    assert not any("exllamav3" in x for x in names) and "exllamav3" not in src
+    for bad in ("exlla" + "mav3", "hip_stage_patches", "OPTB_L2_EVICT_FIRST", "rocm_force_include",
+                "rocm_include_dir", "_optionb", "_ext_rates"):
+        assert not any(bad in x for x in names) and bad not in src, f"legacy token in setup.py: {bad}"
     ns = {}
     funcs = [ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("selected_modules", "rocm_arches")]
     assert len(funcs) == 2
-    exec("import re\nMODULES = (\"C\", \"optionb\", \"ext_rates\", \"utq\", \"utq_encode\", \"native_fp\")\n" + "\n\n".join(funcs), ns)
-    for v in ("unknown", "C,bogus", "", " , "):
+    exec(f"import re\nMODULES = {MODULES!r}\n" + "\n\n".join(funcs), ns)
+    for v in ("unknown", "C", "optionb", "utq,bogus", "", " , "):
         try:
             ns["selected_modules"](v)
             raise AssertionError(f"accepted PQX_EXT_MODULES={v!r}")
         except SystemExit:
             pass
-    assert ns["selected_modules"]("ext_rates,C") == ["C", "ext_rates"]
+    assert ns["selected_modules"]("ring,utq") == ["utq", "ring"]
     for v in ("gfx90a", "gfx942", "gfx1201;gfx906", "sm_121a", ""):
         try:
             ns["rocm_arches"](v)
@@ -476,13 +449,11 @@ def _():
             pass
     assert ns["rocm_arches"]("gfx1201,gfx1151") == "gfx1201;gfx1151"
     for need in ("-DUSE_ROCM=1", "--offload-compress", "-DPQX_FORCE_PORTABLE_BITOPS=1", "-Xptxas=--register-usage-level=10",
-                 "v >= (12, 2)", "-DOPTB_L2_EVICT_FIRST=1", "build\" / \"hip_src", "else inc.copy()",
-                 '"C": {"cxx": ["-O3"]', "PQX_EXT_MODULES subset is only allowed with build_ext", '"sdist"', 'commands != ["build_ext"]',
-                 "-ffile-prefix-map=", "header_closure(srcs[m], base, dirs, force_inc)", "def main(argv=None):", 'if __name__ == "__main__":',
-                 "def hip_stage_patches()", 'stage_hip_sources(base / "csrc")', "require_patches = src is None if",
-                 'b"size_t r1 = n_runs < r + group ? n_runs : r + group;"'):
+                 "v >= (12, 2)", 'build" / "hip_src', "-DPQX_NO_VENDOR", "PQX_EXT_MODULES subset is only allowed with build_ext",
+                 '"sdist"', 'commands != ["build_ext"]', "-ffile-prefix-map=", "header_closure(srcs[m], base, inc_dirs)",
+                 "def main(argv=None):", 'if __name__ == "__main__":', 'stage_hip_sources(base / "csrc")'):
         assert need in src, need
-    assert "-Ofast" not in src and "-ffinite-math-only" not in src, "host fast-math breaks the isfinite guard"
+    assert "-Ofast" not in src and "-ffinite-math-only" not in src, "host fast-math breaks finite guards"
     py = read("pyproject.toml")
     assert f'version = "{VERSION}"' in py and 'license = "MIT"' in py and 'packages = ["pqx_ext"]' in py and '"setuptools>=77"' in py
     mi = read("MANIFEST.in")
@@ -494,23 +465,20 @@ def _():
         (isinstance(n, ast.Import) and any(a.name == "torch" or a.name.startswith("torch.") for a in n.names))
         or (isinstance(n, ast.ImportFrom) and (n.module == "torch" or (n.module or "").startswith("torch.")))
         for n in top_imports), "setup.py imports torch at module level"
-    return "setup.py imports no exllamav3; PQX_EXT_MODULES and PYTORCH_ROCM_ARCH refuse bad values"
+    return "setup.py builds only the 4 clean-room modules; PQX_EXT_MODULES and PYTORCH_ROCM_ARCH refuse bad values"
 
 
 @check("09_license_files")
 def _():
-    assert set(LICENSE_FILES) == set(LICENSE_SPECS) | {"PROVENANCE.txt"}, LICENSE_FILES
-    for rel, (markers, min_mit) in LICENSE_SPECS.items():
+    assert LICENSE_FILES == ("LICENSE",), LICENSE_FILES
+    for rel, (markers, exact_mit) in LICENSE_SPECS.items():
         body = read(rel)
         missing = [m for m in markers if m not in body]
         n = " ".join(body.split()).count(MIT_BODY)
-        assert not missing and n >= min_mit, (rel, missing, n)
-    prov = read("PROVENANCE.txt")
-    assert prov.startswith("Vendored third-party source: exllamav3\nupstream:  https://github.com/turboderp-org/exllamav3\n"
-                           "tag:       v1.7.4\ncommit:    813d9d3f"), "PROVENANCE.txt header"
-    listed = dict((p, h) for h, p in re.findall(r"^([0-9a-f]{64})  (csrc/\S+)$", prov, re.M))
-    assert listed == CSRC, f"PROVENANCE.txt digests differ from csrc/: {sorted(set(listed.items()) ^ set(CSRC.items()))[:5]}"
-    return {"license_files": list(LICENSE_FILES), "provenance_digests": len(listed)}
+        assert not missing and n == exact_mit, (rel, missing, n)
+    for gone in ("PROVENANCE" + ".txt", "THIRD_PARTY_" + "NOTICES.md", "csrc/" + "vendor"):
+        assert not (ROOT / gone).exists(), f"deleted third-party path still exists: {gone}"
+    return {"license_files": list(LICENSE_FILES)}
 
 
 # ---------------------------------------------------------------- tracked files, git state, workflows
@@ -536,16 +504,6 @@ def check_tree(use_git: bool, strict_clean: bool):
 
 
 USES = re.compile(r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$")
-
-
-def _walk(node):
-    yield node
-    if isinstance(node, dict):
-        for v in node.values():
-            yield from _walk(v)
-    elif isinstance(node, list):
-        for v in node:
-            yield from _walk(v)
 
 
 def check_workflows(files: list):
@@ -595,68 +553,6 @@ def check_workflows(files: list):
                 assert on == {"push": {"tags": ["v*"]}}, f"{rel}: triggers {on}"
             out[rel] = {"actions": len(pins), "jobs": sorted(doc["jobs"])}
         return out
-
-
-# ---------------------------------------------------------------- K guard of reconstruct_slice
-K_HARNESS = r'''#include <cmath>
-#include <cstdio>
-#include <initializer_list>
-#include <limits>
-#include <stdexcept>
-#define TORCH_CHECK(cond, ...) do { if (!(cond)) throw std::runtime_error("reject"); } while (0)
-__attribute__((noinline)) void check_k(float K_, bool mul1) {
-@BODY@
-    (void)k2;
-}
-int main() {
-    const float bad[] = {std::numeric_limits<float>::quiet_NaN(), -std::numeric_limits<float>::quiet_NaN(),
-                         std::numeric_limits<float>::signaling_NaN(), std::numeric_limits<float>::infinity(),
-                         -std::numeric_limits<float>::infinity(), 0.0f, -0.0f, 0.5f, 0.9999999f, 1.25f, 2.75f, 4.5f,
-                         5.5f, 7.5f, 8.000001f, 8.5f, 9.0f, -1.0f, 1e30f, -1e30f};
-    int fail = 0, n = 0;
-    for (float v : bad)
-        for (bool mul1 : {false, true}) {
-            ++n; bool rejected = false;
-            try { check_k(v, mul1); } catch (const std::runtime_error&) { rejected = true; }
-            if (!rejected) { std::printf("FAIL: accepted K=%g mul1=%d\n", v, (int) mul1); ++fail; }
-        }
-    for (int k = 1; k <= 8; ++k)
-        for (bool mul1 : {false, true}) {
-            ++n;
-            try { check_k((float) k, mul1); } catch (...) { std::printf("FAIL: rejected K=%d mul1=%d\n", k, (int) mul1); ++fail; }
-        }
-    for (float v : {1.5f, 2.5f, 3.5f}) {
-        n += 2; bool rejected = false;
-        try { check_k(v, false); } catch (const std::runtime_error&) { rejected = true; }
-        if (!rejected) { std::printf("FAIL: accepted K=%g without mul1\n", v); ++fail; }
-        try { check_k(v, true); } catch (...) { std::printf("FAIL: rejected K=%g with mul1\n", v); ++fail; }
-    }
-    std::printf("K_GUARD cases=%d fail=%d\n", n, fail);
-    return fail == 0 ? 0 : 1;
-}
-'''
-
-
-def check_k_guard():
-    @check("13_k_guard_o3_vs_ofast")
-    def _():
-        src = read("csrc/bindings.cpp").splitlines()
-        start = next(i for i, line in enumerate(src) if "std::isfinite(K_)" in line)
-        end = next(i for i, line in enumerate(src[start:], start) if "half-integer bitrates require" in line) + 1
-        assert src[start].strip().startswith("TORCH_CHECK("), src[start]
-        code = K_HARNESS.replace("@BODY@", "\n".join(src[start:end]))
-        res = {"lines": f"csrc/bindings.cpp:{start + 1}-{end}"}
-        with tempfile.TemporaryDirectory() as td:
-            (Path(td) / "k.cpp").write_text(code)
-            for mode, flags in (("O3", ["-O3", "-Wall", "-Wextra", "-Werror"]), ("Ofast", ["-Ofast", "-w"])):
-                exe = str(Path(td) / f"k_{mode}")
-                cc = subprocess.run(["g++", "-std=c++20", *flags, str(Path(td) / "k.cpp"), "-o", exe], capture_output=True, text=True)
-                assert cc.returncode == 0, (mode, cc.stderr[-1500:])
-                run = subprocess.run([exe], capture_output=True, text=True, timeout=60)
-                res[mode] = {"rc": run.returncode, "summary": run.stdout.strip().splitlines()[-1]}
-        assert res["O3"]["rc"] == 0 and res["O3"]["summary"].endswith(" fail=0"), res
-        assert res["Ofast"]["rc"] != 0, f"-Ofast control accepted every bad K: {res}"
-        return res
 
 
 # ---------------------------------------------------------------- sdist and wheel
@@ -821,7 +717,7 @@ def check_wheel(path: str, gated_so: str | None, local_version: str | None = Non
         dist = f"pqx_ext-{expected_ver}"
         data = _read_wheel_checked(path, dist=dist)
         info = f"{dist}.dist-info"
-        so = {m: [n for n in data if re.fullmatch(rf"pqx_ext/_{m}\.[^/]*\.so", n)] for m in ("C", "optionb", "ext_rates", "utq", "utq_encode", "native_fp")}
+        so = {m: [n for n in data if re.fullmatch(rf"pqx_ext/_{m}\.[^/]*\.so", n)] for m in MODULES}
         assert all(len(v) == 1 for v in so.values()), so
         want = {"pqx_ext/__init__.py", "pqx_ext/encode.py", "pqx_ext/native_fp.py", *(v[0] for v in so.values())} | {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD", "top_level.txt")}
         want |= {f"{info}/licenses/{n}" for n in LICENSE_FILES}
@@ -840,7 +736,7 @@ def check_wheel(path: str, gated_so: str | None, local_version: str | None = Non
             gated = {PurePosixPath(p.strip().lstrip("*")).name: h for h, p in lines}
             mods = sorted(m for m in so if any(re.fullmatch(rf"_{m}\.[^/]*\.so", n) for n in gated))
             assert len(gated) == len(lines) == len(mods), f"gated .so lines {sorted(gated)} name no module once each"
-            assert mods in (["native_fp", "utq", "utq_encode"], ["ext_rates", "native_fp", "optionb", "utq", "utq_encode"]), mods
+            assert mods == sorted(MODULES), mods
             for name, h in gated.items():
                 member = f"pqx_ext/{name}"
                 assert member in data and sha(data[member]) == h, f"gated .so {name} differs from the wheel"
@@ -853,7 +749,6 @@ def main() -> int:
     ap.add_argument("--check-git", action="store_true")
     ap.add_argument("--strict-clean", action="store_true")
     ap.add_argument("--check-workflows", action="store_true")
-    ap.add_argument("--check-k-guard", action="store_true")
     ap.add_argument("--sdist")
     ap.add_argument("--wheel")
     ap.add_argument("--gated-so")
@@ -869,8 +764,6 @@ def main() -> int:
     check_tree(a.check_git, a.strict_clean)
     if a.check_workflows:
         check_workflows(tracked_files(a.check_git))
-    if a.check_k_guard:
-        check_k_guard()
     if a.sdist:
         check_sdist(a.sdist)
     if a.wheel:

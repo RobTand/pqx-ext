@@ -86,11 +86,7 @@ jobs:
             tools/test_pqx_compat_ref.cpp -o "$RUNNER_TEMP/test_pqx_compat_ref"
           "$RUNNER_TEMP/test_pqx_compat_ref"
 
-      # Slices of csrc/ (hipify max/min, reconstruct_slice index limits, finite scalars, rdna_moe, the fused BF16 helpers)
-      # at -O3, with the -Ofast and FTZ controls.
+      # Clean-room host tests of csrc/ (utq guards/ring/WMMA layout, native_fp guards, pqx_bf16_math with FTZ/DAZ
+      # off and on, and clean-room csrc/ring CPU hashing and pread gather).
       - name: Host tests of the csrc guards
         run: python -I -B tools/test_csrc_guards.py
-
-      # -O3 must refuse every non-finite or unsupported K; the -Ofast control must not, which is why setup.py omits it.
-      - name: reconstruct_slice K guard at -O3 and the -Ofast control
-        run: python -I -B tools/audit_repo.py --check-k-guard

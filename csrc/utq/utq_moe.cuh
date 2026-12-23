@@ -9,7 +9,7 @@
 //                    active slots (valid local id, nonzero weight) in slot order, prefix-sums off[], and scatters its
 //                    assigned experts into sorted[] without atomics. Skipped on M==1 decode (direct_m1: chunk c = slot c).
 //   utq_moe_gu      one block: one 128-column group of I, up to 4 sorted slots of one expert; gate and up per role
-//                    codec, then the activation in FP32: silu with the pre-SiLU clamp (csrc/pqx_moe_bf16_swiglu.cuh),
+//                    codec, then the activation in FP32: silu with the pre-SiLU clamp (csrc/pqx_bf16_math.cuh),
 //                    gelu_tanh, or relu2_no_mul. act [S, Ia] FP32 (zeros from I to Ia).
 //   utq_moe_down    the same over H, input act: y [S, H] FP32 per slot, unreduced.
 //   utq_moe_reduce  out[t] = cast(sum over slots k in order of w_k * y_k) in FP32; inactive slots add nothing.
@@ -21,7 +21,7 @@
 // of the group, columns c = l & 7 and c + 8 of each.
 
 #include "utq/utq_mma.cuh"
-#include "pqx_moe_bf16_swiglu.cuh"
+#include "pqx_bf16_math.cuh"
 
 constexpr int kUtqMoeRows = 4;
 constexpr int kUtqMoeCols = 128;
@@ -66,8 +66,7 @@ __device__ __forceinline__ float utq_mul1_w(uint32_t s)
     return static_cast<float>(1774 * static_cast<int>(pqx_bytesum_add(utq_hash(s), 0u)) - 905216) * 0x1p-18f;
 }
 
-// Normalized 128-point Hadamard (Sylvester order) across the warp: lane l holds elements 4l .. 4l + 3; the order and
-// scale of the extended-rate rotation (csrc/ext_rates/ext_rates_dev.cuh xr_had128)
+// Normalized 128-point Hadamard (Sylvester order) across the warp: lane l holds elements 4l .. 4l + 3.
 __device__ __forceinline__ void utq_had128(float (&v)[4], int lane)
 {
     const float s0 = v[0] + v[1], d0 = v[0] - v[1], s1 = v[2] + v[3], d1 = v[2] - v[3];
@@ -935,8 +934,8 @@ __device__ __forceinline__ void utq_moe_mma2(const __half (&a)[kUtqMoeMmaRows][k
         const uint32_t* a_lo = reinterpret_cast<const uint32_t*>(&a[16 * m + g][16 * ks + 2 * t]);
         const uint32_t* a_hi = reinterpret_cast<const uint32_t*>(&a[16 * m + g + 8][16 * ks + 2 * t]);
         const uint32_t a0 = a_lo[0], a1 = a_hi[0], a2 = a_lo[4], a3 = a_hi[4];
-        ext_rates::xr_mma16816(a0, a1, a2, a3, b[0], b[1], acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
-        ext_rates::xr_mma16816(a0, a1, a2, a3, b[2], b[3], acc[m][4], acc[m][5], acc[m][6], acc[m][7]);
+        pqx_mma_m16n8k16_f32(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a0, a1, a2, a3, b[0], b[1]);
+        pqx_mma_m16n8k16_f32(acc[m][4], acc[m][5], acc[m][6], acc[m][7], a0, a1, a2, a3, b[2], b[3]);
     }
 #endif
 }

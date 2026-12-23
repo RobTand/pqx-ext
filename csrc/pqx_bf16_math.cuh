@@ -1,10 +1,10 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// The torch-free scalar math of the fused BF16 decode kernels (csrc/pqx_bf16_fused.cu, csrc/pqx_gemv_bf16_epilogue.cu):
-// fp32 operations that give the IEEE-754 result on every denormal mode, the bf16 / fp16 conversions, and the "auto"
-// scale of one row. csrc/pqx_bf16_fused.cuh states the contract. Device code, and host code with -DPQX_BF16_HOST_TEST
-// -DPQX_COMPAT_HOST_TEST (tools/test_csrc_guards.py); a host-only translation unit that includes it gets nothing.
+// Torch-free IEEE-754 scalar math helpers used by the UTQ and MoE kernels: denormal-mode-independent FP32 arithmetic,
+// BF16/FP16 round-to-nearest-even conversions, bounded scalar exp/SiLU/SwiGLU, and per-row scaling primitives.
+// Device code, and host code with -DPQX_BF16_HOST_TEST -DPQX_COMPAT_HOST_TEST (tools/test_csrc_guards.py); a host-only
+// translation unit that includes it gets nothing.
 
 #include <cstdint>
 
@@ -365,5 +365,76 @@ PQX_BF16_FN uint16_t pqx_bf16_unscale_one(float y, bool scaled, float first, flo
                            : y;
     const uint16_t out = pqx_f32_to_bf16(v);
     return biased ? pqx_f32_to_bf16(pqx_bf16_fadd(pqx_bf16_to_f32(out), pqx_bf16_to_f32(bias))) : out;
+}
+
+// ---- Scalar FP32 exp / SiLU / SwiGLU helpers (used by csrc/utq/utq_moe.cuh)
+PQX_BF16_FN float pqx_moe_fsub_hw(float a, float b)
+{
+#if PQX_BF16_PTX
+    return __fsub_rn(a, b);
+#else
+    return a - b;
+#endif
+}
+
+// clamp(v, max=hi) that preserves a NaN v (unlike fminf, which returns hi for a NaN v)
+PQX_BF16_FN float pqx_moe_fclamp_max_nan(float v, float hi)
+{
+    const uint32_t u = pqx_bf16_fbits(v);
+    return !pqx_bf16_fnan(u) && pqx_bf16_flt(pqx_bf16_fbits(hi), u) ? hi : v;
+}
+
+// exp(t) for t >= -24 ln 2: Cody-Waite reduction t = n ln2 + r, |r| <= ln2 / 2, Taylor degree 7
+// of exp(r) in Horner form, then the exact product by 2^n in two halves. Every operand and result is a normal number
+// (t >= -16.64 gives exp(t) >= 2^-24), so a flushing build gives the IEEE bits.
+constexpr uint32_t kPqxMoeExpMaxBits = 0x42B17217u;          // largest fp32 t whose exp(t) rounds below FLT_MAX: 88.72283
+constexpr uint32_t kPqxMoeSigOneBits = 0x41851592u;          // first fp32 >= 24 ln 2 = 16.6355323: fp32(1 + exp(-g)) == 1
+constexpr float kPqxMoeLog2e = 1.44269502162933349609375f;   // 0x3FB8AA3B
+constexpr float kPqxMoeLn2Hi = 0.693359375f;                 // 355 / 512: n * kPqxMoeLn2Hi is exact for |n| <= 2^15
+constexpr float kPqxMoeLn2Lo = -2.12194440e-4f;              // fp32(ln 2 - kPqxMoeLn2Hi)
+constexpr float kPqxMoeShifter = 12582912.0f;                // 1.5 * 2^23: x + shifter rounds x to an integer
+constexpr uint32_t kPqxMoeQNaN = 0x7FC00000u;
+
+PQX_BF16_FN float pqx_moe_exp(float t)   // t >= -24 ln 2, not NaN
+{
+    if (pqx_bf16_flt(kPqxMoeExpMaxBits, pqx_bf16_fbits(t)))
+        return pqx_bf16_ffrom(0x7F800000u);
+    const float kf = pqx_bf16_fadd_hw(pqx_bf16_fmul_hw(t, kPqxMoeLog2e), kPqxMoeShifter);
+    const int32_t n = static_cast<int32_t>(pqx_bf16_fbits(kf)) - static_cast<int32_t>(pqx_bf16_fbits(kPqxMoeShifter));
+    const float nf = pqx_moe_fsub_hw(kf, kPqxMoeShifter);
+    const float r = pqx_moe_fsub_hw(pqx_moe_fsub_hw(t, pqx_bf16_fmul_hw(nf, kPqxMoeLn2Hi)), pqx_bf16_fmul_hw(nf, kPqxMoeLn2Lo));
+    float p = 1.98412701e-4f;                                     // 1 / 7!
+    p = pqx_bf16_fadd_hw(pqx_bf16_fmul_hw(p, r), 1.38888892e-3f); // 1 / 6!
+    p = pqx_bf16_fadd_hw(pqx_bf16_fmul_hw(p, r), 8.33333377e-3f); // 1 / 5!
+    p = pqx_bf16_fadd_hw(pqx_bf16_fmul_hw(p, r), 4.16666679e-2f); // 1 / 4!
+    p = pqx_bf16_fadd_hw(pqx_bf16_fmul_hw(p, r), 1.66666672e-1f); // 1 / 3!
+    p = pqx_bf16_fadd_hw(pqx_bf16_fmul_hw(p, r), 0.5f);
+    p = pqx_bf16_fadd_hw(pqx_bf16_fmul_hw(p, r), 1.0f);
+    p = pqx_bf16_fadd_hw(pqx_bf16_fmul_hw(p, r), 1.0f);
+    const int32_t n1 = n >> 1, n2 = n - n1;                       // n in [-24, 128]: both halves in [-12, 64]
+    return pqx_bf16_fmul_hw(pqx_bf16_fmul_hw(p, pqx_bf16_ffrom(static_cast<uint32_t>(n1 + 127) << 23)),
+                            pqx_bf16_ffrom(static_cast<uint32_t>(n2 + 127) << 23));
+}
+
+// silu(g) = g / (1 + exp(-g)) as torch writes it; g not NaN. g >= 24 ln 2 gives g (fp32(1 + exp(-g)) == 1);
+// g = -Inf gives -Inf / Inf = NaN as torch does; exp(-g) = Inf (g < -88.72) gives -0.
+PQX_BF16_FN float pqx_moe_silu(float g)
+{
+    if (!pqx_bf16_flt(pqx_bf16_fbits(g), kPqxMoeSigOneBits))
+        return g;
+    return pqx_bf16_fdiv(g, pqx_bf16_fadd_hw(1.0f, pqx_moe_exp(-g)));
+}
+
+// One element of SwiGLU: w * (silu(g') * u'), limit finite and >= 0 (0: no clamp), a NaN result made canonical
+PQX_BF16_FN float pqx_moe_swiglu_one(float g, float u, float limit, float w)
+{
+    if (!pqx_bf16_fzero(pqx_bf16_fbits(limit)))
+    {
+        g = pqx_moe_fclamp_max_nan(g, limit);
+        u = pqx_fclamp_nan(u, -limit, limit);
+    }
+    const float s = pqx_bf16_fnan(pqx_bf16_fbits(g)) ? g : pqx_moe_silu(g);
+    const float v = pqx_bf16_fmul(w, pqx_bf16_fmul(s, u));
+    return pqx_bf16_fnan(pqx_bf16_fbits(v)) ? pqx_bf16_ffrom(kPqxMoeQNaN) : v;
 }
 #endif

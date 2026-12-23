@@ -1,5 +1,5 @@
 graft csrc
-include LICENSE THIRD_PARTY_NOTICES.md PROVENANCE.txt manifest.json
+include LICENSE README.md manifest.json
 prune scripts
 prune tests
 prune runs

@@ -429,8 +429,8 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
         const uint32_t* a_lo = reinterpret_cast<const uint32_t*>(&abuf[16 * m + g][16 * ks + 2 * t]);
         const uint32_t* a_hi = reinterpret_cast<const uint32_t*>(&abuf[16 * m + g + 8][16 * ks + 2 * t]);
         const uint32_t a0 = a_lo[0], a1 = a_hi[0], a2 = a_lo[4], a3 = a_hi[4];
-        ext_rates::xr_mma16816(a0, a1, a2, a3, b[0], b[1], acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
-        ext_rates::xr_mma16816(a0, a1, a2, a3, b[2], b[3], acc[m][4], acc[m][5], acc[m][6], acc[m][7]);
+        pqx_mma_m16n8k16_f32(acc[m][0], acc[m][1], acc[m][2], acc[m][3], a0, a1, a2, a3, b[0], b[1]);
+        pqx_mma_m16n8k16_f32(acc[m][4], acc[m][5], acc[m][6], acc[m][7], a0, a1, a2, a3, b[2], b[3]);
     }
 #endif
 }

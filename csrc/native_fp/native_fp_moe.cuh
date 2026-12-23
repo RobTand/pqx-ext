@@ -87,7 +87,7 @@ __device__ __forceinline__ float nfp_apply_act(float g, float u, int act_kind, f
         }
         return (cg / (1.0f + expf(-1.702f * cg))) * (cu + 1.0f);
     }
-    // Default: kNfpActSilu (upper-only gate clamp + symmetric up clamp when limit > 0, matching pqx_moe_swiglu_clamp)
+    // Default: kNfpActSilu (upper-only gate clamp + symmetric up clamp when limit > 0, matching pqx_moe_swiglu_one)
     if (limit > 0.0f) {
         if (!isnan(g) && g > limit) g = limit;
         if (!isnan(u) && u > limit) u = limit;

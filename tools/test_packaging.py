@@ -122,13 +122,17 @@ def commands_are_parsed_with_their_options():
 
 @test
 def module_subset_only_with_build_ext():
-    with env(PQX_EXT_MODULES="C"), fake_torch(hip=False):
+    with env(PQX_EXT_MODULES="utq"), fake_torch(hip=False):
         for argv in ("sdist", "egg_info", "build_py", "bdist_wheel", "build_ext bdist_wheel", "sdist -d build_ext",
                      "--version", "install"):
             assert refused(S.main, argv.split(), need="subset is only allowed with build_ext"), argv
         # build_ext passes the subset rule and stops at the missing toolkit instead
         assert refused(S.main, ["build_ext"], need="CUDA_HOME")
-    with env(PQX_EXT_MODULES="C,bogus"):
+    with env(PQX_EXT_MODULES="ring"), fake_torch(hip=False):
+        assert refused(S.main, ["build_ext"], need="CUDA_HOME")
+    with env(PQX_EXT_MODULES="utq,bogus"):
+        assert refused(S.main, ["build_ext"], need="PQX_EXT_MODULES")
+    with env(PQX_EXT_MODULES="C"):
         assert refused(S.main, ["build_ext"], need="PQX_EXT_MODULES")
 
 
@@ -148,10 +152,9 @@ def sdist_egg_info_and_version_never_import_torch():
             cp = subprocess.run([sys.executable, "-I", "-B", "-c", HOSTILE, *argv], cwd=tree, capture_output=True,
                                 text=True, env={k: v for k, v in os.environ.items() if k not in ("CUDA_HOME", "ROCM_HOME")})
             assert cp.returncode == 0, (argv, cp.stderr[-1500:])
-        (rel,) = S.hip_stage_patches()   # the sdist ships the vendored source unchanged; only ROCm staging rewrites it
         with tarfile.open(out / "pqx_ext-0.3.0.tar.gz") as tf:
             names = [m.name.split("/", 1)[1] for m in tf.getmembers() if m.isfile()]
-            assert tf.extractfile(f"pqx_ext-0.3.0/csrc/{rel.as_posix()}").read() == (ROOT / "csrc" / rel).read_bytes()
+            assert tf.extractfile("pqx_ext-0.3.0/csrc/ring/ring_gpu.cu").read() == (ROOT / "csrc/ring/ring_gpu.cu").read_bytes()
         csrc = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "csrc").rglob("*") if p.is_file())
         assert sorted(n for n in names if n.startswith("csrc/")) == csrc, "sdist csrc/ differs from the tree"
         assert {"setup.py", "manifest.json", "pqx_ext/__init__.py", "LICENSE"} <= set(names)
@@ -162,7 +165,7 @@ def sdist_egg_info_and_version_never_import_torch():
 @test
 def hip_names_match_hipify():
     cases = {"a/b.cu": "a/b.hip", "a/x.cuh": "a/x_hip.cuh", "cuda_drv.cpp": "hip_drv.cpp", "cuda/x.h": "hip/x.h",
-             "bindings.cpp": "bindings_hip.cpp", "q/exl3_CUDA.cu": "q/exl3_HIP.hip"}
+             "ring_bind.cpp": "ring_bind_hip.cpp", "q/utq_CUDA.cu": "q/utq_HIP.hip"}
     got = {k: S.hip_name(Path(k)).as_posix() for k in cases}
     assert got == cases, got
 
@@ -195,64 +198,6 @@ def stage_hip_sources_tracks_changes():
             "a/foo.cuh", "a/foo_bar.cuh", "a/foo_bar_hip.cuh", "b.cu", "b.hip"]
 
 
-NGRAM_OLD, NGRAM_NEW = b"size_t r1 = std::min(n_runs, r + group);", b"size_t r1 = n_runs < r + group ? n_runs : r + group;"
-
-
-@test
-def rocm_staging_rewrites_ngram_build_tasks():
-    (rel, pair), = S.hip_stage_patches().items()
-    assert pair == (NGRAM_OLD, NGRAM_NEW) and f"csrc/{rel.as_posix()}" in S.M["sources"]["rocm"], (rel, pair)
-    orig = (ROOT / "csrc" / rel).read_bytes()
-    want = orig.replace(NGRAM_OLD, NGRAM_NEW)
-    assert orig.count(NGRAM_OLD) == 1 and want.splitlines()[1043].strip() == NGRAM_NEW, "ngram.cu:1044 is not the rewrite"
-    assert len(want.splitlines()) == len(orig.splitlines())
-    with tempfile.TemporaryDirectory() as td:
-        tree = copy_tree(Path(td) / "t")
-        T, staged = load_setup(tree), tree / "build/hip_src/csrc"
-        other = next(Path(s).relative_to("csrc") for s in T.M["sources"]["rocm"] if Path(s).relative_to("csrc") != rel)
-        with env(ROCM_HOME=td), fake_torch(hip=True):
-            T.extensions(list(T.MODULES))
-        assert (staged / rel).read_bytes() == want and (tree / "csrc" / rel).read_bytes() == orig
-
-        def older_staging():   # staged without the rewrite, with the hipify outputs of ngram.cu and an unrelated source
-            (staged / rel).write_bytes(orig)
-            for r in (rel, other):
-                (staged / T.hip_name(r)).write_text("hipified")
-            for p in staged.rglob("*"):
-                os.utime(p, (1_000_000, 1_000_000))
-
-        def upgraded() -> bool:
-            moved = [p.relative_to(staged) for p in staged.rglob("*") if p.is_file() and p.stat().st_mtime != 1_000_000]
-            assert moved == [rel] and (staged / T.hip_name(other)).exists(), moved
-            return (staged / rel).read_bytes() == want and not (staged / T.hip_name(rel)).exists()
-
-        older_staging()
-        assert T.stage_hip_sources(staged) == {rel, T.hip_name(rel)} and upgraded()
-        older_staging()
-        with env(ROCM_HOME=td), fake_torch(hip=True):
-            T.extensions(["C"])
-        assert upgraded(), "extensions() did not upgrade the staged ngram.cu"
-        (staged / T.hip_name(rel)).write_text("hipified")
-        for p in staged.rglob("*"):
-            os.utime(p, (1_000_000, 1_000_000))
-        assert T.stage_hip_sources(staged, tree / "csrc", require_patches=True) == set()
-        assert all((staged / r).stat().st_mtime == 1_000_000 for r in (rel, T.hip_name(rel))), "a rerun touched ngram.cu"
-        # Fail closed, before any write: the old text 0 or 2 times, a missing target, 0 or 2 manifest entries
-        src, dst = Path(td) / "src", Path(td) / "dst"
-        (src / rel).parent.mkdir(parents=True)
-        for body, n in ((orig.replace(NGRAM_OLD, b""), 0), (NGRAM_OLD + b"\n" + NGRAM_OLD, 2)):
-            (src / rel).write_bytes(body)
-            assert refused(T.stage_hip_sources, dst, src, need=f"occurs {n} times") and not dst.exists(), n
-        (src / rel).unlink()
-        (src / "b.cu").write_text("x")
-        assert refused(lambda: T.stage_hip_sources(dst, src, require_patches=True), need=str(rel)) and not dst.exists()
-        assert T.stage_hip_sources(dst, src) == {Path("b.cu")}
-        rocm = [s for s in T.M["sources"]["rocm"] if Path(s).relative_to("csrc") != rel]
-        for extra in ([], [f"csrc/{rel.as_posix()}", "csrc/other/ngram.cu"]):
-            T.M["sources"]["rocm"] = rocm + extra
-            assert refused(T.stage_hip_sources, dst, src, need=f"lists {len(extra)} ngram.cu"), extra
-
-
 @test
 def header_closure_is_transitive_and_contained():
     with tempfile.TemporaryDirectory() as td:
@@ -280,71 +225,56 @@ def rocm_extensions_depend_on_headers_and_recompile_includers():
         T = load_setup(tree)
         with env(ROCM_HOME=td, PQX_EXT_COMPRESS=None), fake_torch(hip=True):
             exts = {e.name: e for e in T.extensions(list(T.MODULES))[0]}
-        assert sorted(exts) == ["pqx_ext._C", "pqx_ext._ext_rates", "pqx_ext._native_fp", "pqx_ext._optionb", "pqx_ext._utq", "pqx_ext._utq_encode"]
+        assert sorted(exts) == ["pqx_ext._native_fp", "pqx_ext._ring", "pqx_ext._utq", "pqx_ext._utq_encode"]
         for e in exts.values():
-            if e.name.startswith("pqx_ext._utq") or e.name == "pqx_ext._native_fp":   # zero-vendor modules: no forced include and no vendored header
-                assert not any("/vendor/" in d for d in e.depends), e.name
-            else:
-                assert "build/hip_src/" + T.M["rocm_force_include"] in e.depends, e.name
+            assert not any(("/ven" + "dor/") in d for d in e.depends), e.name
             assert "setup.py" in e.depends, e.name
-            assert "build/hip_src/csrc/pqx_compat.cuh" in e.depends or e.name == "pqx_ext._C", e.name
+            assert "build/hip_src/csrc/pqx_compat.cuh" in e.depends, e.name
             assert not (set(e.depends) & set(e.sources)), e.name
-        assert "build/hip_src/csrc/ext_rates/ext_rates_dev.cuh" in exts["pqx_ext._ext_rates"].depends
-        atomic_rel = "csrc/vendor/exllamav3_ext/rocm/include/cuda/atomic"
-        atomic_users = [n for n, e in exts.items() if "build/hip_src/" + atomic_rel in e.depends]
-        assert "pqx_ext._C" in atomic_users, f"angle include <cuda/atomic> missing from _C depends: {atomic_users}"
-        ea, eb = exts["pqx_ext._C"].extra_compile_args, exts["pqx_ext._optionb"].extra_compile_args
+        assert "build/hip_src/csrc/ring/ring_plan.h" in exts["pqx_ext._ring"].depends
+        assert "build/hip_src/csrc/utq/utq_guards.h" in exts["pqx_ext._utq"].depends
+        ea, eb = exts["pqx_ext._utq"].extra_compile_args, exts["pqx_ext._ring"].extra_compile_args
         assert ea is not eb and ea["nvcc"] is not eb["nvcc"] and ea["cxx"] is not eb["cxx"], "flag lists alias"
         staged = tree / "build/hip_src"
         for p in staged.rglob("*"):
             os.utime(p, (1_000_000, 1_000_000))
-        header = tree / "csrc/ext_rates/ext_rates_dev.cuh"
+        header = tree / "csrc/ring/ring_plan.h"
         orig_header = header.read_text()
         header.write_text(orig_header + "\n")
         os.utime(header, (500_000, 500_000))  # revert with an older mtime must still produce a newer staged file
         with env(ROCM_HOME=td), fake_torch(hip=True):
             exts = {e.name: e for e in T.extensions(list(T.MODULES))[0]}
         mt = lambda s: (staged / s).stat().st_mtime
-        assert mt("csrc/ext_rates/ext_rates_dev.cuh") > 1_000_000, "older-mtime changed header kept stale mtime"
-        assert mt("csrc/ext_rates/ext_rates_host.cu") > 1_000_000, "includer of the edited header not touched"
-        assert all(mt(s) == 1_000_000 for s in T.M["sources"]["optionb"]), "unrelated source touched"
-        # Editing angle-included <cuda/atomic> touches its _C consumers
-        for p in staged.rglob("*"):
-            os.utime(p, (1_000_000, 1_000_000))
-        (tree / atomic_rel).write_text((tree / atomic_rel).read_text() + "\n")
-        with env(ROCM_HOME=td), fake_torch(hip=True):
-            T.extensions(["C"])
-        assert any(mt(s) > 1_000_000 for s in T.M["sources"]["rocm"]), "editing <cuda/atomic> touched no _C source"
-        so = Path(td) / "_ext_rates.so"
+        assert mt("csrc/ring/ring_plan.h") > 1_000_000, "older-mtime changed header kept stale mtime"
+        assert all(mt(s) > 1_000_000 for s in T.M["sources"]["ring"]), "includers of ring_plan.h not touched"
+        assert all(mt(s) == 1_000_000 for s in T.M["sources"]["utq"]), "unrelated utq source touched"
+        assert all(mt(s) == 1_000_000 for s in T.M["sources"]["native_fp"]), "unrelated native_fp source touched"
+        so = Path(td) / "_ring.so"
         so.write_bytes(b"")
         os.utime(so, (2_000_000, 2_000_000))
-        dep = [str(tree / d) for d in exts["pqx_ext._ext_rates"].depends]
+        dep = [str(tree / d) for d in exts["pqx_ext._ring"].depends]
         for d in dep:
             os.utime(d, (1_000_000, 1_000_000))
         assert not newer_group(dep, str(so)), "fresh .so seen as stale"
-        os.utime(tree / "build/hip_src/csrc/ext_rates/ext_rates_dev.cuh", (3_000_000, 3_000_000))
+        os.utime(tree / "build/hip_src/csrc/ring/ring_plan.h", (3_000_000, 3_000_000))
         assert newer_group(dep, str(so)), "a newer header in depends does not make the .so stale"
         for p in staged.rglob("*"):
             os.utime(p, (1_000_000, 1_000_000))
         header.write_text(header.read_text() + "\n")
         with env(ROCM_HOME=td), fake_torch(hip=True):
-            T.extensions(["C"])     # a subset build consumes the staged change; the other modules' includers still go stale
-        assert mt("csrc/ext_rates/ext_rates_host.cu") > 1_000_000, "a subset build left another module's includer stale"
+            T.extensions(["utq"])     # a subset build consumes the staged change; other modules' includers still go stale
+        assert mt("csrc/ring/ring_gpu.cu") > 1_000_000, "a subset build left another module's includer stale"
         # Deleting a mirrored header conservatively invalidates all staged sources
-        extra_h = tree / "csrc/ext_rates/temp_extra.h"
+        extra_h = tree / "csrc/ring/temp_extra.h"
         extra_h.write_text("// extra\n")
         with env(ROCM_HOME=td), fake_torch(hip=True):
-            T.extensions(["C"])
+            T.extensions(["utq"])
         for p in staged.rglob("*"):
             os.utime(p, (1_000_000, 1_000_000))
         extra_h.unlink()
         with env(ROCM_HOME=td), fake_torch(hip=True):
-            T.extensions(["C"])
-        assert all(mt(s) > 1_000_000 for s in T.M["sources"]["optionb"]), "header deletion left sources untouched"
-        # Deleting the ROCm force-included header fails closed by name
-        (tree / T.M["rocm_force_include"]).unlink()
-        with env(ROCM_HOME=td), fake_torch(hip=True):
-            assert refused(T.extensions, ["C"], need=T.M["rocm_force_include"]), "missing forced header was accepted"
+            T.extensions(["utq"])
+        assert all(mt(s) > 1_000_000 for s in T.M["sources"]["native_fp"]), "header deletion left sources untouched"
 
 
 # ---------------------------------------------------------------- 5: build-host paths
@@ -398,9 +328,9 @@ def cuda_extensions_get_prefix_maps():
         assert "-g0" in cxx and nvcc[nvcc.index("-g0") - 1] == "-Xcompiler", e.name
         assert "-Wl,-s" in e.extra_link_args, e.name
         assert f"-ffile-prefix-map={os.path.realpath(td)}=" in " ".join(cxx), "CUDA_HOME is not mapped"
-    ea, eb = exts["pqx_ext._C"].extra_compile_args, exts["pqx_ext._ext_rates"].extra_compile_args
+    ea, eb = exts["pqx_ext._utq"].extra_compile_args, exts["pqx_ext._ring"].extra_compile_args
     assert ea["nvcc"] is not eb["nvcc"] and ea["cxx"] is not eb["cxx"]
-    assert "setup.py" in exts["pqx_ext._C"].depends
+    assert "setup.py" in exts["pqx_ext._ring"].depends
     # Regression: a path containing "arch" (e.g. "research" or "aarch64") must not suppress -gencode flags
     real_arch_fn = None
     if importlib.util.find_spec("torch") is not None:
@@ -444,23 +374,28 @@ def rocm_extensions_get_prefix_maps():
             assert "-Xcompiler" not in e.extra_compile_args["nvcc"], e.name
         oa, gr = f"{td}-offload-arch", f"{td}-gpu-rdc"
         with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1201", CPATH=f"{oa}:{gr}"), fake_torch(hip=True):
-            exts_r = T.extensions(["C"])[0]
+            exts_r = T.extensions(["ring"])[0]
         cxx_r, nv_r = exts_r[0].extra_compile_args["cxx"], exts_r[0].extra_compile_args["nvcc"]
         assert any("offload-arch" in f for f in cxx_r) and any("gpu-rdc" in f for f in cxx_r), cxx_r
         assert "--offload-arch=gfx1201" in nv_r and "-fno-gpu-rdc" in nv_r, nv_r
-        # UTQ modules honor PYTORCH_ROCM_ARCH (default gfx1201;gfx1151), filtering out non-WMMA gfx10xx
+        # UTQ modules honor PYTORCH_ROCM_ARCH (default gfx1201;gfx1151), filtering out non-WMMA gfx10xx,
+        # while native_fp and ring compile for every target in PYTORCH_ROCM_ARCH.
         with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH=None), fake_torch(hip=True):
-            exts_d = {e.name: e for e in T.extensions(["utq", "utq_encode"])[0]}
+            exts_d = {e.name: e for e in T.extensions(["utq", "utq_encode", "ring"])[0]}
         for name, ext_obj in exts_d.items():
             nv_u = ext_obj.extra_compile_args["nvcc"]
             assert "--offload-arch=gfx1201" in nv_u and "--offload-arch=gfx1151" in nv_u, (name, nv_u)
         with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1030;gfx1100;gfx1151;gfx1201;gfx1151"), fake_torch(hip=True):
-            exts_f = {e.name: e for e in T.extensions(["C", "utq"])[0]}
+            exts_f = {e.name: e for e in T.extensions(["ring", "native_fp", "utq"])[0]}
         nv_u = exts_f["pqx_ext._utq"].extra_compile_args["nvcc"]
         assert [f for f in nv_u if f.startswith("--offload-arch=")] == [
             "--offload-arch=gfx1100", "--offload-arch=gfx1151", "--offload-arch=gfx1201"], nv_u
+        for full_name in ("pqx_ext._ring", "pqx_ext._native_fp"):
+            nv_full = exts_f[full_name].extra_compile_args["nvcc"]
+            assert "--offload-arch=gfx1030" in nv_full and "--offload-arch=gfx1201" in nv_full, (full_name, nv_full)
         with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1030"), fake_torch(hip=True):
             assert refused(T.extensions, ["utq"], need="no UTQ wave32 WMMA target")
+            assert len(T.extensions(["ring"])[0]) == 1
 
 
 @test
@@ -572,7 +507,7 @@ def retag_wheel_rewrites_tags_metadata_record_and_checks_needed():
         raw_whl = tp / "pqx_ext-0.3.0-cp312-cp312-linux_x86_64.whl"
         with zipfile.ZipFile(raw_whl, "w", compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("pqx_ext/__init__.py", b'__version__ = "0.3.0"\n')
-            z.writestr("pqx_ext/_C.cpython-312-x86_64-linux-gnu.so", b"not-an-elf")
+            z.writestr("pqx_ext/_ring.cpython-312-x86_64-linux-gnu.so", b"not-an-elf")
             z.writestr(
                 "pqx_ext-0.3.0.dist-info/METADATA",
                 b"Metadata-Version: 2.4\nName: pqx-ext\nVersion: 0.3.0\nLicense-Expression: MIT\n\nBody\n",
@@ -615,7 +550,7 @@ def retag_wheel_rewrites_tags_metadata_record_and_checks_needed():
             assert cp.returncode == 0, cp.stderr
             elf_whl = tp / "pqx_ext-0.3.0-cp312-cp312-linux_x86_64.whl"
             with zipfile.ZipFile(elf_whl, "w", compression=zipfile.ZIP_DEFLATED) as z:
-                z.writestr("pqx_ext/_C.so", so_out.read_bytes())
+                z.writestr("pqx_ext/_ring.so", so_out.read_bytes())
                 z.writestr("pqx_ext-0.3.0.dist-info/METADATA", b"Version: 0.3.0\n\n")
                 z.writestr("pqx_ext-0.3.0.dist-info/WHEEL", b"Tag: cp312-cp312-linux_x86_64\n")
                 z.writestr("pqx_ext-0.3.0.dist-info/RECORD", b"")
