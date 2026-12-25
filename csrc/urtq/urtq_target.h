@@ -1,27 +1,27 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// The native target of one UTQ module on a device, shared by _utq and _utq_encode: "" when the module holds no native code
-// for it. kernel is any kernel of the module; setup.py passes the compiled cubins of the module as PQX_UTQ_CUBIN_LIST.
+// The native target of one URTQ module on a device, shared by _urtq and _urtq_encode: "" when the module holds no native code
+// for it. kernel is any kernel of the module; setup.py passes the compiled cubins of the module as PQX_URTQ_CUBIN_LIST.
 
 #include <string>
 #include <c10/cuda/CUDAGuard.h>
 #include "pqx_compat.cuh"
-#include "utq/utq_guards.h"
+#include "urtq/urtq_guards.h"
 
 #if !defined(PQX_HIP)
-#error "utq_target.h requires PQX_HIP from pqx_compat.cuh"
+#error "urtq_target.h requires PQX_HIP from pqx_compat.cuh"
 #endif
 
-#define PQX_UTQ_STR_IMPL(x) #x
-#define PQX_UTQ_STR(x) PQX_UTQ_STR_IMPL(x)
-#ifdef PQX_UTQ_CUBIN_LIST
-static constexpr const char* kUtqCompiledCubins = PQX_UTQ_STR(PQX_UTQ_CUBIN_LIST);
+#define PQX_URTQ_STR_IMPL(x) #x
+#define PQX_URTQ_STR(x) PQX_URTQ_STR_IMPL(x)
+#ifdef PQX_URTQ_CUBIN_LIST
+static constexpr const char* kUrtqCompiledCubins = PQX_URTQ_STR(PQX_URTQ_CUBIN_LIST);
 #else
-static constexpr const char* kUtqCompiledCubins = "";
+static constexpr const char* kUrtqCompiledCubins = "";
 #endif
 
-static inline std::string utq_native_target(int64_t device, const void* kernel)
+static inline std::string urtq_native_target(int64_t device, const void* kernel)
 {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || device < 0 || device >= count)
@@ -45,6 +45,6 @@ static inline std::string utq_native_target(int64_t device, const void* kernel)
     if (arch == "gfx1201" || arch == "gfx1151" || arch == "gfx1100") return arch;
     return "";
 #else
-    return utq_cuda_target_name(prop.major, prop.minor, fa.binaryVersion, kUtqCompiledCubins);
+    return urtq_cuda_target_name(prop.major, prop.minor, fa.binaryVersion, kUrtqCompiledCubins);
 #endif
 }

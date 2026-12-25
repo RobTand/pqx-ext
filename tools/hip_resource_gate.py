@@ -275,8 +275,8 @@ def self_test() -> dict:
                        f"a.hip:1:0: remark:     SGPRs Spill: 0 [-R]\na.hip:1:0: remark:     VGPRs Spill: 0 [-R]\n"
                        f"a.hip:1:0: remark:     LDS Size [bytes/block]: {lds} [-R]\n" for n in names)
 
-    names = ["_Z9utq_testv", "_Z10utq_test2v"]
-    sub = [names[0], "_Z10utq_otherv"]
+    names = ["_Z10urtq_testv", "_Z11urtq_test2v"]
+    sub = [names[0], "_Z11urtq_otherv"]
 
     def run(m=names, d=None, r=names, spill="0", insn="v_add_f32 v0, v1, v2", empty=(), scratch="0",
             rem_vgpr="20", rem_dyn="False"):

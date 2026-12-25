@@ -1,5 +1,5 @@
-"""Oracle of the low-bit prefill activations of Utq1LinearPlan (csrc/utq/utq_act.cuh), on one GPU with native tiles.
-Usage: python -I tests/utq_act_oracle.py --out RESULT.json. Exit 0 when every case passes.
+"""Oracle of the low-bit prefill activations of Urtq1LinearPlan (csrc/urtq/urtq_act.cuh), on one GPU with native tiles.
+Usage: python -I tests/urtq_act_oracle.py --out RESULT.json. Exit 0 when every case passes.
 
 The reference shares no code with pqx_ext. It decodes the trellis in NumPy from the wire rule. The operand rounding and the sums are in
 FP64; the FP32 steps that belong to the definition of a format (q = x su, the scale and its reciprocal, v / scale) are single FP32
@@ -89,7 +89,7 @@ def reference(x, leaf, mode):
         W = C * su[:, None]
         p = pow2(su.abs().max() * 1.5068359375)
         a, w, steps = nvfp4(q / r), nvfp4((W / p).t()).t() * p, K / 16 + 2
-    # one MMA or WMMA step errs by at most 4 U times the sum of its absolute terms (C_H16 of tests/utq_oracle.py)
+    # one MMA or WMMA step errs by at most 4 U times the sum of its absolute terms (C_H16 of tests/urtq_oracle.py)
     return (a @ w) * r * sv, 4 * steps * U * ((a.abs() @ w.abs()) * r * sv.abs())
 
 
@@ -117,7 +117,7 @@ def rand_x(m, k, dtype):
 
 
 def plan(leaves, act=None):
-    return pqx_ext.Utq1LinearPlan(*(list(t) for t in zip(*leaves)), *(() if act is None else (list(act),)))
+    return pqx_ext.Urtq1LinearPlan(*(list(t) for t in zip(*leaves)), *(() if act is None else (list(act),)))
 
 
 def run(p, x, ns, bias=None):
@@ -276,7 +276,7 @@ def main():
     ok = all(r["pass"] for r in res.values())
     with open(out, "w") as f:
         json.dump({"device": torch.cuda.get_device_name(), "pass": ok, "cases": res}, f, indent=1)
-    print("UTQ_ACT_ORACLE", "PASS" if ok else "FAIL")
+    print("URTQ_ACT_ORACLE", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
 

@@ -1,11 +1,11 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// One dense UTQ leaf as the kernels see it: a kernel parameter (no device table), built once by Utq1LinearPlan.
+// One dense URTQ leaf as the kernels see it: a kernel parameter (no device table), built once by Urtq1LinearPlan.
 
 #include <cstdint>
 
-struct UtqLeaf
+struct UrtqLeaf
 {
     const uint32_t* trellis;        // [K / 16, N / 16, 4 * k2] uint32 view
     const uint16_t* su;             // [K] F16 or BF16 bits

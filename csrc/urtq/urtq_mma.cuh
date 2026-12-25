@@ -1,29 +1,29 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// Kernel C of pqx_ext._utq: mode H16 for M > kUtqMGemv rows. utq_row_exp writes the power-of-two exponent of each
+// Kernel C of pqx_ext._urtq: mode H16 for M > kUrtqMGemv rows. urtq_row_exp writes the power-of-two exponent of each
 // (distinct su, row): e = 0 if A == 0 or A is not finite, else floor(log2 A) - 13, A = max_k |RN32(x * su)|. The MMA
 // kernels contract a = RN16(q * 2^-e) with the decoded FP16 codewords in FP32 (m16n8k16 on CUDA, RDNA wave32 WMMA on
 // HIP: gfx11 half16 / interleaved D and gfx12 half8 / contiguous D) and store ldexp(FP64(acc) * FP64(sv), e) with one rounding, then the bias; with split-K they write FP32 partials
-// that utq_splitk_reduce sums in slice order before the same epilogue.
-// utq_mma_small serves 9 to 16 rows, the fused tiles of utq_tile.cuh the rest. Block: BM = 16 rows x 64 columns (4 tiles
+// that urtq_splitk_reduce sums in slice order before the same epilogue.
+// urtq_mma_small serves 9 to 16 rows, the fused tiles of urtq_tile.cuh the rest. Block: BM = 16 rows x 64 columns (4 tiles
 // of one leaf), 8 warps, k steps of 64 (4 k tiles). Warp w takes column tile w % 4 and k half w / 4 (two k tiles of every
 // step) over all BM rows; its lanes decode the warp's B fragments from the trellis words into registers (no decoded B in
-// shared memory). A = RN16(q * 2^-e) of utq_row_exp comes from shared memory, one barrier per step. CUDA: A and the tiles'
+// shared memory). A = RN16(q * 2^-e) of urtq_row_exp comes from shared memory, one barrier per step. CUDA: A and the tiles'
 // words of three k steps in a cp.async ring (two steps in flight). HIP: A double-buffered through registers, with the
 // words in registers, one step ahead. The two k halves meet in shared memory.
 
-#include "utq/utq_gemv.cuh"
-#include "utq/utq_wmma_layout.h"
+#include "urtq/urtq_gemv.cuh"
+#include "urtq/urtq_wmma_layout.h"
 
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ < 800
-    #error "pqx_ext._utq requires CUDA sm_80 or newer (cp.async.cg and m16n8k16 MMA)"
+    #error "pqx_ext._urtq requires CUDA sm_80 or newer (cp.async.cg and m16n8k16 MMA)"
 #endif
 
-constexpr int kUtqMmaBK = 64;
-constexpr int kUtqMmaLd = kUtqMmaBK + 8;          // padded row stride (halves): 144 B, rows stay 16 B aligned
+constexpr int kUrtqMmaBK = 64;
+constexpr int kUrtqMmaLd = kUrtqMmaBK + 8;          // padded row stride (halves): 144 B, rows stay 16 B aligned
 
-__device__ __forceinline__ int utq_floor_log2(uint32_t bits)       // |A| bits, finite and nonzero
+__device__ __forceinline__ int urtq_floor_log2(uint32_t bits)       // |A| bits, finite and nonzero
 {
     const int ex = static_cast<int>(bits >> 23);
     if (ex) return ex - 127;
@@ -32,7 +32,7 @@ __device__ __forceinline__ int utq_floor_log2(uint32_t bits)       // |A| bits, 
     return -127 - lz;                               // m * 2^-149 with the top set bit of m at 22 - lz
 }
 
-__device__ __forceinline__ float utq_pow2(int e) { return pqx_bf16_ffrom(static_cast<uint32_t>(e + 127) << 23); }   // normal e
+__device__ __forceinline__ float urtq_pow2(int e) { return pqx_bf16_ffrom(static_cast<uint32_t>(e + 127) << 23); }   // normal e
 
 // One row m across all distinct su rows s = 0 .. num_su - 1: the row exponent e, then the FP16 operands
 // a = RN16(RN32(x * su) * 2^-e) of the whole row (the scale as two normal powers of two, exact; one RN16 rounding),
@@ -40,7 +40,7 @@ __device__ __forceinline__ float utq_pow2(int e) { return pqx_bf16_ffrom(static_
 // Single-load-x staging: x[row] is read once from global memory and reused across all distinct su rows (saves 3x on QKV,
 // 2x on gate_up). K <= 4096 holds x in registers (0 smem), 4096 < K <= 16384 holds raw uint4 x in bank-conflict-free
 // dynamic smem (<= 32 KB: 20 KB for K=9728 -> 3-4 blocks/SM/CU), and K > 16384 falls back to the 2-pass global read.
-__device__ __forceinline__ uint4 utq_pack_q8(const float (&q)[8], float s1, float s2)
+__device__ __forceinline__ uint4 urtq_pack_q8(const float (&q)[8], float s1, float s2)
 {
     uint32_t o[4];
     #pragma unroll
@@ -53,7 +53,7 @@ __device__ __forceinline__ uint4 utq_pack_q8(const float (&q)[8], float s1, floa
     return make_uint4(o[0], o[1], o[2], o[3]);
 }
 
-__device__ __forceinline__ void utq_eval_q8(uint4 xa, uint4 sa, int x_bf16, int s_bf16,
+__device__ __forceinline__ void urtq_eval_q8(uint4 xa, uint4 sa, int x_bf16, int s_bf16,
                                              float (&q)[8], uint32_t& amax, uint32_t& bad)
 {
     const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
@@ -62,7 +62,7 @@ __device__ __forceinline__ void utq_eval_q8(uint4 xa, uint4 sa, int x_bf16, int 
     {
         const uint16_t xh = static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1)));
         const uint16_t sh = static_cast<uint16_t>(sw[j >> 1] >> (16 * (j & 1)));
-        const float qv = pqx_bf16_fmul_hw(utq_h2f(xh, x_bf16), utq_h2f(sh, s_bf16));
+        const float qv = pqx_bf16_fmul_hw(urtq_h2f(xh, x_bf16), urtq_h2f(sh, s_bf16));
         q[j] = qv;
         const uint32_t b = pqx_bf16_fbits(qv) & 0x7FFFFFFFu;
         bad |= b >= 0x7F800000u;
@@ -70,7 +70,7 @@ __device__ __forceinline__ void utq_eval_q8(uint4 xa, uint4 sa, int x_bf16, int 
     }
 }
 
-__device__ __forceinline__ uint4 utq_pack_xs8(uint4 xa, uint4 sa, int x_bf16, int s_bf16, float s1, float s2)
+__device__ __forceinline__ uint4 urtq_pack_xs8(uint4 xa, uint4 sa, int x_bf16, int s_bf16, float s1, float s2)
 {
     const uint32_t xw[4] = { xa.x, xa.y, xa.z, xa.w }, sw[4] = { sa.x, sa.y, sa.z, sa.w };
     float qtmp[8];
@@ -79,21 +79,21 @@ __device__ __forceinline__ uint4 utq_pack_xs8(uint4 xa, uint4 sa, int x_bf16, in
     {
         const uint16_t xh = static_cast<uint16_t>(xw[j >> 1] >> (16 * (j & 1)));
         const uint16_t sh = static_cast<uint16_t>(sw[j >> 1] >> (16 * (j & 1)));
-        qtmp[j] = pqx_bf16_fmul_hw(utq_h2f(xh, x_bf16), utq_h2f(sh, s_bf16));
+        qtmp[j] = pqx_bf16_fmul_hw(urtq_h2f(xh, x_bf16), urtq_h2f(sh, s_bf16));
     }
-    return utq_pack_q8(qtmp, s1, s2);
+    return urtq_pack_q8(qtmp, s1, s2);
 }
 
-__device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_t row, int s_beg, int s_end,
+__device__ __forceinline__ void urtq_row_exp_row(const UrtqLinearParams& p, int64_t row, int s_beg, int s_end,
                                                  bool use_q_smem, bool use_x_smem,
                                                  int lane, int warp,
-                                                 uint32_t (&s_max)[kUtqWarps], uint32_t (&s_bad)[kUtqWarps], int& s_e,
+                                                 uint32_t (&s_max)[kUrtqWarps], uint32_t (&s_bad)[kUrtqWarps], int& s_e,
                                                  uint4* s_x)
 {
     const uint4* xr = reinterpret_cast<const uint4*>(p.x + row * p.k);
     const int64_t nvec = p.k / 8;
     const int64_t v0 = threadIdx.x;
-    const int64_t v1 = threadIdx.x + kUtqThreads;
+    const int64_t v1 = threadIdx.x + kUrtqThreads;
     uint4 x0 = make_uint4(0u, 0u, 0u, 0u), x1 = make_uint4(0u, 0u, 0u, 0u);
     if (p.k <= 4096)
     {
@@ -103,30 +103,30 @@ __device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_
     else if (use_x_smem)
     {
         int iter = 0;
-        for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
-            s_x[iter * kUtqThreads + threadIdx.x] = xr[v];
+        for (int64_t v = threadIdx.x; v < nvec; v += kUrtqThreads, ++iter)
+            s_x[iter * kUrtqThreads + threadIdx.x] = xr[v];
     }
     float4* s_q = reinterpret_cast<float4*>(s_x);
     for (int s = s_beg; s < s_end; ++s)
     {
         int li = 0;
         #pragma unroll
-        for (int i = kUtqMaxLeaves - 1; i >= 0; --i) li = (i < p.num_leaves && p.leaf[i].su_idx == s) ? i : li;
-        const UtqLeaf L = utq_pick_leaf(p, li);
+        for (int i = kUrtqMaxLeaves - 1; i >= 0; --i) li = (i < p.num_leaves && p.leaf[i].su_idx == s) ? i : li;
+        const UrtqLeaf L = urtq_pick_leaf(p, li);
         const uint4* sr = reinterpret_cast<const uint4*>(L.su);
         uint32_t amax = 0u, bad = 0u;
         float q0[8], q1[8];
         if (p.k <= 4096)
         {
-            if (v0 < nvec) utq_eval_q8(x0, sr[v0], p.x_bf16, L.scale_bf16, q0, amax, bad);
-            if (v1 < nvec) utq_eval_q8(x1, sr[v1], p.x_bf16, L.scale_bf16, q1, amax, bad);
+            if (v0 < nvec) urtq_eval_q8(x0, sr[v0], p.x_bf16, L.scale_bf16, q0, amax, bad);
+            if (v1 < nvec) urtq_eval_q8(x1, sr[v1], p.x_bf16, L.scale_bf16, q1, amax, bad);
         }
         else if (use_q_smem)
         {
-            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
+            for (int64_t v = threadIdx.x; v < nvec; v += kUrtqThreads)
             {
                 float qtmp[8];
-                utq_eval_q8(xr[v], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
+                urtq_eval_q8(xr[v], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
                 s_q[2 * v]     = make_float4(qtmp[0], qtmp[1], qtmp[2], qtmp[3]);
                 s_q[2 * v + 1] = make_float4(qtmp[4], qtmp[5], qtmp[6], qtmp[7]);
             }
@@ -134,18 +134,18 @@ __device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_
         else if (use_x_smem)
         {
             int iter = 0;
-            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
+            for (int64_t v = threadIdx.x; v < nvec; v += kUrtqThreads, ++iter)
             {
                 float qtmp[8];
-                utq_eval_q8(s_x[iter * kUtqThreads + threadIdx.x], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
+                urtq_eval_q8(s_x[iter * kUrtqThreads + threadIdx.x], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
             }
         }
         else
         {
-            for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
+            for (int64_t v = threadIdx.x; v < nvec; v += kUrtqThreads)
             {
                 float qtmp[8];
-                utq_eval_q8(xr[v], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
+                urtq_eval_q8(xr[v], sr[v], p.x_bf16, L.scale_bf16, qtmp, amax, bad);
             }
         }
         #pragma unroll
@@ -159,40 +159,40 @@ __device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_
         __syncthreads();
         if (threadIdx.x == 0)
         {
-            for (int w = 1; w < kUtqWarps; ++w) { amax = s_max[w] > amax ? s_max[w] : amax; bad |= s_bad[w]; }
-            s_e = (bad || amax == 0u) ? 0 : utq_floor_log2(amax) - 13;
+            for (int w = 1; w < kUrtqWarps; ++w) { amax = s_max[w] > amax ? s_max[w] : amax; bad |= s_bad[w]; }
+            s_e = (bad || amax == 0u) ? 0 : urtq_floor_log2(amax) - 13;
             p.row_exp[static_cast<int64_t>(s) * p.m + row] = s_e;
         }
         __syncthreads();
         if (p.a16 != nullptr)
         {
             const int e = s_e, e1 = -e < 127 ? -e : 127;                    // -e >= -114: e1 normal, -e - e1 in 0..35
-            const float s1 = utq_pow2(e1), s2 = utq_pow2(-e - e1);
+            const float s1 = urtq_pow2(e1), s2 = urtq_pow2(-e - e1);
             uint4* ar = reinterpret_cast<uint4*>(p.a16 + (static_cast<int64_t>(s) * p.m + row) * p.lda);
             if (p.k <= 4096)
             {
-                if (v0 < nvec) ar[v0] = utq_pack_q8(q0, s1, s2);
-                if (v1 < nvec) ar[v1] = utq_pack_q8(q1, s1, s2);
+                if (v0 < nvec) ar[v0] = urtq_pack_q8(q0, s1, s2);
+                if (v1 < nvec) ar[v1] = urtq_pack_q8(q1, s1, s2);
             }
             else if (use_q_smem)
             {
-                for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
+                for (int64_t v = threadIdx.x; v < nvec; v += kUrtqThreads)
                 {
                     const float4 f0 = s_q[2 * v], f1 = s_q[2 * v + 1];
                     const float qtmp[8] = { f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w };
-                    ar[v] = utq_pack_q8(qtmp, s1, s2);
+                    ar[v] = urtq_pack_q8(qtmp, s1, s2);
                 }
             }
             else if (use_x_smem)
             {
                 int iter = 0;
-                for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads, ++iter)
-                    ar[v] = utq_pack_xs8(s_x[iter * kUtqThreads + threadIdx.x], sr[v], p.x_bf16, L.scale_bf16, s1, s2);
+                for (int64_t v = threadIdx.x; v < nvec; v += kUrtqThreads, ++iter)
+                    ar[v] = urtq_pack_xs8(s_x[iter * kUrtqThreads + threadIdx.x], sr[v], p.x_bf16, L.scale_bf16, s1, s2);
             }
             else
             {
-                for (int64_t v = threadIdx.x; v < nvec; v += kUtqThreads)
-                    ar[v] = utq_pack_xs8(xr[v], sr[v], p.x_bf16, L.scale_bf16, s1, s2);
+                for (int64_t v = threadIdx.x; v < nvec; v += kUrtqThreads)
+                    ar[v] = urtq_pack_xs8(xr[v], sr[v], p.x_bf16, L.scale_bf16, s1, s2);
             }
         }
         __syncthreads();                                              // s_max, s_bad, s_e are reused by the next su/row
@@ -201,11 +201,11 @@ __device__ __forceinline__ void utq_row_exp_row(const UtqLinearParams& p, int64_
 
 // Blocks over rows m (grid.x) and optionally distinct su (grid.y > 1 for small M < 128 so small batches keep full SM
 // parallelism; grid.y == 1 for large M >= 128 so x is read once across all distinct su)
-__global__ __launch_bounds__(kUtqThreads)
-void utq_row_exp(UtqLinearParams p)
+__global__ __launch_bounds__(kUrtqThreads)
+void urtq_row_exp(UrtqLinearParams p)
 {
     extern __shared__ uint4 s_x[];
-    __shared__ uint32_t s_max[kUtqWarps], s_bad[kUtqWarps];
+    __shared__ uint32_t s_max[kUrtqWarps], s_bad[kUrtqWarps];
     __shared__ int s_e;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int s_beg = gridDim.y > 1 ? static_cast<int>(blockIdx.y) : 0;
@@ -214,31 +214,31 @@ void utq_row_exp(UtqLinearParams p)
     const bool use_x_smem = !use_q_smem && p.k > 4096 && p.k <= 16384 &&
                             ((gridDim.y == 1 && p.num_su > 1) || (p.a16 != nullptr && p.m >= 512));
     for (int64_t row = blockIdx.x; row < p.m; row += gridDim.x)      // grid-stride
-        utq_row_exp_row(p, row, s_beg, s_end, use_q_smem, use_x_smem, lane, warp, s_max, s_bad, s_e, s_x);
+        urtq_row_exp_row(p, row, s_beg, s_end, use_q_smem, use_x_smem, lane, warp, s_max, s_bad, s_e, s_x);
 }
 
 template <int BM>
-union UtqMmaSmem
+union UrtqMmaSmem
 {
     struct
     {
-        __half a[PQX_HIP ? 2 : 3][BM][kUtqMmaLd];  // RN16(q * 2^-e), [row][k] of a k step
+        __half a[PQX_HIP ? 2 : 3][BM][kUrtqMmaLd];  // RN16(q * 2^-e), [row][k] of a k step
         uint4 tw[PQX_HIP ? 1 : 3][16][16];         // CUDA ring: tile wn + 4 kk of a k step, 16 B chunks (k2 <= 16)
     } s;
-    float red[BM][kUtqGroupCols];                  // the k-half 1 sums, after the K loop
+    float red[BM][kUrtqGroupCols];                  // the k-half 1 sums, after the K loop
 };
 
 // Fragment element j of warp tile accumulator -> (row, column) within the 16 x 16 warp tile
-__device__ __forceinline__ void utq_acc_pos(int lane, int j, int& r, int& c)
+__device__ __forceinline__ void urtq_acc_pos(int lane, int j, int& r, int& c)
 {
 #if PQX_HIP
 #if defined(__GFX11__)
-    utq_acc_pos_arch<true, true>(lane, j, r, c);
+    urtq_acc_pos_arch<true, true>(lane, j, r, c);
 #else
-    utq_acc_pos_arch<true, false>(lane, j, r, c);
+    urtq_acc_pos_arch<true, false>(lane, j, r, c);
 #endif
 #else
-    utq_acc_pos_arch<false, false>(lane, j, r, c);
+    urtq_acc_pos_arch<false, false>(lane, j, r, c);
 #endif
 }
 
@@ -247,32 +247,32 @@ __device__ __forceinline__ void utq_acc_pos(int lane, int j, int& r, int& c)
 // gfx12 WMMA B: lane L holds column n = L % 16, k rows 8 (L / 16) .. + 7: the window pairs (2 pi, 2 pi + 1), pi = 4 (L / 16)
 // .. + 3, at stream positions 32 (n % 8) + 4 (n / 8) + 8 (pi % 4) + 2 (pi / 4) (two words and a funnel shift each)
 template <int K2>
-struct UtqMmaWords
+struct UrtqMmaWords
 {
     uint32_t u[8];
 };
 
 template <int K2>
-struct UtqMmaMeta
+struct UrtqMmaMeta
 {
     uint32_t m[4];
-    __device__ __forceinline__ explicit UtqMmaMeta(int lane)
+    __device__ __forceinline__ explicit UrtqMmaMeta(int lane)
     {
         #pragma unroll
         for (int j = 0; j < 4; ++j)
-            m[j] = pqx_ring_pair_meta(K2, utq_hip_wmma_b_stream_pos(lane, j));
+            m[j] = pqx_ring_pair_meta(K2, urtq_hip_wmma_b_stream_pos(lane, j));
     }
 };
 
 template <int K2>
-__device__ __forceinline__ void utq_mma_load_b(const uint32_t* tile, const UtqMmaMeta<K2>& mt, UtqMmaWords<K2>& w)
+__device__ __forceinline__ void urtq_mma_load_b(const uint32_t* tile, const UrtqMmaMeta<K2>& mt, UrtqMmaWords<K2>& w)
 {
     #pragma unroll
     for (int j = 0; j < 4; ++j) { w.u[2 * j] = tile[mt.m[j] & 63u]; w.u[2 * j + 1] = tile[(mt.m[j] >> 6) & 63u]; }
 }
 
 template <int K2>
-__device__ __forceinline__ pqx_v8h utq_mma_decode_b(const UtqMmaWords<K2>& w, const UtqMmaMeta<K2>& mt)
+__device__ __forceinline__ pqx_v8h urtq_mma_decode_b(const UrtqMmaWords<K2>& w, const UrtqMmaMeta<K2>& mt)
 {
     uint32_t h[4];
     #pragma unroll
@@ -280,68 +280,68 @@ __device__ __forceinline__ pqx_v8h utq_mma_decode_b(const UtqMmaWords<K2>& w, co
     {
         uint32_t wa, wb;
         pqx_ring_pair_words<K2>(w.u[2 * j], w.u[2 * j + 1], mt.m[j], wa, wb);
-        h[j] = utq_h2bits(utq_cw2(wa, wb));
+        h[j] = urtq_h2bits(urtq_cw2(wa, wb));
     }
     pqx_v8h b;
     __builtin_memcpy(&b, h, sizeof b);
     return b;
 }
 #else
-// m16n8k16 B: lane L = 4 g + t decodes its own 8 windows (utq_lane_cw order): b0, b1 of n8 half 0, then of half 1
+// m16n8k16 B: lane L = 4 g + t decodes its own 8 windows (urtq_lane_cw order): b0, b1 of n8 half 0, then of half 1
 template <int K2>
-struct UtqMmaWords
+struct UrtqMmaWords
 {
     PqxRingWords<K2> r;
 };
 
 template <int K2>
-struct UtqMmaMeta
+struct UrtqMmaMeta
 {
     uint32_t m, m3;
-    __device__ __forceinline__ explicit UtqMmaMeta(int lane)
+    __device__ __forceinline__ explicit UrtqMmaMeta(int lane)
         : m(pqx_ring_lane_meta(K2, lane)), m3(K2 >= 14 ? pqx_ring_lane_meta(K2, lane, 3) : 0u) {}
 };
 
 template <int K2>
-__device__ __forceinline__ void utq_mma_load_b(const uint32_t* tile, const UtqMmaMeta<K2>& mt, UtqMmaWords<K2>& w)
+__device__ __forceinline__ void urtq_mma_load_b(const uint32_t* tile, const UrtqMmaMeta<K2>& mt, UrtqMmaWords<K2>& w)
 {
     pqx_ring_load<K2>(tile, mt.m, mt.m3, w.r);
 }
 
 template <int K2>
-__device__ __forceinline__ void utq_mma_decode_b(const UtqMmaWords<K2>& w, const UtqMmaMeta<K2>& mt, uint32_t (&b)[4])
+__device__ __forceinline__ void urtq_mma_decode_b(const UrtqMmaWords<K2>& w, const UrtqMmaMeta<K2>& mt, uint32_t (&b)[4])
 {
     uint32_t win[8];
     pqx_ring_extract8_words<K2>(w.r, mt.m, win, mt.m3);
     #pragma unroll
-    for (int i = 0; i < 4; ++i) b[i] = utq_h2bits(utq_cw2(win[2 * i], win[2 * i + 1]));
+    for (int i = 0; i < 4; ++i) b[i] = urtq_h2bits(urtq_cw2(win[2 * i], win[2 * i + 1]));
 }
 #endif
 
 // What a thread stages into shared memory per k step: A rows (16 B of 8 inputs each), and its warp's 2 tiles' words
 template <int BM, int K2>
-struct UtqMmaStage
+struct UrtqMmaStage
 {
-    static constexpr int kRowsPerThread = (BM * 8 + kUtqThreads - 1) / kUtqThreads;   // 16 B loads of the BM x 64 step
+    static constexpr int kRowsPerThread = (BM * 8 + kUrtqThreads - 1) / kUrtqThreads;   // 16 B loads of the BM x 64 step
     uint4 a[kRowsPerThread];
-    UtqMmaWords<K2> w[2];
+    UrtqMmaWords<K2> w[2];
 };
 
-// Issue the global loads of k step kt0: A rows of utq_row_exp, and the words of tiles (kt0 + 2 wk + h, wn)
+// Issue the global loads of k step kt0: A rows of urtq_row_exp, and the words of tiles (kt0 + 2 wk + h, wn)
 template <int BM, int K2>
-__device__ __forceinline__ void utq_mma_fetch(const UtqLinearParams& p, const UtqLeaf& L, int64_t row0, int col0, int ntiles,
-                                               int tiles_n, int kt0, int kt_end, int wn, int wk, const UtqMmaMeta<K2>& mt,
-                                               UtqMmaStage<BM, K2>& st)
+__device__ __forceinline__ void urtq_mma_fetch(const UrtqLinearParams& p, const UrtqLeaf& L, int64_t row0, int col0, int ntiles,
+                                               int tiles_n, int kt0, int kt_end, int wn, int wk, const UrtqMmaMeta<K2>& mt,
+                                               UrtqMmaStage<BM, K2>& st)
 {
     const int64_t kbase = 16 * static_cast<int64_t>(kt0) + 8 * (threadIdx.x & 7);
     const uint16_t* arow = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.lda + kbase;
     #pragma unroll
-    for (int i = 0; i < UtqMmaStage<BM, K2>::kRowsPerThread; ++i)
+    for (int i = 0; i < UrtqMmaStage<BM, K2>::kRowsPerThread; ++i)
     {
-        const int r = (threadIdx.x >> 3) + (kUtqThreads / 8) * i;
+        const int r = (threadIdx.x >> 3) + (kUrtqThreads / 8) * i;
         st.a[i] = make_uint4(0, 0, 0, 0);
         if (r < BM && row0 + r < p.m && kbase < 16 * static_cast<int64_t>(kt_end))
-            st.a[i] = *reinterpret_cast<const uint4*>(arow + utq_a16_row_offset(r, p.lda));
+            st.a[i] = *reinterpret_cast<const uint4*>(arow + urtq_a16_row_offset(r, p.lda));
     }
     if (wn < ntiles)
         #pragma unroll
@@ -349,17 +349,17 @@ __device__ __forceinline__ void utq_mma_fetch(const UtqLinearParams& p, const Ut
         {
             const int kt = kt0 + 2 * wk + h;
             if (kt < kt_end)
-                utq_mma_load_b<K2>(L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + wn) * 4 * K2, mt, st.w[h]);
+                urtq_mma_load_b<K2>(L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + wn) * 4 * K2, mt, st.w[h]);
         }
 }
 
 template <int BM, int K2>
-__device__ __forceinline__ void utq_mma_stage_a(UtqMmaSmem<BM>& sm, int buf, const UtqMmaStage<BM, K2>& st)
+__device__ __forceinline__ void urtq_mma_stage_a(UrtqMmaSmem<BM>& sm, int buf, const UrtqMmaStage<BM, K2>& st)
 {
     #pragma unroll
-    for (int i = 0; i < UtqMmaStage<BM, K2>::kRowsPerThread; ++i)
+    for (int i = 0; i < UrtqMmaStage<BM, K2>::kRowsPerThread; ++i)
     {
-        const int r = (threadIdx.x >> 3) + (kUtqThreads / 8) * i;
+        const int r = (threadIdx.x >> 3) + (kUrtqThreads / 8) * i;
         if (r < BM) *reinterpret_cast<uint4*>(&sm.s.a[buf][r][8 * (threadIdx.x & 7)]) = st.a[i];
     }
 }
@@ -367,14 +367,14 @@ __device__ __forceinline__ void utq_mma_stage_a(UtqMmaSmem<BM>& sm, int buf, con
 // The K loop of one block for one rate. Warp w: column tile wn = w % 4 of the group, k half wk = w / 4 (k tiles
 // 2 wk, 2 wk + 1 of every 4-tile step), all BM rows (BM / 16 m16 tiles). Its lanes decode the warp's B fragments from
 // the trellis words in registers (no shared-memory B); A comes from shared memory, double-buffered: one barrier per
-// step. utq_mma_stages register stages: the loads of step k + stages - 1 are in flight while step k's MMAs run. CUDA
+// step. urtq_mma_stages register stages: the loads of step k + stages - 1 are in flight while step k's MMAs run. CUDA
 // (128 rows): 3 (with 2, GB10 stalled on the A loads of the next step at 28 % issue, ncu f9f9bjiuBmq); gfx1201: 2 (VGPRs).
 template <int BM>
-constexpr int utq_mma_stages() { return PQX_HIP ? 2 : 3; }
+constexpr int urtq_mma_stages() { return PQX_HIP ? 2 : 3; }
 
 // The MMAs of k tile kt0 + ks (ks = 2 wk + h) of one warp: B decoded from the tile words w, A from shared buffer abuf
 template <int BM, int K2>
-__device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const UtqMmaMeta<K2>& mt, const __half (&abuf)[BM][kUtqMmaLd],
+__device__ __forceinline__ void urtq_mma_ktile(const UrtqMmaWords<K2>& w, const UrtqMmaMeta<K2>& mt, const __half (&abuf)[BM][kUrtqMmaLd],
                                                int ks, int lane, float (&acc)[BM / 16][8])
 {
     constexpr int MT = BM / 16;
@@ -382,19 +382,19 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
 #if defined(__GFX11__)
     // RDNA 3 / 3.5 (gfx11): each lane decodes half of K (k = 0..7 on lanes 0..15, k = 8..15 on lanes 16..31), then
     // exchanges with lane ^ 16 (same column lane & 15, warp-uniform active mask) to form the full half16 B operand.
-    const pqx_v8h b8 = utq_mma_decode_b<K2>(w, mt);
+    const pqx_v8h b8 = urtq_mma_decode_b<K2>(w, mt);
     uint32_t bh[4], peer[4], b16[8];
     __builtin_memcpy(bh, &b8, sizeof bh);
     #pragma unroll
     for (int j = 0; j < 4; ++j) peer[j] = pqx_shfl_xor(bh[j], 16);
-    utq_gfx11_combine_b16(lane, bh, peer, b16);
+    urtq_gfx11_combine_b16(lane, bh, peer, b16);
     pqx_v16h b;
     __builtin_memcpy(&b, b16, sizeof b);
     #pragma unroll
     for (int m = 0; m < MT; ++m)
     {
-        // kUtqMmaLd = 72 halves (144 B): rows are 16 B aligned, not 32 B aligned. Load two 16 B aligned uint4s.
-        const uint4* ap = reinterpret_cast<const uint4*>(&abuf[utq_gfx11_a_row(m, lane)][utq_gfx11_a_col(ks)]);
+        // kUrtqMmaLd = 72 halves (144 B): rows are 16 B aligned, not 32 B aligned. Load two 16 B aligned uint4s.
+        const uint4* ap = reinterpret_cast<const uint4*>(&abuf[urtq_gfx11_a_row(m, lane)][urtq_gfx11_a_col(ks)]);
         const uint4 a2[2] = { ap[0], ap[1] };
         pqx_v16h a;
         __builtin_memcpy(&a, a2, sizeof a);
@@ -406,7 +406,7 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
         for (int i = 0; i < 8; ++i) acc[m][i] = c[i];
     }
 #else
-    const pqx_v8h b = utq_mma_decode_b<K2>(w, mt);
+    const pqx_v8h b = urtq_mma_decode_b<K2>(w, mt);
     #pragma unroll
     for (int m = 0; m < MT; ++m)
     {
@@ -421,7 +421,7 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
 #endif
 #else
     uint32_t b[4];
-    utq_mma_decode_b<K2>(w, mt, b);
+    urtq_mma_decode_b<K2>(w, mt, b);
     const int g = lane >> 2, t = lane & 3;
     #pragma unroll
     for (int m = 0; m < MT; ++m)
@@ -440,25 +440,25 @@ __device__ __forceinline__ void utq_mma_ktile(const UtqMmaWords<K2>& w, const Ut
 // by cp.async into ring slot j % 3, two steps ahead; zero chunks past M and past the slice. One barrier per step: the
 // copies of step j have landed and slot (j - 1) % S is read.
 template <int BM, int K2>
-__device__ __forceinline__ void utq_mma_kloop(const UtqLinearParams& p, const UtqLeaf& L, UtqMmaSmem<BM>& sm, int64_t row0,
+__device__ __forceinline__ void urtq_mma_kloop(const UrtqLinearParams& p, const UrtqLeaf& L, UrtqMmaSmem<BM>& sm, int64_t row0,
                                                int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
                                                float (&acc)[BM / 16][8])
 {
     constexpr int S = 3;
     const int lane = threadIdx.x & 31;
-    const UtqMmaMeta<K2> mt(lane);
+    const UrtqMmaMeta<K2> mt(lane);
     const int steps = (kt_end - kt_beg + 3) / 4;
     const uint16_t* arows = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.lda;
     const auto issue = [&](int j)
     {
         const int slot = j % S, kt0 = kt_beg + 4 * j;
         #pragma unroll
-        for (int c = threadIdx.x; c < BM * 8; c += kUtqThreads)
+        for (int c = threadIdx.x; c < BM * 8; c += kUrtqThreads)
         {
             const int r = c >> 3;
             const int64_t k = 16 * static_cast<int64_t>(kt0) + 8 * (c & 7);
             const bool ok = row0 + r < p.m && k < 16 * static_cast<int64_t>(kt_end);
-            pqx_cp16z(&sm.s.a[slot][r][8 * (c & 7)], ok ? arows + utq_a16_row_offset(r, p.lda) + k : p.a16, ok);
+            pqx_cp16z(&sm.s.a[slot][r][8 * (c & 7)], ok ? arows + urtq_a16_row_offset(r, p.lda) + k : p.a16, ok);
         }
         if (threadIdx.x < 16 * K2)
         {
@@ -483,40 +483,40 @@ __device__ __forceinline__ void utq_mma_kloop(const UtqLinearParams& p, const Ut
             {
                 const int ks = 2 * wk + h;
                 if (kt0 + ks >= kt_end) continue;
-                UtqMmaWords<K2> w;
-                utq_mma_load_b<K2>(reinterpret_cast<const uint32_t*>(sm.s.tw[slot][wn + 4 * ks]), mt, w);
-                utq_mma_ktile<BM, K2>(w, mt, sm.s.a[slot], ks, lane, acc);
+                UrtqMmaWords<K2> w;
+                urtq_mma_load_b<K2>(reinterpret_cast<const uint32_t*>(sm.s.tw[slot][wn + 4 * ks]), mt, w);
+                urtq_mma_ktile<BM, K2>(w, mt, sm.s.a[slot], ks, lane, acc);
             }
     }
     pqx_cp_wait<0>();                                                 // no copy in flight when red reuses the ring
 }
 #else
 template <int BM, int K2>
-__device__ __forceinline__ void utq_mma_kloop(const UtqLinearParams& p, const UtqLeaf& L, UtqMmaSmem<BM>& sm, int64_t row0,
+__device__ __forceinline__ void urtq_mma_kloop(const UrtqLinearParams& p, const UrtqLeaf& L, UrtqMmaSmem<BM>& sm, int64_t row0,
                                                int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
                                                float (&acc)[BM / 16][8])
 {
     const int lane = threadIdx.x & 31;
-    const UtqMmaMeta<K2> mt(lane);
+    const UrtqMmaMeta<K2> mt(lane);
     if (kt_beg >= kt_end) return;
-    const auto step = [&](int kt0, int buf, UtqMmaStage<BM, K2>& cur, UtqMmaStage<BM, K2>& nxt) -> bool
+    const auto step = [&](int kt0, int buf, UrtqMmaStage<BM, K2>& cur, UrtqMmaStage<BM, K2>& nxt) -> bool
     {
         const bool more = kt0 + 4 < kt_end;
-        if (more) utq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt0 + 4, kt_end, wn, wk, mt, nxt);
+        if (more) urtq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt0 + 4, kt_end, wn, wk, mt, nxt);
         if (wn < ntiles)
             #pragma unroll
             for (int h = 0; h < 2; ++h)
             {
                 const int ks = 2 * wk + h;
-                if (kt0 + ks < kt_end) utq_mma_ktile<BM, K2>(cur.w[h], mt, sm.s.a[buf], ks, lane, acc);
+                if (kt0 + ks < kt_end) urtq_mma_ktile<BM, K2>(cur.w[h], mt, sm.s.a[buf], ks, lane, acc);
             }
-        if (more) utq_mma_stage_a<BM, K2>(sm, buf ^ 1, nxt);
+        if (more) urtq_mma_stage_a<BM, K2>(sm, buf ^ 1, nxt);
         __syncthreads();                                              // the next buffer is staged; this one is read
         return more;
     };
-    UtqMmaStage<BM, K2> s0{}, s1{};
-    utq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, mt, s0);
-    utq_mma_stage_a<BM, K2>(sm, 0, s0);
+    UrtqMmaStage<BM, K2> s0{}, s1{};
+    urtq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, mt, s0);
+    urtq_mma_stage_a<BM, K2>(sm, 0, s0);
     __syncthreads();
     for (int kt0 = kt_beg; ; kt0 += 8)
     {
@@ -528,27 +528,27 @@ __device__ __forceinline__ void utq_mma_kloop(const UtqLinearParams& p, const Ut
 
 // BM rows from row0 of the call
 template <int BM>
-__device__ __forceinline__ void utq_mma_body(const UtqLinearParams& p, int64_t row0)
+__device__ __forceinline__ void urtq_mma_body(const UrtqLinearParams& p, int64_t row0)
 {
     constexpr int MT = BM / 16;
-    __shared__ UtqMmaSmem<BM> sm;
+    __shared__ UrtqMmaSmem<BM> sm;
     __shared__ int s_e[BM];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = blockIdx.x, z = blockIdx.z;
-    const UtqLeaf L = utq_pick_leaf(p, utq_leaf_of_group(p, g));
-    const int col0 = (g - L.group_begin) * kUtqGroupCols, ntiles = (L.n - col0) / 16 < 4 ? (L.n - col0) / 16 : 4;
+    const UrtqLeaf L = urtq_pick_leaf(p, urtq_leaf_of_group(p, g));
+    const int col0 = (g - L.group_begin) * kUrtqGroupCols, ntiles = (L.n - col0) / 16 < 4 ? (L.n - col0) / 16 : 4;
     const int wn = warp & 3, wk = warp >> 2;
     const int tiles_k = p.k / 16, tiles_n = L.n / 16;
     int kt_beg, kt_end;
-    utq_slice(tiles_k, z, p.ksplit, kt_beg, kt_end);
-    for (int r = threadIdx.x; r < BM; r += kUtqThreads)
+    urtq_slice(tiles_k, z, p.ksplit, kt_beg, kt_end);
+    for (int r = threadIdx.x; r < BM; r += kUrtqThreads)
         s_e[r] = row0 + r < p.m ? p.row_exp[static_cast<int64_t>(L.su_idx) * p.m + row0 + r] : 0;
     float acc[MT][8];
     #pragma unroll
     for (int m = 0; m < MT; ++m)
         #pragma unroll
         for (int j = 0; j < 8; ++j) acc[m][j] = 0.0f;
-    UTQ_K2_SWITCH(L.k2, (utq_mma_kloop<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, acc)));
+    URTQ_K2_SWITCH(L.k2, (urtq_mma_kloop<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, acc)));
     __syncthreads();                                                  // the K loop's A reads are done: red reuses a
     if (wk == 1)
         #pragma unroll
@@ -557,7 +557,7 @@ __device__ __forceinline__ void utq_mma_body(const UtqLinearParams& p, int64_t r
             for (int j = 0; j < 8; ++j)
             {
                 int r, c;
-                utq_acc_pos(lane, j, r, c);
+                urtq_acc_pos(lane, j, r, c);
                 sm.red[16 * m + r][16 * wn + c] = acc[m][j];
             }
     __syncthreads();
@@ -568,7 +568,7 @@ __device__ __forceinline__ void utq_mma_body(const UtqLinearParams& p, int64_t r
         for (int j = 0; j < 8; ++j)
         {
             int r, c;
-            utq_acc_pos(lane, j, r, c);
+            urtq_acc_pos(lane, j, r, c);
             float& s = sm.red[16 * m + r][16 * wn + c];
             s = acc[m][j] + s;                                        // k half 0, then k half 1; this lane alone reads it back
         }
@@ -576,7 +576,7 @@ __device__ __forceinline__ void utq_mma_body(const UtqLinearParams& p, int64_t r
     for (int i = 0; i < 8 * MT; ++i)                                  // one copy of the exact epilogue
     {
         int r, c;
-        utq_acc_pos(lane, i & 7, r, c);
+        urtq_acc_pos(lane, i & 7, r, c);
         const int rr = 16 * (i >> 3) + r, lc = col0 + 16 * wn + c;
         const float s = sm.red[rr][16 * wn + c];
         const int64_t row = row0 + rr;
@@ -585,8 +585,8 @@ __device__ __forceinline__ void utq_mma_body(const UtqLinearParams& p, int64_t r
         if (p.ksplit > 1)
             p.partials[static_cast<int64_t>(z) * p.m * p.n_total + o] = s;
         else
-            utq_store_h16(p.out, o, s, utq_h2f(L.sv[lc], L.scale_bf16), s_e[rr], p.bias, L.col_offset + lc, p.out_fmt);
+            urtq_store_h16(p.out, o, s, urtq_h2f(L.sv[lc], L.scale_bf16), s_e[rr], p.bias, L.col_offset + lc, p.out_fmt);
     }
 }
 
-__global__ __launch_bounds__(kUtqThreads, 2) void utq_mma_small(UtqLinearParams p) { utq_mma_body<kUtqMSmall>(p, 0); }
+__global__ __launch_bounds__(kUrtqThreads, 2) void urtq_mma_small(UrtqLinearParams p) { urtq_mma_body<kUrtqMSmall>(p, 0); }

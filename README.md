@@ -1,7 +1,7 @@
 # pqx-ext
 
-`pqx_ext` 0.3.0 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
-It provides the serving and encoding kernels for **URTQ** (wire codec `utq1` / `utq1_cubic`, an unrotated cubic trellis codec with 14 rates
+`pqx_ext` 0.4.0 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
+It provides the serving and encoding kernels for **URTQ** (wire codec `urtq1` / `urtq1_cubic`, an unrotated cubic trellis codec with 14 rates
 from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring embedding sidecar kernels
 (n-gram hashing, coalesced POSIX `pread` gather, and GPU ring dequantization). At run time it requires only PyTorch.
 
@@ -20,19 +20,19 @@ from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring e
 
 | Module | Contents |
 |---|---|
-| `pqx_ext._utq` | URTQ (`utq1`) serving ABI v1: `UTQ1_ABI_VERSION`, `utq1_target`, `Utq1LinearPlan`, `Utq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4 |
+| `pqx_ext._urtq` | URTQ (`urtq1`) serving ABI v1: `URTQ1_ABI_VERSION`, `urtq1_target`, `Urtq1LinearPlan`, `Urtq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4 |
 | `pqx_ext._native_fp` | Native FP8 E4M3 weights with channel or 128 x 128 block scales, used through `pqx_ext.native_fp`: `native_fp_linear`, `native_fp_dequant`, `NativeFpMoePlan`, `native_fp_capabilities` |
 | `pqx_ext._ring` | Clean-room ring embedding sidecars: `ngram_hash_cpu`, `ngram_gather_cpu`, `ngram_gather_start_cpu`, `ngram_gather_wait_cpu`, and GPU `ngram_dequant` |
-| `pqx_ext._utq_encode` | URTQ (`utq1`) trellis encoder, imported on demand through `pqx_ext.encode` (not loaded by default). CUDA: `sm_120` and `sm_121a` only; ROCm: wave32 RDNA 3 / 3.5 / 4 |
+| `pqx_ext._urtq_encode` | URTQ (`urtq1`) trellis encoder, imported on demand through `pqx_ext.encode` (not loaded by default). CUDA: `sm_120` and `sm_121a` only; ROCm: wave32 RDNA 3 / 3.5 / 4 |
 
-`import pqx_ext` re-exports the public names of `_utq`, `_ring`, and `native_fp`, and provides `pqx_ext.info()`
-returning the build facts of each loaded module (`utq`, `native_fp`, and `ring`).
+`import pqx_ext` re-exports the public names of `_urtq`, `_ring`, and `native_fp`, and provides `pqx_ext.info()`
+returning the build facts of each loaded module (`urtq`, `native_fp`, and `ring`).
 
-## URTQ (`utq1` / `utq1_cubic`) kernels
+## URTQ (`urtq1` / `urtq1_cubic`) kernels
 
 All four compiled modules are built from clean-room sources under `csrc/` with `-DPQX_NO_VENDOR`. URTQ serves the 14
 rates `k2 = 2 * bits` in `2..14` and `16` (1 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
-`sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`). `utq1_target(device)` returns the matched native target
+`sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`). `urtq1_target(device)` returns the matched native target
 string or `""`; a plan refuses a device without matching native code.
 
 URTQ is a trellis-coded quantizer (Marcellin and Fischer, IEEE Trans. Commun. 38(1), 1990) on a bitshift trellis
@@ -42,20 +42,20 @@ and one cubic polynomial without reading any codebook table.
 - Wire: `trellis` I16 `[K/16, N/16, 8*k2]`, `su` `[K]` and `sv` `[N]` (F16 or BF16, one dtype per leaf), `K` and
   `N` multiples of 16. The 16-bit window of a weight ends at ring bit `((p+1)*k2)//2` (`csrc/trellis_ring.cuh`).
 - Codeword: `h = s * 0x83DCD12D`, `z` the byte sum of `h`, `t = FMA16(0x6400 + z, 0x16EE, 0xC131)`,
-  `C = RN16(t * FMA16(t, t, 1))`. Each kernel decodes in packed FP16 operations (`csrc/utq/utq_codeword.cuh`).
+  `C = RN16(t * FMA16(t, t, 1))`. Each kernel decodes in packed FP16 operations (`csrc/urtq/urtq_codeword.cuh`).
   The serving module uses IEEE FP32 (no fast math and no flush to zero).
-- `Utq1LinearPlan(trellises, su, sv, k2, act=[])`: 1 to 4 leaves of one input, each with its own scale dtype.
+- `Urtq1LinearPlan(trellises, su, sv, k2, act=[])`: 1 to 4 leaves of one input, each with its own scale dtype.
   - `run_into(x, out, work, bias=None)`: `M <= 8` rows use mode F32; larger batches use mode H16 (fused tiles up to
     `info()["tile_last_m"]`, then dequant-once dense/BLAS strips) or optional low-bit prefill activation formats
     (`bf16`, `fp8_e4m3`, `int8`, `nvfp4`, `iu4`) above 256 rows on native targets (`sm_121a`, `gfx1201`).
   - `columns_into(x, ids, out, work, bias=None)`: selected output columns (mode F32; invalid id yields `-inf`).
   - `decode_tiles_into(tile_ids, out)`: unscaled FP16 codewords `[G, K, 16]`, bit-exact (invalid id yields zeros).
   - `workspace_bytes(rows, selected)`, `resident_tensors()`, `info()`.
-- `Utq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit)`: routed MoE experts with
+- `Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit)`: routed MoE experts with
   device-side routing, F32 decode / sparse path and H16 prefill path, and deterministic FP32 slot-order reduction.
 - Every `*_into` call takes caller-owned workspace (256 B aligned, disjoint from inputs/outputs), allocates nothing,
   never synchronizes, and is CUDA/HIP graph capturable.
-- `pqx_ext.encode`: `utq_trellis_search`, `utq_trellis_search_workspace_bytes`, `utq_pack`, and `utq_codeword_table`,
+- `pqx_ext.encode`: `urtq_trellis_search`, `urtq_trellis_search_workspace_bytes`, `urtq_pack`, and `urtq_codeword_table`,
   compiled without fast math and without FMA contraction (`-fmad=false` / `-ffp-contract=off`) for CUDA/ROCm parity.
 
 ## Ring embedding sidecars (`pqx_ext._ring`)
@@ -94,8 +94,8 @@ Compiled objects get `-ffile-prefix-map` for the source tree (`/pqx-src`) and Py
 
 | Variable | Effect |
 |---|---|
-| `PQX_EXT_MODULES` | Comma-separated subset of `utq,utq_encode,native_fp,ring` (default: all four). Allowed only with `build_ext`. |
-| `TORCH_CUDA_ARCH_LIST` | CUDA targets. Default is `8.0;8.6;8.9;9.0`, plus `10.0;12.0` (nvcc >= 12.8) and `12.1a` (nvcc >= 12.9). `_utq_encode` builds for `12.0` and `12.1a` only. |
+| `PQX_EXT_MODULES` | Comma-separated subset of `urtq,urtq_encode,native_fp,ring` (default: all four). Allowed only with `build_ext`. |
+| `TORCH_CUDA_ARCH_LIST` | CUDA targets. Default is `8.0;8.6;8.9;9.0`, plus `10.0;12.0` (nvcc >= 12.8) and `12.1a` (nvcc >= 12.9). `_urtq_encode` builds for `12.0` and `12.1a` only. |
 | `PYTORCH_ROCM_ARCH` | ROCm targets (default `gfx1201;gfx1151`). Only wave32 RDNA targets `gfx10xx` to `gfx12xx` are accepted. |
 | `PQX_FORCE_PORTABLE_BITOPS` | `1` (ROCm) selects the exact integer forms in `csrc/pqx_compat.cuh` instead of AMD builtins. |
 | `PQX_EXT_COMPRESS` | `0` stores device code uncompressed (default `1`). |
@@ -109,9 +109,9 @@ Compiled objects get `-ffile-prefix-map` for the source tree (`/pqx-src`) and Py
   workflows, sdist, and wheels.
 - `tools/ptxas_gate.py` (CUDA) and `tools/hip_resource_gate.py` (ROCm): enforce zero register spills, zero stack
   frames / private scratch, and exact kernel rosters from `tools/kernel_rosters.json` for all four modules
-  (`utq`, `utq_encode`, `native_fp`, `ring`).
+  (`urtq`, `urtq_encode`, `native_fp`, `ring`).
 - `tools/test_pqx_compat_ref.cpp` and `tools/test_csrc_guards.py`: host C++17 verification of `pqx_compat.cuh`,
-  `pqx_bf16_math.cuh`, `trellis_ring.cuh`, `utq` / `native_fp` host guards, and `csrc/ring/ring_cpu.cpp`.
+  `pqx_bf16_math.cuh`, `trellis_ring.cuh`, `urtq` / `native_fp` host guards, and `csrc/ring/ring_cpu.cpp`.
 - `tools/test_packaging.py` and `tools/test_wheels_workflow.py`: torch-free tests of `setup.py` and CI workflows.
 
 ## License

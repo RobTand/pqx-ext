@@ -1,10 +1,11 @@
-"""UTQ oracle suite of pqx_ext (V0-V11 of the WS3 kernel spec and the R1 checks), on one supported GPU target.
-Usage: python -I tests/utq_oracle.py --reference UTQ_REFERENCE_PY --fixtures FIXTURE_DIR --out RESULT.json [--only V1,V2]
+"""URTQ oracle suite of pqx_ext (V0-V11 of the WS3 kernel spec and the R1 checks), on one supported GPU target.
+Usage: python -I tests/urtq_oracle.py --reference URTQ_REFERENCE_PY --fixtures FIXTURE_DIR --out RESULT.json [--only V1,V2]
 The reference is the NumPy encoder-contract module (unpack, values, pack, decode, encode_ring); the fixture directory holds
 one K<rate>/ directory per rate (model.safetensors, expected.npz). Exit 0 when every selected test passes."""
 import argparse
 import hashlib
 import json
+import re
 import runpy
 import struct
 import sys
@@ -64,7 +65,7 @@ def ref_tiles(ref, trellis: np.ndarray, k2: int) -> np.ndarray:
 
 
 def plan_of(trellis, su, sv, k2):
-    return pqx_ext.Utq1LinearPlan([trellis], [su], [sv], [k2])
+    return pqx_ext.Urtq1LinearPlan([trellis], [su], [sv], [k2])
 
 
 def rand_leaf(rng, K, N, k2, sdt=torch.float16):
@@ -130,7 +131,7 @@ def v0(ref, fixtures):
             tr, su, sv = ftz_leaf(K, 16, su0, sv0)
             if zeros:
                 sv[1], sv[2] = -0.0, 0.0
-            plan = pqx_ext.Utq1LinearPlan([tr], [su], [sv], [4])
+            plan = pqx_ext.Urtq1LinearPlan([tr], [su], [sv], [4])
             C = c_matrix(ref, tr, 4)
             for M in (1, 5, 9, 64):
                 xs = np.zeros((M, K), np.float32)
@@ -177,13 +178,15 @@ def v0(ref, fixtures):
 @test("V8s")
 def v8s(ref, fixtures):
     """An underfilled projection splits K: info() reports the factor, the workspace is nonzero, the replay of the captured
-    graph launches the route kernel and utq_splitk_reduce, and replays equal eager runs bit for bit (one fixed reduction
+    graph launches the route kernel and urtq_splitk_reduce, and replays equal eager runs bit for bit (one fixed reduction
     order). The wide control neither splits nor needs workspace nor launches the reducer."""
     rng = np.random.default_rng(88)
     res, ok = {}, True
     slots = plan_of(*rand_leaf(rng, 256, 64, 8), 8).info()["slots_gemv_r1"]
     wide = 64 * 2 * slots                                              # 2 x slots groups: two full waves, no split
-    for name, K, ns, k2s, M, split in (("narrow 5120x48 M=1", 5120, [48], [12], 1, True), ("narrow 5120x48 M=4", 5120, [48], [16], 4, True),
+    for name, K, ns, k2s, M, split in (("narrow 5120x48 M=1 k2=12", 5120, [48], [12], 1, True),
+                                       ("narrow 5120x48 M=1 k2=6 (lo)", 5120, [48], [6], 1, True),
+                                       ("narrow 5120x48 M=4", 5120, [48], [16], 4, True),
                                        ("narrow 5120x48 M=8", 5120, [48], [6], 8, True), ("narrow 5120x48 MMA M=16", 5120, [48], [9], 16, True),
                                        ("wave tail 2560x9728 M=1", 2560, [9728], [6], 1, None),
                                        (f"control 256x{wide} M=1 (two waves)", 256, [wide], [8], 1, False)):
@@ -212,17 +215,22 @@ def v8s(ref, fixtures):
             torch.cuda.synchronize()
             same = same and torch.equal(a.view(torch.int16), out.view(torch.int16))
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            torch.cuda.synchronize()
             g.replay()
             torch.cuda.synchronize()
+            if getattr(torch.version, "hip", None) is not None:
+                time.sleep(0.005)
         names = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
-        reducer = sum("utq_splitk_reduce" in n for n in names)
-        route = sum(("utq_gemv_r" in n) or ("utq_mma_" in n) for n in names)
+        want_kernel = (f"urtq_gemv_lo_r{M}" if max(k2s) <= 8 else f"urtq_gemv_r{M}") if M <= 8 else "urtq_mma_small"
+        pat = re.compile(rf"\b{re.escape(want_kernel)}\b")
+        reducer = sum(bool(re.search(r"\burtq_splitk_reduce\b", n)) for n in names)
+        route = sum(bool(pat.search(n)) for n in names)
         y64, S, sv, A = lin.reference(x)
         mx = bound_check(f64(out), y64, S, sv, A, K, "bf16", "F32" if M <= 8 else "H16", depth_f32(K) if M <= 8 else K)[0]
-        row = {"ksplit": ks, "workspace": need, "replay_reducer_launches": reducer, "replay_route_launches": route,
-               "replay_equals_eager": same, "ratio_max": round(mx, 4)}
+        row = {"ksplit": ks, "workspace": need, "want_kernel": want_kernel, "replay_reducer_launches": reducer,
+               "replay_route_launches": route, "replay_equals_eager": same, "ratio_max": round(mx, 4)}
         want_split = ks > 1 if split is None else split
-        row["pass"] = bool(same and mx <= 1.0 and route >= 1 and ((ks > 1 and need > 0 and reducer == 1) if want_split else
+        row["pass"] = bool(same and mx <= 1.0 and route == 1 and ((ks > 1 and need > 0 and reducer == 1) if want_split else
                                                                   (ks == 1 and need == 0 and reducer == 0)) and (split is None or (ks > 1) == split))
         ok = ok and row["pass"]
         res[name] = row
@@ -233,7 +241,7 @@ def v8s(ref, fixtures):
 @test("V1")
 def v1(ref, fixtures):
     out = torch.empty(65536, dtype=torch.float16, device=DEV)
-    pqx_ext._utq._codeword_into(out)
+    pqx_ext._urtq._codeword_into(out)
     torch.cuda.synchronize()
     dev = bits16(out)
     want = ref.values(np.arange(65536)).view(np.uint16)
@@ -271,7 +279,7 @@ def v2(ref, fixtures):
         zb = z.view(np.uint16)
         ok = (np.array_equal(o[0], zb[:, :16]) and np.array_equal(o[1], zb[:, 16:]) and np.array_equal(o[4], zb[:, 16:])
               and not o[2].any() and not o[3].any() and not o[5].any())
-        marker_ok = st["proj.utq1"].tobytes() == b"UTQ1"
+        marker_ok = st["proj.urtq1"].tobytes() == struct.pack("<I", 0x31515455)
         rows[f"k2={k2}"] = {"bit_exact": bool(ok), "marker": marker_ok, "payload_bytes": int(sum(a.nbytes for a in st.values()))}
     return {"rates": rows, "pass": all(r["bit_exact"] and r["marker"] for r in rows.values())}
 
@@ -301,7 +309,7 @@ def v7(ref, fixtures):
     """Each refusal must name its rule (an aligned, contiguous, correctly shaped operand except for the one defect)."""
     rng = np.random.default_rng(7)
     tr, su, sv = rand_leaf(rng, 64, 48, 6)
-    P = pqx_ext.Utq1LinearPlan
+    P = pqx_ext.Urtq1LinearPlan
     wide = torch.from_numpy(rng.integers(-32768, 32768, (4, 3, 96), dtype=np.int16)).to(DEV)
     cases = {
         "k2 15": (lambda: P([tr], [su], [sv], [15]), "k2 must be in 2..14 or 16"),
@@ -340,14 +348,14 @@ def v7(ref, fixtures):
         "sm_80": 3, "sm_86": 4, "sm_89": 5, "sm_90": 6, "sm_120": 7,
         "gfx1151": 8, "gfx1100": 9,
     }
-    cur_target = pqx_ext.utq1_target(0)
+    cur_target = pqx_ext.urtq1_target(0)
     info = plan.info()
     res["info"] = (info["abi"] == 1 and info["target"] == target_codes.get(cur_target, -1) and info["m_gemv"] == 8
                    and all(f"ksplit_m{m}" in info for m in (1, 2, 4, 8)) and (mixed.info()["scale_bf16_0"], mixed.info()["scale_bf16_1"]) == (0, 1))
     res["per-leaf dtype: two su rows"] = mixed.info()["num_su"] == 2
     res["resident"] = [t.data_ptr() for t in plan.resident_tensors()] == [tr.data_ptr(), su.data_ptr(), sv.data_ptr()]
-    res["target"] = cur_target in target_codes and pqx_ext.utq1_target(-1) == "" and pqx_ext.utq1_target(99) == ""
-    res["abi_version"] = pqx_ext.UTQ1_ABI_VERSION == 1
+    res["target"] = cur_target in target_codes and pqx_ext.urtq1_target(-1) == "" and pqx_ext.urtq1_target(99) == ""
+    res["abi_version"] = pqx_ext.URTQ1_ABI_VERSION == 1
     return {"cases": res, "pass": all(res.values())}
 
 
@@ -434,7 +442,7 @@ class Linear:
             sv = (sv.float() * sv_scale).to(sdt)
             self.leaves.append((tr, su, sv))
             self.C.append(c_matrix(ref, tr, k2))
-        self.plan = pqx_ext.Utq1LinearPlan([l[0] for l in self.leaves], [l[1] for l in self.leaves],
+        self.plan = pqx_ext.Urtq1LinearPlan([l[0] for l in self.leaves], [l[1] for l in self.leaves],
                                             [l[2] for l in self.leaves], list(k2s))
         self.K, self.N = K, sum(ns)
 
@@ -613,7 +621,7 @@ def v4k(ref, fixtures):
         sv = torch.ones(256, dtype=torch.float16, device=DEV)
         lin = Linear.__new__(Linear)
         lin.leaves, lin.C, lin.k2s, lin.K, lin.N = [(tr, su, sv)], [c_matrix(ref, tr, k2)], [k2], K, 256
-        lin.plan = pqx_ext.Utq1LinearPlan([tr], [su], [sv], [k2])
+        lin.plan = pqx_ext.Urtq1LinearPlan([tr], [su], [sv], [k2])
         xs = rng.integers(1, 960, (M, K)) / 64.0 * (sign if sign > 0 else rng.choice([-1, 1], (M, K)))
         xs[:, 0] = 15.0                                                  # A = 15 in every row: e = 3 - 13, operands exact
         x = torch.from_numpy(xs.astype(np.float32)).to(DEV, torch.float16)
@@ -662,7 +670,7 @@ def v6(ref, fixtures):
         su0, sv0 = su.clone(), sv.clone()
         su0[::3] = 0
         sv0[::5] = 0
-        p = pqx_ext.Utq1LinearPlan([tr], [su0], [sv0], [6])
+        p = pqx_ext.Urtq1LinearPlan([tr], [su0], [sv0], [6])
         out = torch.empty(M, 64, dtype=torch.float32, device=DEV)
         p.run_into(rand_x(rng, M, 512, "f16"), out, torch.empty(max(p.workspace_bytes(M, -1), 1), dtype=torch.uint8, device=DEV), None)
         res[f"zero sv -> 0 (M={M})"] = bool((out[:, ::5] == 0).all())
@@ -750,7 +758,7 @@ def v7b(ref, fixtures):
     rng = np.random.default_rng(71)
     tr, su, sv = rand_leaf(rng, 5120, 48, 8)
     plan = plan_of(tr, su, sv, 8)
-    two = pqx_ext.Utq1LinearPlan([tr, tr], [su, su], [sv, sv], [8, 8])
+    two = pqx_ext.Urtq1LinearPlan([tr, tr], [su, su], [sv, sv], [8, 8])
     x = rand_x(rng, 2, 5120, "bf16")
     out = torch.empty(2, 48, dtype=torch.bfloat16, device=DEV)
     need = plan.workspace_bytes(2, -1)
@@ -862,7 +870,7 @@ def v11b(ref, fixtures):
     return {"cases": res, "pass": all(res.values())}
 
 
-# ---------------------------------------------------------------- V6m / V8m: routed experts (Utq1MoePlan)
+# ---------------------------------------------------------------- V6m / V8m: routed experts (Urtq1MoePlan)
 # The FP64 reference emulates every rounding the routed kernels make that the bound would otherwise have to cover
 # (the FP32 input products, the FP32 input had128, the FP16 operands of mode H16 and the RN16 legacy weights), then
 # checks the three intermediates the kernels store, each against its own sound bound: act (the activation of gate and
@@ -876,7 +884,7 @@ def hadamard128() -> np.ndarray:
 
 
 def unpack_any(tr: np.ndarray, k2: int) -> np.ndarray:
-    """The 256 ring windows of every tile for any k2 2..16 (the reference unpack, without its UTQ rate list)."""
+    """The 256 ring windows of every tile for any k2 2..16 (the reference unpack, without its URTQ rate list)."""
     end = np.arange(1, 257) * k2 // 2
     words = np.ascontiguousarray(tr).view("<u4").astype(np.uint64)
     pairs = (np.roll(words, 1, axis=-1) << np.uint64(32)) | words
@@ -1038,7 +1046,7 @@ def interval_ratio(v, lo, hi, ev):
 
 
 def moe_layout(E, S, Ia):
-    """Byte offsets of act [S, Ia] and y [S, H] in the workspace (Utq1MoePlan::layout, 256 B parts)."""
+    """Byte offsets of act [S, Ia] and y [S, H] in the workspace (Urtq1MoePlan::layout, 256 B parts)."""
     al = lambda b: -(-b // 256) * 256
     act = al((E + 1) * 4) + al(S * 4) + al(S * 8)
     return act, act + al(S * Ia * 4)
@@ -1065,12 +1073,14 @@ class MoeCase:
             g2l[rng.permutation(Eg)[:E]] = np.arange(E)
         self.g2l = g2l
         self.planes = (tr_l, su_l, sv_l)
-        self.plan = pqx_ext.Utq1MoePlan(tr_l, su_l, sv_l, cod, k2l, rotl, torch.from_numpy(g2l).to(DEV), H, I, topk, act, limit)
+        self.staged = all(c == 1 and r == 0 for c, r in zip(cod, rotl))
+        self.k2_max = max(k2l)
+        self.plan = pqx_ext.Urtq1MoePlan(tr_l, su_l, sv_l, cod, k2l, rotl, torch.from_numpy(g2l).to(DEV), H, I, topk, act, limit)
 
     def run(self, x, ids, w):
         M = x.shape[0]
         out = torch.empty(M, self.H, dtype=x.dtype, device=DEV)
-        work = torch.empty(max(self.plan.workspace_bytes(M), 1), dtype=torch.uint8, device=DEV)
+        work = torch.full((max(self.plan.workspace_bytes(M), 1),), 0xFF, dtype=torch.uint8, device=DEV)
         self.plan.run_into(x, ids, w, out, work)
         torch.cuda.synchronize()
         return out, work
@@ -1078,7 +1088,7 @@ class MoeCase:
     def check(self, x, ids, w, out, work):
         """Ratios (each <= 1 to pass) of act, y and out against their bounds, and the cast class of out."""
         M, S = x.shape[0], x.shape[0] * self.topk
-        mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Utq1MoePlan::moe_h16
+        mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Urtq1MoePlan::moe_h16
         xs, ids_np, ws = f64(x), ids.cpu().numpy().astype(np.int64).reshape(-1), f64(w).reshape(-1)
         a_off, y_off = moe_layout(self.E, S, self.Ia)
         act_f32 = work[a_off:a_off + S * self.Ia * 4].view(torch.float32).view(S, self.Ia).cpu().numpy()
@@ -1112,7 +1122,7 @@ class MoeCase:
             ydev_s = ydev_f32[s].astype(np.float64)
             r_y.append(ratios(ydev_s, y, ey).reshape(-1) if classes_ok(ydev_s, y) else np.array([np.inf]))
         wy = np.zeros((S, self.H), dtype=np.float64)
-        wy[active] = ws[active, None] * ydev_f32[active].astype(np.float64)
+        wy[active] = ws[active, None] * ydev_f32.astype(np.float64)[active]
         wy = wy.reshape(M, self.topk, self.H)
         ref_out = wy.sum(1)
         b = gamma(2 * self.topk) * np.abs(wy).sum(1)
@@ -1164,22 +1174,24 @@ def routes(rng, case, M, kind="uniform", ids_i64=False, wdt=torch.float32, inact
     return (torch.from_numpy(ids if ids_i64 else ids.astype(np.int32)).to(DEV), torch.from_numpy(w).to(DEV, wdt))
 
 
-PASS_ROWS = 512                                                       # token rows of one pass of Utq1MoePlan
+PASS_ROWS = 2048                                                      # default pass capacity (Urtq1MoePlan::kUrtqMoePassRows)
 
 
 def moe_run_check(case, rng, M, xdt, kind="uniform", x_scale=1.0, **kw):
     """One call checked against the bounds. Above one pass (the workspace keeps the last pass only) every pass must equal
     the standalone call of its rows bit for bit (the same mode, H16), and a first, a middle and the last pass are
-    checked against the bounds."""
+    checked against the bounds. For moderate multi-pass calls, also observes exact urtq_moe_route pass launches."""
     x = rand_x(rng, M, case.H, xdt, x_scale)
     ids, w = routes(rng, case, M, kind, **kw)
     out, work = case.run(x, ids, w)
     if M <= PASS_ROWS:
         r = case.check(x, ids, w, out, work)
     else:
-        starts, r, same = list(range(0, M, PASS_ROWS)), None, True
+        n_passes = -(-M // PASS_ROWS)
+        pass_len = -(-M // n_passes)                                   # balanced passes matching Urtq1MoePlan::run_into
+        starts, r, same = list(range(0, M, pass_len)), None, True
         for i, m0 in enumerate(starts):
-            m1 = min(M, m0 + PASS_ROWS)
+            m1 = min(M, m0 + pass_len)
             xs, ii, ww = x[m0:m1].contiguous(), ids[m0:m1].contiguous(), w[m0:m1].contiguous()
             o, wk = case.run(xs, ii, ww)
             same = same and torch.equal(o.view(torch.int16), out[m0:m1].view(torch.int16))
@@ -1187,7 +1199,18 @@ def moe_run_check(case, rng, M, xdt, kind="uniform", x_scale=1.0, **kw):
                 ri = case.check(xs, ii, ww, o, wk)
                 r = ri if r is None else {**r, **{k: max(r[k], ri[k]) for k in ("act", "y", "out")},
                                           "pad_zero": r["pad_zero"] and ri["pad_zero"], "cast_class": r["cast_class"] and ri["cast_class"]}
-        r.update(passes=len(starts), passes_bitwise=bool(same), cast_class=r["cast_class"] and same)
+        route_ok = True
+        if M <= 8192:
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                torch.cuda.synchronize()
+                case.plan.run_into(x, ids, w, out, work)
+                torch.cuda.synchronize()
+                if getattr(torch.version, "hip", None) is not None:
+                    time.sleep(0.005)
+            route_launches = sum(1 for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA and "urtq_moe_route" in e.name)
+            route_ok = (route_launches == len(starts))
+            r["route_launches"] = route_launches
+        r.update(passes=len(starts), passes_bitwise=bool(same), cast_class=r["cast_class"] and same and route_ok)
     r["pass"] = r["act"] <= 1 and r["y"] <= 1 and r["out"] <= 1 and r["pad_zero"] and r["cast_class"]
     if kind == "remote":
         r["empty_rank_zero"] = bool((out == 0).all())
@@ -1200,8 +1223,8 @@ def v6m(ref, fixtures):
     rng = np.random.default_rng(61)
     rows, ok = [], True
     specs = [
-        ("uniform utq silu L=7", dict(E=6, Eg=9, H=256, I=384, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[6, 9, 12]), (5, 40), "bf16", {}),
-        ("mixed utq/mul1 silu, rotated down", dict(E=8, Eg=12, H=256, I=400, topk=4, act="silu", limit=0.0, codecs=[1, 0, 0, 1, 0, 0],
+        ("uniform urtq silu L=7", dict(E=6, Eg=9, H=256, I=384, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[6, 9, 12]), (5, 40), "bf16", {}),
+        ("mixed urtq/mul1 silu, rotated down", dict(E=8, Eg=12, H=256, I=400, topk=4, act="silu", limit=0.0, codecs=[1, 0, 0, 1, 0, 0],
                                                     rots=[0, 3, 3, 0, 1, 2], k2s=[4, 8, 13, 9, 16, 5]), (6, 33), "f16", {}),
         ("mixed gelu_tanh", dict(E=4, Eg=4, H=384, I=256, topk=2, act="gelu_tanh", limit=0.0, codecs=[0, 1, 0], rots=[3, 0, 3], k2s=[6, 14, 7]), (3, 17), "bf16", {}),
         ("relu2_no_mul mixed", dict(E=5, Eg=7, H=128, I=512, topk=3, act="relu2_no_mul", limit=0.0, codecs=[1, 0], rots=[0, 3], k2s=[10, 4]), (2, 9), "f16", {}),
@@ -1235,18 +1258,56 @@ def v6m(ref, fixtures):
         r = moe_run_check(sat, rng, M, "f16")
         ok = ok and r["pass"] and r["saturated"] > 0
         rows.append({"case": "saturation (f16 out)", "M": M, **r})
+    # Exact bitwise parity of active FP32 y slots and final out: fused direct-slot (M=2, 4*S=32 < E=64) vs routed unfused F32 (M=9, S=36 <= 4*E=256)
+    fused_case = MoeCase(ref, rng, E=64, Eg=68, H=256, I=256, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[2, 5, 8])
+    xf = rand_x(rng, 9, 256, "bf16")
+    ids_f_np = rng.integers(0, 64, (9, 4), dtype=np.int32)
+    ids_f_np[0] = np.array([7, 7, -1, 66], dtype=np.int32)                  # duplicate + invalid + remote
+    ids_f_np[1] = np.array([0, 63, 19, 19], dtype=np.int32)
+    wf_np = rng.uniform(0.1, 1.0, (9, 4)).astype(np.float32)
+    wf_np[1, 2] = 0.0                                                       # zero-weight inactive slot
+    ids_f = torch.from_numpy(ids_f_np).to(DEV)
+    wf = torch.from_numpy(wf_np).to(DEV)
+    out_r9, work_r9 = fused_case.run(xf, ids_f, wf)
+    chk_r9 = fused_case.check(xf, ids_f, wf, out_r9, work_r9)
+    out_f2, work_f2 = fused_case.run(xf[:2].contiguous(), ids_f[:2].contiguous(), wf[:2].contiguous())
+    chk_f2 = fused_case.check(xf[:2].contiguous(), ids_f[:2].contiguous(), wf[:2].contiguous(), out_f2, work_f2)
+    _, y_off_r9 = moe_layout(fused_case.E, 9 * fused_case.topk, fused_case.Ia)
+    _, y_off_f2 = moe_layout(fused_case.E, 2 * fused_case.topk, fused_case.Ia)
+    y_r9_i32 = work_r9[y_off_r9:y_off_r9 + 9 * fused_case.topk * fused_case.H * 4].view(torch.int32).view(9 * fused_case.topk, fused_case.H).cpu().numpy()
+    y_f2_i32 = work_f2[y_off_f2:y_off_f2 + 2 * fused_case.topk * fused_case.H * 4].view(torch.int32).view(2 * fused_case.topk, fused_case.H).cpu().numpy()
+    gid2 = ids_f_np[:2].astype(np.int64).reshape(-1)
+    loc2 = np.where((gid2 >= 0) & (gid2 < fused_case.Eg), fused_case.g2l[np.clip(gid2, 0, fused_case.Eg - 1)], -1)
+    act2 = (loc2 >= 0) & (wf_np[:2].reshape(-1) != 0.0)
+    y_bit_exact = bool(act2.any() and np.array_equal(y_f2_i32[act2], y_r9_i32[:2 * fused_case.topk][act2]))
+    out_bit_exact = bool(torch.equal(out_f2.view(torch.int16), out_r9[:2].view(torch.int16)))
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof_f2:
+        torch.cuda.synchronize()
+        fused_case.plan.run_into(xf[:2].contiguous(), ids_f[:2].contiguous(), wf[:2].contiguous(), out_f2, work_f2)
+        torch.cuda.synchronize()
+        if getattr(torch.version, "hip", None) is not None:
+            time.sleep(0.005)
+    f2_evts = [e.name for e in prof_f2.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    fused_launched = any("urtq_moe_down_reduce_lo_r1" in n for n in f2_evts) and not any("urtq_moe_reduce" in n for n in f2_evts)
+    fused_parity_ok = (chk_f2["act"] <= 1 and chk_f2["y"] <= 1 and chk_f2["out"] <= 1 and chk_f2["pad_zero"] and chk_f2["cast_class"]
+                       and chk_r9["act"] <= 1 and chk_r9["y"] <= 1 and chk_r9["out"] <= 1 and chk_r9["pad_zero"] and chk_r9["cast_class"]
+                       and y_bit_exact and out_bit_exact and fused_launched)
+    ok = ok and fused_parity_ok
+    rows.append({"case": "fused_direct_vs_routed_bitwise", "M": 2, "M_routed": 9, "y_bit_exact": y_bit_exact,
+                 "out_bit_exact": out_bit_exact, "fused_launched": fused_launched, "active_slots": int(act2.sum()),
+                 "y_ratio": chk_f2["y"], "out_ratio": chk_f2["out"], "pass": bool(fused_parity_ok)})
     table = MoeCase(ref, rng, E=32, Eg=32, H=128, I=128, topk=4, act="silu", limit=0.0, codecs=[1], rots=[0], k2s=[8]).exact_table_bytes()
     table2 = MoeCase(ref, rng, E=3, Eg=5, H=128, I=128, topk=1, act="relu2_no_mul", limit=0.0, codecs=[1], rots=[0], k2s=[6]).exact_table_bytes()
-    bad = {"rotation on utq1": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [1] * 3,
+    bad = {"rotation on urtq1": (lambda: pqx_ext.Urtq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [1] * 3,
                                                               torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 1, "silu", 0.0),
-                                  "rotation 0 for utq1"),
-           "limit with relu2": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 2 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 2, [8] * 2, [0] * 2,
+                                  "rotation 0 for urtq1"),
+           "limit with relu2": (lambda: pqx_ext.Urtq1MoePlan(*([[t] * 2 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 2, [8] * 2, [0] * 2,
                                                              torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 1, "relu2_no_mul", 1.0), "limit must be 0"),
-           "topk 33": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
+           "topk 33": (lambda: pqx_ext.Urtq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
                                                     torch.zeros(1, dtype=torch.int64, device=DEV), 128, 128, 33, "silu", 0.0), "topk must be in [1, 32]"),
-           "g2l repeats a local expert": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
+           "g2l repeats a local expert": (lambda: pqx_ext.Urtq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
                                                                        torch.zeros(2, dtype=torch.int64, device=DEV), 128, 128, 1, "silu", 0.0), "appears twice in g2l"),
-           "g2l out of range": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
+           "g2l out of range": (lambda: pqx_ext.Urtq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [0] * 3,
                                                              torch.tensor([1], dtype=torch.int64, device=DEV), 128, 128, 1, "silu", 0.0), "is not -1 or a local expert id")}
     refusals = {k: refused(fn, m) for k, (fn, m) in bad.items()}
     ok = ok and table["pass"] and table2["pass"] and all(refusals.values())
@@ -1275,12 +1336,13 @@ def v6l(ref, fixtures):
 
 @test("V6p")
 def v6p(ref, fixtures):
-    """Prefill: the F32 / H16 boundary (M 8 / 9), LFM2.5-8B-A1B shapes (H 2048, I 1792, E 32, topk 4, silu) at M 1 .. 2048,
-    and 2,097,088 .. 2,097,127 rows (4,096 passes; the old single-grid limit of 65,535 chunks of 32 slots)."""
+    """Prefill: the F32 / H16 boundary (M 8 / 9), LFM2.5-8B-A1B shapes (H 2048, I 1792, E 32, topk 4, silu) across the
+    default pass boundary (M 1 .. 2048 single pass, M 2049 two passes), and 2,097,088 .. 2,097,127 rows (1,024 passes
+    at kUrtqMoePassRows = 2048; above the old single-grid limit of 65,535 chunks of 32 slots)."""
     rng = np.random.default_rng(67)
     rows, ok = [], True
     lfm = MoeCase(ref, rng, E=32, Eg=32, H=2048, I=1792, topk=4, act="silu", limit=0.0, codecs=[1], rots=[0], k2s=[8, 9, 10], sdt=torch.bfloat16)
-    for M in (1, 8, 9, 64, 256, 1024, 2048):
+    for M in (1, 8, 9, 64, 256, 1024, 2048, 2049):
         t0 = time.time()
         r = moe_run_check(lfm, rng, M, "bf16")
         ok = ok and r["pass"]
@@ -1289,13 +1351,14 @@ def v6p(ref, fixtures):
     for M in (65534 * 32, 65534 * 32 + 1, 65535 * 32 + 7):              # chunks = ceil(M / 32) + 1 = 65535, 65536, 65537
         r = moe_run_check(tiny, rng, M, "f16", inactive=False)
         ok = ok and r["pass"]
-        rows.append({"case": "chunk grid", "M": M, "chunks": -(-M // 32) + 1, **r})
+        rows.append({"case": "chunk grid", "M": M, "chunks": -(-M // 32) + 1, "passes_at_2048": -(-M // PASS_ROWS), **r})
     return {"cases": rows, "pass": bool(ok)}
 
 
 @test("V8m")
 def v8m(ref, fixtures):
-    """Graph capture and replay of both routes (F32 M = 4, H16 M = 40) with new ids, weights and x per replay."""
+    """Graph capture and replay of mixed routes (F32 M = 4, H16 M = 40) AND fused staged k2<=8 direct-slot decode (M = 2)
+    with new ids, weights and x per replay (verifying both out and active FP32 y slots)."""
     rng = np.random.default_rng(62)
     case = MoeCase(ref, rng, E=8, Eg=10, H=256, I=384, topk=4, act="silu", limit=7.0, codecs=[1, 0], rots=[0, 3], k2s=[6, 9])
     res = {}
@@ -1317,6 +1380,61 @@ def v8m(ref, fixtures):
         res[f"graph replay M={M}"] = graph_case(fn, mutate)
         outs = [bits16(fn().clone()) for _ in range(10)]
         res[f"ten runs M={M}"] = all(np.array_equal(o, outs[0]) for o in outs)
+    # Uniform staged k2 <= 8 fused direct-slot decode graph capture + replay (4*S=32 < E=64 -> fused on both CUDA & HIP)
+    fcase = MoeCase(ref, rng, E=64, Eg=68, H=256, I=256, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[4, 6, 8])
+    Mf = 2
+    xf = rand_x(rng, Mf, 256, "bf16")
+    idsf = torch.zeros(Mf, 4, dtype=torch.int32, device=DEV)
+    wf = torch.ones(Mf, 4, dtype=torch.float32, device=DEV)
+    outf = torch.empty(Mf, 256, dtype=torch.bfloat16, device=DEV)
+    workf = torch.full((fcase.plan.workspace_bytes(Mf),), 0xFF, dtype=torch.uint8, device=DEV)
+    _, y_off_f = moe_layout(fcase.E, Mf * fcase.topk, fcase.Ia)
+    # Warmup and prove urtq_moe_down_reduce_lo_r1 actually executes for this plan/shape
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof_g:
+        torch.cuda.synchronize()
+        fcase.plan.run_into(xf, idsf, wf, outf, workf)
+        torch.cuda.synchronize()
+        if getattr(torch.version, "hip", None) is not None:
+            time.sleep(0.005)
+    g_evts = [e.name for e in prof_g.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    res["fused M=2 kernel launched"] = any("urtq_moe_down_reduce_lo_r1" in n for n in g_evts) and not any("urtq_moe_reduce" in n for n in g_evts)
+    s_cap = torch.cuda.Stream()
+    s_cap.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_cap):
+        fcase.plan.run_into(xf, idsf, wf, outf, workf)
+    torch.cuda.current_stream().wait_stream(s_cap)
+    gf = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gf):
+        fcase.plan.run_into(xf, idsf, wf, outf, workf)
+    fused_graph_ok = True
+    for rep in range(5):
+        ids_np = rng.integers(-1, 69, (Mf, 4), dtype=np.int32)
+        if rep == 0:
+            ids_np[0] = np.array([5, 5, -1, 67], dtype=np.int32)
+        w_np = rng.uniform(0.0, 1.0, (Mf, 4)).astype(np.float32)
+        if rep == 1:
+            w_np[0, 1] = 0.0
+        idsf.copy_(torch.from_numpy(ids_np))
+        wf.copy_(torch.from_numpy(w_np))
+        xf.copy_(rand_x(rng, Mf, 256, "bf16"))
+        workf.fill_(0xFF)
+        gf.replay()
+        torch.cuda.synchronize()
+        a_out = outf.detach().clone()
+        a_y = workf[y_off_f:y_off_f + Mf * fcase.topk * fcase.H * 4].view(torch.int32).view(Mf * fcase.topk, fcase.H).detach().clone()
+        work_e = torch.full((fcase.plan.workspace_bytes(Mf),), 0xFF, dtype=torch.uint8, device=DEV)
+        out_e = torch.empty_like(outf)
+        fcase.plan.run_into(xf, idsf, wf, out_e, work_e)
+        torch.cuda.synchronize()
+        b_y = work_e[y_off_f:y_off_f + Mf * fcase.topk * fcase.H * 4].view(torch.int32).view(Mf * fcase.topk, fcase.H)
+        gid_r = ids_np.astype(np.int64).reshape(-1)
+        loc_r = np.where((gid_r >= 0) & (gid_r < fcase.Eg), fcase.g2l[np.clip(gid_r, 0, fcase.Eg - 1)], -1)
+        act_r = torch.from_numpy((loc_r >= 0) & (w_np.reshape(-1) != 0.0)).to(DEV)
+        y_ok = True if not bool(act_r.any()) else bool(torch.equal(a_y[act_r], b_y[act_r]))
+        chk_r = fcase.check(xf, idsf, wf, a_out, workf)
+        fused_graph_ok = fused_graph_ok and bool(torch.equal(a_out.view(torch.uint8), out_e.view(torch.uint8))) and y_ok and (
+            chk_r["act"] <= 1 and chk_r["y"] <= 1 and chk_r["out"] <= 1 and chk_r["pad_zero"] and chk_r["cast_class"])
+    res["fused graph replay M=2 (out+y+oracle)"] = fused_graph_ok
     x0 = torch.empty(0, 256, dtype=torch.bfloat16, device=DEV)
     res["M=0: no launch, no allocation"] = quiet_call(lambda: case.plan.run_into(
         x0, torch.empty(0, 4, dtype=torch.int32, device=DEV), torch.empty(0, 4, device=DEV), x0, torch.empty(0, dtype=torch.uint8, device=DEV)))["quiet"]
@@ -1331,7 +1449,7 @@ def encode(x: np.ndarray, gain: np.ndarray, k2: int, prev=None, cut=0, affine=Fa
     T = x.shape[0]
     codes = np.empty((T, 256), dtype=np.uint16)
     vals = np.empty((T, 256), dtype=np.float32)
-    work = torch.empty(E.utq_trellis_search_workspace_bytes(min(T, chunk), k2), dtype=torch.uint8, device=DEV)
+    work = torch.empty(E.urtq_trellis_search_workspace_bytes(min(T, chunk), k2), dtype=torch.uint8, device=DEV)
     bits = 0
     for a in range(0, T, chunk):
         b = min(T, a + chunk)
@@ -1341,7 +1459,7 @@ def encode(x: np.ndarray, gain: np.ndarray, k2: int, prev=None, cut=0, affine=Fa
         vo = torch.empty(b - a, 256, dtype=torch.float32, device=DEV)
         pv = torch.from_numpy(prev[a:b].view(np.int16).copy()).to(DEV) if prev is not None else None
         st = torch.zeros(1, dtype=torch.int32, device=DEV) if status else None
-        E.utq_trellis_search(xt, gt, k2, co, vo, work[:E.utq_trellis_search_workspace_bytes(b - a, k2)], prev=pv, cut=cut,
+        E.urtq_trellis_search(xt, gt, k2, co, vo, work[:E.urtq_trellis_search_workspace_bytes(b - a, k2)], prev=pv, cut=cut,
                               affine=affine, status=st)
         codes[a:b] = co.cpu().numpy().view(np.uint16)
         vals[a:b] = vo.cpu().numpy()
@@ -1353,7 +1471,7 @@ def pack(codes: np.ndarray, k2: int, status=False):
     from pqx_ext import encode as E
     out = torch.empty(codes.shape[0], 8 * k2, dtype=torch.int16, device=DEV)
     st = torch.zeros(1, dtype=torch.int32, device=DEV) if status else None
-    E.utq_pack(torch.from_numpy(codes.view(np.int16).copy()).to(DEV), k2, out, status=st)
+    E.urtq_pack(torch.from_numpy(codes.view(np.int16).copy()).to(DEV), k2, out, status=st)
     return (out.cpu().numpy(), int(st.item())) if status else out.cpu().numpy()
 
 
@@ -1382,7 +1500,7 @@ def ring_ok(codes: np.ndarray, k2: int) -> bool:
 def v9(ref, fixtures):
     from pqx_ext import encode as E
     res, ok = {}, True
-    book = bits16(E.utq_codeword_table(0))
+    book = bits16(E.urtq_codeword_table(0))
     g, b = np.array([0x16EE, 0xC131], dtype="<u2").view("<f2").astype(np.float64)
     t = ((1024 + np.arange(1021, dtype=np.float64)) * g + b).astype("<f2").astype(np.float64)
     want = (t * (1 + t * t).astype("<f2")).astype("<f2")
@@ -1424,12 +1542,12 @@ def v9(ref, fixtures):
                    torch.empty(1, 256, device=DEV))
     E2 = {"k2 15": (lambda: encode(*v9_inputs(1, 4, 1), 15), "k2 must be in 2..14 or 16"),
           "cut 48": (lambda: encode(*v9_inputs(1, 8, 1), 8, prev=np.zeros((1, 256), np.uint16), cut=48), "cut must be 0, 32, 64, 128 or 256"),
-          "cut without prev": (lambda: E.utq_trellis_search(*one()[:2], 8, *one()[2:], torch.empty(1 << 20, dtype=torch.uint8, device=DEV), cut=32),
+          "cut without prev": (lambda: E.urtq_trellis_search(*one()[:2], 8, *one()[2:], torch.empty(1 << 20, dtype=torch.uint8, device=DEV), cut=32),
                                "prev is required with cut > 0"),
-          **{f"k2={k} work too small": (lambda k=k: E.utq_trellis_search(*one()[:2], k, *one()[2:], torch.empty(
-              E.utq_trellis_search_workspace_bytes(1, k) - 256, dtype=torch.uint8, device=DEV)), "the search needs") for k in (2, 3, 8)},
-          "codeword table: device 99": (lambda: E.utq_codeword_table(99), "is not one of the"),
-          "codeword table: device -1": (lambda: E.utq_codeword_table(-1), "is not one of the")}
+          **{f"k2={k} work too small": (lambda k=k: E.urtq_trellis_search(*one()[:2], k, *one()[2:], torch.empty(
+              E.urtq_trellis_search_workspace_bytes(1, k) - 256, dtype=torch.uint8, device=DEV)), "the search needs") for k in (2, 3, 8)},
+          "codeword table: device 99": (lambda: E.urtq_codeword_table(99), "is not one of the"),
+          "codeword table: device -1": (lambda: E.urtq_codeword_table(-1), "is not one of the")}
     res["refusals"] = {k: refused(fn, m) for k, (fn, m) in E2.items()}
     ok = ok and res["book"] and all(tb.values()) and all(res["refusals"].values())
     return {**res, "pass": bool(ok)}
@@ -1512,28 +1630,28 @@ def v9s(ref, fixtures):
     x, gain = v9_inputs(2, 8, 21)
     xt, gt = torch.from_numpy(x).to(DEV), torch.from_numpy(gain).to(DEV)
     co, vo = torch.empty(2, 256, dtype=torch.int16, device=DEV), torch.empty(2, 256, device=DEV)
-    work = torch.empty(E.utq_trellis_search_workspace_bytes(2, 8), dtype=torch.uint8, device=DEV)
+    work = torch.empty(E.urtq_trellis_search_workspace_bytes(2, 8), dtype=torch.uint8, device=DEV)
     st = torch.zeros(1, dtype=torch.int32, device=DEV)
     torch.cuda.synchronize()
     torch.cuda.set_sync_debug_mode("error")
     try:
-        E.utq_trellis_search(xt, gt, 8, co, vo, work, status=st)
-        E.utq_pack(co, 8, torch.empty(2, 64, dtype=torch.int16, device=DEV), status=st)
+        E.urtq_trellis_search(xt, gt, 8, co, vo, work, status=st)
+        E.urtq_pack(co, 8, torch.empty(2, 64, dtype=torch.int16, device=DEV), status=st)
         no_sync = True
     except RuntimeError:
         no_sync = False
-    sync_none = refused(lambda: E.utq_trellis_search(xt, gt, 8, co, vo, work), "synchroniz")
+    sync_none = refused(lambda: E.urtq_trellis_search(xt, gt, 8, co, vo, work), "synchroniz")
     torch.cuda.set_sync_debug_mode("default")
     res["status given: no host synchronization"] = no_sync and int(st.item()) == 0
     res["status=None: synchronizes"] = sync_none
     # T = 0: no launch and no allocation, with and without status
     z = lambda *s, dt=torch.float32: torch.empty(*s, dtype=dt, device=DEV)
-    res["T=0 search: no launch, no allocation"] = quiet_call(lambda: E.utq_trellis_search(z(0, 256), z(0, 256, dt=torch.float16), 8,
+    res["T=0 search: no launch, no allocation"] = quiet_call(lambda: E.urtq_trellis_search(z(0, 256), z(0, 256, dt=torch.float16), 8,
                                                                                           z(0, 256, dt=torch.int16), z(0, 256), z(0, dt=torch.uint8)))["quiet"]
-    res["T=0 pack: no launch, no allocation"] = quiet_call(lambda: E.utq_pack(z(0, 256, dt=torch.int16), 8, z(0, 64, dt=torch.int16)))["quiet"]
+    res["T=0 pack: no launch, no allocation"] = quiet_call(lambda: E.urtq_pack(z(0, 256, dt=torch.int16), 8, z(0, 64, dt=torch.int16)))["quiet"]
     # spans (P0-2): one pool; every written span (codes, values, the active workspace, status) against every buffer
     T, k2 = 2, 8
-    wb = E.utq_trellis_search_workspace_bytes(T, k2)
+    wb = E.urtq_trellis_search_workspace_bytes(T, k2)
     pool = torch.zeros(wb + (1 << 16) + 4096, dtype=torch.uint8, device=DEV)
     sl = lambda off, n, dt: pool[off:off + n * torch.empty(0, dtype=dt).element_size()].view(dt)
     xs, gs = sl(wb + 8192, T * 256, torch.float32).view(T, 256), sl(wb + 12288, T * 256, torch.float16).view(T, 256)
@@ -1542,7 +1660,7 @@ def v9s(ref, fixtures):
     cs, vs = sl(wb + 16384, T * 256, torch.int16).view(T, 256), sl(wb + 20480, T * 256, torch.float32).view(T, 256)
     ss, ps = sl(wb + 24576, 1, torch.int32), sl(wb + 28672, T * 256, torch.int16).view(T, 256)
     ws = pool[:wb]
-    srch = lambda x=xs, g=gs, c=cs, v=vs, w=ws, prev=None, cut=0, s=ss: E.utq_trellis_search(x, g, k2, c, v, w, prev=prev, cut=cut, status=s)
+    srch = lambda x=xs, g=gs, c=cs, v=vs, w=ws, prev=None, cut=0, s=ss: E.urtq_trellis_search(x, g, k2, c, v, w, prev=prev, cut=cut, status=s)
     in_work = lambda off, n, dt, shape: sl(off, n, dt).view(*shape)
     cases = {
         "work at offset 1": (lambda: srch(w=pool[1:1 + wb]), "work must be 256 B aligned"),
@@ -1557,9 +1675,9 @@ def v9s(ref, fixtures):
         "status inside values": (lambda: srch(s=vs.view(-1)[:1].view(torch.int32)), "written buffers overlap"),
         "status inside x": (lambda: srch(s=xs.view(-1)[:1].view(torch.int32)), "a written buffer overlaps an input"),
         "status dtype I64": (lambda: srch(s=sl(wb + 24576, 1, torch.int64)), "status must be a 1-dim"),
-        "pack: out over windows": (lambda: E.utq_pack(cs, k2, cs[:, :64]), "must be a contiguous plain tensor"),
-        "pack: out aliases windows": (lambda: E.utq_pack(cs, k2, cs.view(-1)[:T * 64].view(T, 64)), "a written buffer overlaps an input"),
-        "pack: status inside windows": (lambda: E.utq_pack(cs, k2, ps[:, :64].contiguous(), status=cs.view(-1)[:2].view(torch.int32)),
+        "pack: out over windows": (lambda: E.urtq_pack(cs, k2, cs[:, :64]), "must be a contiguous plain tensor"),
+        "pack: out aliases windows": (lambda: E.urtq_pack(cs, k2, cs.view(-1)[:T * 64].view(T, 64)), "a written buffer overlaps an input"),
+        "pack: status inside windows": (lambda: E.urtq_pack(cs, k2, ps[:, :64].contiguous(), status=cs.view(-1)[:2].view(torch.int32)),
                                     "a written buffer overlaps an input"),
     }
     res["span refusals"] = {k: refused(fn, m) for k, (fn, m) in cases.items()}
@@ -1575,10 +1693,10 @@ def v9s(ref, fixtures):
 @test("V9l")
 def v9l(ref, fixtures):
     """The serving import never loads the encoder: a fresh process imports pqx_ext, then pqx_ext.encode, without
-    _utq_encode; the first attribute access loads it (R1 P1-6)."""
+    _urtq_encode; the first attribute access loads it (R1 P1-6)."""
     import subprocess
-    code = ("import sys, pqx_ext\na = 'pqx_ext._utq_encode' in sys.modules\nfrom pqx_ext import encode\n"
-            "b = 'pqx_ext._utq_encode' in sys.modules\nencode.utq_pack\nc = 'pqx_ext._utq_encode' in sys.modules\nprint(a, b, c)")
+    code = ("import sys, pqx_ext\na = 'pqx_ext._urtq_encode' in sys.modules\nfrom pqx_ext import encode\n"
+            "b = 'pqx_ext._urtq_encode' in sys.modules\nencode.urtq_pack\nc = 'pqx_ext._urtq_encode' in sys.modules\nprint(a, b, c)")
     cp = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
     return {"stdout": cp.stdout.strip(), "rc": cp.returncode, "stderr": cp.stderr[-500:], "pass": cp.returncode == 0 and cp.stdout.split() == ["False", "False", "True"]}
 
@@ -1586,7 +1704,7 @@ def v9l(ref, fixtures):
 @test("V9x")
 def v9x(ref, fixtures, out_dir=None):
     """(a) the cross-silicon dataset: 4096 seeded rings per rate and a cut-64 refinement of 512, every search with status
-    0 and a valid ring; tests/utq_v9_compare.py compares the files of the two targets."""
+    0 and a valid ring; tests/urtq_v9_compare.py compares the files of the two targets."""
     arrays, digests, ok = {}, {}, True
     for k in RATES:
         k2 = int(2 * k)
@@ -1597,7 +1715,7 @@ def v9x(ref, fixtures, out_dir=None):
         ok = ok and st == 0 and st64 == 0 and ring_ok(c, k2) and ring_ok(c64, k2) and c.shape == (4096, 256) and c64.shape == (512, 256)
         arrays[f"k2_{k2}"] = c
         arrays[f"k2_{k2}_cut64"] = c64
-    target = pqx_ext.utq1_target(0) or "unknown"
+    target = pqx_ext.urtq1_target(0) or "unknown"
     path = Path(V9X_DIR or ".") / f"v9_codes_{target}.npz"
     np.savez_compressed(path, **arrays)
     return {"file": str(path), "target": target, "inputs_sha256": digests,
@@ -1614,7 +1732,7 @@ def v9b(ref, fixtures):
         return {"skipped": "CUDA only", "pass": True}
     if not src.is_file():
         return {"error": f"CUDA qualification needs {src}", "pass": False}
-    target = pqx_ext.utq1_target(0)
+    target = pqx_ext.urtq1_target(0)
     if not target.startswith("sm_"):
         return {"error": f"CUDA qualification needs a supported CUDA target, got {target!r}", "pass": False}
     so = Path(V9X_DIR or ".") / "pass_search.so"
@@ -1656,7 +1774,7 @@ def main() -> int:
     V9X_DIR = a.v9x_dir
     ref = type("Ref", (), runpy.run_path(a.reference))
     only = [t for t in a.only.split(",") if t] or list(TESTS)
-    result = {"device": torch.cuda.get_device_name(0), "target": pqx_ext.utq1_target(0), "torch": torch.__version__,
+    result = {"device": torch.cuda.get_device_name(0), "target": pqx_ext.urtq1_target(0), "torch": torch.__version__,
               "reference_sha256": hashlib.sha256(Path(a.reference).read_bytes()).hexdigest(), "tests": {}}
     for name in only:
         t0 = time.time()
@@ -1671,7 +1789,7 @@ def main() -> int:
             print(r["error"], flush=True)
     result["all_pass"] = all(r["pass"] for r in result["tests"].values())
     Path(a.out).write_text(json.dumps(result, indent=1))
-    print("UTQ_ORACLE_PASS" if result["all_pass"] else "UTQ_ORACLE_FAIL")
+    print("URTQ_ORACLE_PASS" if result["all_pass"] else "URTQ_ORACLE_FAIL")
     return 0 if result["all_pass"] else 1
 
 

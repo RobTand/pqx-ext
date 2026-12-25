@@ -1,31 +1,31 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// The dequant-once routes of pqx_ext._utq for many rows (utq_tile_last_m): the trellis once into row-major W_f16
+// The dequant-once routes of pqx_ext._urtq for many rows (urtq_tile_last_m): the trellis once into row-major W_f16
 // [N_strip, lda], then a dense FP16 GEMM with FP32 sums and the exact mode H16 epilogue.
-//   - utq_dequant_nk: packed FP16x2 ALU (utq1_cubic), 1 N-tile (16 cols, single leaf/k2) x 8 K-tiles (128 K elems) per
+//   - urtq_dequant_nk: packed FP16x2 ALU (urtq1_cubic), 1 N-tile (16 cols, single leaf/k2) x 8 K-tiles (128 K elems) per
 //     256-thread block, 4 KB bank-conflict-free shared memory, 256 B coalesced uint4 stores.
-//   - utq_prefill_gemm: the GEMM with the epilogue fused in (CUDA).
-//   - utq_h16_epilogue: the epilogue of the hipBLASLt route (HIP).
+//   - urtq_prefill_gemm: the GEMM with the epilogue fused in (CUDA).
+//   - urtq_h16_epilogue: the epilogue of the hipBLASLt route (HIP).
 
-#include "utq/utq_tile.cuh"
+#include "urtq/urtq_tile.cuh"
 
-struct UtqPrefillDeqParams
+struct UrtqPrefillDeqParams
 {
-    UtqLeaf leaf[kUtqMaxLeaves];
+    UrtqLeaf leaf[kUrtqMaxLeaves];
     uint16_t* w16;                  // [n_strip, lda] row-major FP16
     int num_leaves;
     int k;
-    int lda;                        // row stride (utq_lda)
+    int lda;                        // row stride (urtq_lda)
     int col_begin;                  // global output column start (multiple of 16)
     int n_strip;                    // columns in this strip (multiple of 16)
     int tiles_k;                    // k / 16
     int kb_count;                   // ceil(tiles_k / 8)
 };
 
-struct UtqPrefillEpiParams
+struct UrtqPrefillEpiParams
 {
-    UtqLeaf leaf[kUtqMaxLeaves];
+    UrtqLeaf leaf[kUrtqMaxLeaves];
     const float* c32;               // [m_strip, n_strip] row-major FP32
     const int32_t* row_exp;         // [m] for this span's su_idx
     const void* bias;               // [n_total] in out_fmt, or null
@@ -39,20 +39,20 @@ struct UtqPrefillEpiParams
     int out_fmt;
 };
 
-__device__ __forceinline__ int utq_prefill_leaf_of_col(const UtqLeaf (&leaves)[kUtqMaxLeaves], int num_leaves, int col)
+__device__ __forceinline__ int urtq_prefill_leaf_of_col(const UrtqLeaf (&leaves)[kUrtqMaxLeaves], int num_leaves, int col)
 {
     int li = 0;
     #pragma unroll
-    for (int i = 1; i < kUtqMaxLeaves; ++i)
+    for (int i = 1; i < kUrtqMaxLeaves; ++i)
         li = (i < num_leaves && col >= leaves[i].col_offset) ? i : li;
     return li;
 }
 
-__device__ __forceinline__ UtqLeaf utq_prefill_pick_leaf(const UtqLeaf (&leaves)[kUtqMaxLeaves], int li)
+__device__ __forceinline__ UrtqLeaf urtq_prefill_pick_leaf(const UrtqLeaf (&leaves)[kUrtqMaxLeaves], int li)
 {
-    UtqLeaf l = leaves[0];
+    UrtqLeaf l = leaves[0];
     #pragma unroll
-    for (int i = 1; i < kUtqMaxLeaves; ++i)
+    for (int i = 1; i < kUrtqMaxLeaves; ++i)
     {
         const bool s = i == li;
         l.trellis = s ? leaves[i].trellis : l.trellis;
@@ -69,26 +69,26 @@ __device__ __forceinline__ UtqLeaf utq_prefill_pick_leaf(const UtqLeaf (&leaves)
 }
 
 template <int K2>
-__device__ __forceinline__ void utq_dequant_tile_to_smem(const uint32_t* tile, int lane, int kt_loc,
+__device__ __forceinline__ void urtq_dequant_tile_to_smem(const uint32_t* tile, int lane, int kt_loc,
                                                          uint32_t (&s_w)[16][64])
 {
     __half2 cw[4];
-    utq_lane_cw<K2>(tile, lane, cw);
+    urtq_lane_cw<K2>(tile, lane, cw);
     const int c = lane >> 2;        // 0..7 -> rows c and c + 8
     const int r = lane & 3;         // 0..3 -> 4 half2 words per 8-elem chunk
     const int v0 = 2 * kt_loc;      // 8-elem chunk for k = 0..7
     const int v1 = v0 + 1;          // 8-elem chunk for k = 8..15
-    s_w[c][((v0 ^ c) << 2) + r] = utq_h2bits(cw[0]);
-    s_w[c][((v1 ^ c) << 2) + r] = utq_h2bits(cw[1]);
+    s_w[c][((v0 ^ c) << 2) + r] = urtq_h2bits(cw[0]);
+    s_w[c][((v1 ^ c) << 2) + r] = urtq_h2bits(cw[1]);
     const int c8 = c + 8;
-    s_w[c8][((v0 ^ c8) << 2) + r] = utq_h2bits(cw[2]);
-    s_w[c8][((v1 ^ c8) << 2) + r] = utq_h2bits(cw[3]);
+    s_w[c8][((v0 ^ c8) << 2) + r] = urtq_h2bits(cw[2]);
+    s_w[c8][((v1 ^ c8) << 2) + r] = urtq_h2bits(cw[3]);
 }
 
 // Each 256-thread block decodes 1 N-tile (16 rows of W_f16, guaranteed single leaf & uniform k2) x 8 K-tiles
 // (128 consecutive FP16 elements = 256 B per row) into bank-conflict-free 4 KB smem, then writes coalesced uint4s.
-__global__ __launch_bounds__(kUtqThreads)
-void utq_dequant_nk(UtqPrefillDeqParams p)
+__global__ __launch_bounds__(kUrtqThreads)
+void urtq_dequant_nk(UrtqPrefillDeqParams p)
 {
     __shared__ uint32_t s_w[16][64];
     const int warp = threadIdx.x >> 5;
@@ -102,14 +102,14 @@ void utq_dequant_nk(UtqPrefillDeqParams p)
         const int nt_idx = static_cast<int>(b / p.kb_count);
         const int kb_idx = static_cast<int>(b % p.kb_count);
         const int col = p.col_begin + nt_idx * 16;
-        const UtqLeaf L = utq_prefill_pick_leaf(p.leaf, utq_prefill_leaf_of_col(p.leaf, p.num_leaves, col));
+        const UrtqLeaf L = urtq_prefill_pick_leaf(p.leaf, urtq_prefill_leaf_of_col(p.leaf, p.num_leaves, col));
         const int nt_leaf = (col - L.col_offset) / 16;
         const int tiles_n = L.n / 16;
         const int kt = kb_idx * 8 + warp;
         if (kt < p.tiles_k)
         {
             const uint32_t* tile = L.trellis + (static_cast<int64_t>(kt) * tiles_n + nt_leaf) * 4 * L.k2;
-            UTQ_K2_SWITCH(L.k2, (utq_dequant_tile_to_smem<K2>(tile, lane, warp, s_w)));
+            URTQ_K2_SWITCH(L.k2, (urtq_dequant_tile_to_smem<K2>(tile, lane, warp, s_w)));
         }
         __syncthreads();
         const int k_col = kb_idx * 128 + vec * 8;
@@ -127,18 +127,18 @@ void utq_dequant_nk(UtqPrefillDeqParams p)
 // 2-D vectorized Mode H16 epilogue: block(64, 4) = 256 threads; each thread owns 8 contiguous columns (single leaf,
 // 16 B aligned), hoists leaf lookup, sv[8] and bias[8] once into registers, and runs a branch-free FP32 fast loop
 // with a single cold non-unrolled exact fallback to keep VGPRs low and wave occupancy saturated.
-__global__ __launch_bounds__(kUtqThreads, 2)
-void utq_h16_epilogue(UtqPrefillEpiParams p)
+__global__ __launch_bounds__(kUrtqThreads, 2)
+void urtq_h16_epilogue(UrtqPrefillEpiParams p)
 {
 #if !PQX_HIP
-    if (threadIdx.x == 0 && p.m_strip < 0) PQX_TRAP();               // utq_prefill_gemm fuses the epilogue on CUDA
+    if (threadIdx.x == 0 && p.m_strip < 0) PQX_TRAP();               // urtq_prefill_gemm fuses the epilogue on CUDA
 #else
     const int n_vec8 = p.n_strip >> 3;
     const int j = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
     if (j >= n_vec8) return;
     const int n_loc = j << 3;
     const int col = p.col_begin + n_loc;
-    const UtqLeaf L = utq_prefill_pick_leaf(p.leaf, utq_prefill_leaf_of_col(p.leaf, p.num_leaves, col));
+    const UrtqLeaf L = urtq_prefill_pick_leaf(p.leaf, urtq_prefill_leaf_of_col(p.leaf, p.num_leaves, col));
     const int lc = col - L.col_offset;
     const uint4 sv_v = *reinterpret_cast<const uint4*>(L.sv + lc);
     const uint32_t sv_w[4] = { sv_v.x, sv_v.y, sv_v.z, sv_v.w };
@@ -147,7 +147,7 @@ void utq_h16_epilogue(UtqPrefillEpiParams p)
     #pragma unroll
     for (int i = 0; i < 8; ++i)
     {
-        const float f = utq_h2f(static_cast<uint16_t>(sv_w[i >> 1] >> (16 * (i & 1))), L.scale_bf16);
+        const float f = urtq_h2f(static_cast<uint16_t>(sv_w[i >> 1] >> (16 * (i & 1))), L.scale_bf16);
         const uint32_t b = pqx_bf16_fbits(f);
         sv_b[i] = b;
         const uint32_t ve = (b >> 23) & 0xFFu;
@@ -157,7 +157,7 @@ void utq_h16_epilogue(UtqPrefillEpiParams p)
     const bool sv_norm = (sv_emin >= 1u) && (sv_emax <= 254u);
 
     const int m_stride = static_cast<int>(gridDim.y) * 4;
-    if (p.out_fmt == kUtqOutF32)
+    if (p.out_fmt == kUrtqOutF32)
     {
         float bs[8] = {};
         if (p.bias)
@@ -199,7 +199,7 @@ void utq_h16_epilogue(UtqPrefillEpiParams p)
                 #pragma unroll 1
                 for (int i = 0; i < 8; ++i)
                 {
-                    float v = utq_h16_elem_f32(p.c32[c_off + i], utq_h2f(L.sv[lc + i], L.scale_bf16), row_e);
+                    float v = urtq_h16_elem_f32(p.c32[c_off + i], urtq_h2f(L.sv[lc + i], L.scale_bf16), row_e);
                     if (p.bias) v = pqx_bf16_fadd(v, static_cast<const float*>(p.bias)[col + i]);
                     static_cast<float*>(p.out)[o_off + i] = v;
                 }
@@ -220,7 +220,7 @@ void utq_h16_epilogue(UtqPrefillEpiParams p)
     }
     else
     {
-        const bool bf = p.out_fmt == kUtqOutBF16;
+        const bool bf = p.out_fmt == kUrtqOutBF16;
         uint32_t bw[4] = {};
         if (p.bias)
         {
@@ -279,11 +279,11 @@ void utq_h16_epilogue(UtqPrefillEpiParams p)
                 #pragma unroll 1
                 for (int i = 0; i < 8; ++i)
                 {
-                    uint16_t v = utq_h16_elem_16(p.c32[c_off + i], utq_h2f(L.sv[lc + i], L.scale_bf16), row_e, bf);
+                    uint16_t v = urtq_h16_elem_16(p.c32[c_off + i], urtq_h2f(L.sv[lc + i], L.scale_bf16), row_e, bf);
                     if (p.bias)
                     {
                         const uint16_t b_h = static_cast<const uint16_t*>(p.bias)[col + i];
-                        const float s = pqx_bf16_fadd(utq_h2f(v, bf), utq_h2f(b_h, bf));
+                        const float s = pqx_bf16_fadd(urtq_h2f(v, bf), urtq_h2f(b_h, bf));
                         v = bf ? pqx_f32_to_bf16(s) : pqx_f32_to_f16(s);
                     }
                     static_cast<uint16_t*>(p.out)[o_off + i] = v;
@@ -296,7 +296,7 @@ void utq_h16_epilogue(UtqPrefillEpiParams p)
                 for (int i = 0; i < 8; ++i)
                 {
                     const uint16_t b_h = static_cast<uint16_t>(bw[i >> 1] >> (16 * (i & 1)));
-                    const float s = pqx_bf16_fadd(utq_h2f(vh[i], bf), utq_h2f(b_h, bf));
+                    const float s = pqx_bf16_fadd(urtq_h2f(vh[i], bf), urtq_h2f(b_h, bf));
                     vh[i] = bf ? pqx_f32_to_bf16(s) : pqx_f32_to_f16(s);
                 }
             }
@@ -311,7 +311,7 @@ void utq_h16_epilogue(UtqPrefillEpiParams p)
 #endif
 }
 
-struct UtqPrefillGemmParams : UtqLinearParams
+struct UrtqPrefillGemmParams : UrtqLinearParams
 {
     const uint16_t* w16;            // [n_strip, lda] row-major FP16
     int col_begin;                  // global output column start (multiple of 16)
@@ -319,29 +319,29 @@ struct UtqPrefillGemmParams : UtqLinearParams
 };
 
 // The output column of the thread's 4 columns of strip tile n0, or -1 past the strip
-__device__ __forceinline__ int utq_prefill_col(const UtqPrefillGemmParams& p, int n0)
+__device__ __forceinline__ int urtq_prefill_col(const UrtqPrefillGemmParams& p, int n0)
 {
     const int c = n0 + 4 * (threadIdx.x & 31);
     return c < p.n_strip ? p.col_begin + c : -1;
 }
 
-constexpr int kUtqPrefillGemmBM = 128;
-constexpr int kUtqPrefillGemmStages = 3;
-constexpr int kUtqPrefillGemmSmem = kUtqPrefillGemmStages * (kUtqPrefillGemmBM + kUtqTileBN) * 64;   // 48 KiB
+constexpr int kUrtqPrefillGemmBM = 128;
+constexpr int kUrtqPrefillGemmStages = 3;
+constexpr int kUrtqPrefillGemmSmem = kUrtqPrefillGemmStages * (kUrtqPrefillGemmBM + kUrtqTileBN) * 64;   // 48 KiB
 
 // 128 x 128 x 32 tile, 3-stage cp.async.cg pipeline (48 KiB dynamic smem, 2 blocks/SM, 1 barrier per K-tile), double-buffered
 // B fragments with rolling A reload (0 spill, 0 stack, <= 128 regs). No intermediate C_f32 [M, N] round trip through memory.
-// The roster is one for CUDA and ROCm: the kernel of the other target is a guarded stub (here and in utq_h16_epilogue).
-__global__ __launch_bounds__(kUtqThreads, 2)
-void utq_prefill_gemm(UtqPrefillGemmParams p)
+// The roster is one for CUDA and ROCm: the kernel of the other target is a guarded stub (here and in urtq_h16_epilogue).
+__global__ __launch_bounds__(kUrtqThreads, 2)
+void urtq_prefill_gemm(UrtqPrefillGemmParams p)
 {
 #if PQX_HIP
-    if (threadIdx.x == 0 && p.m < 0) PQX_TRAP();                     // hipBLASLt and utq_h16_epilogue there
+    if (threadIdx.x == 0 && p.m < 0) PQX_TRAP();                     // hipBLASLt and urtq_h16_epilogue there
 #else
-    constexpr int BM = kUtqPrefillGemmBM;
-    constexpr int BN = kUtqTileBN;
+    constexpr int BM = kUrtqPrefillGemmBM;
+    constexpr int BN = kUrtqTileBN;
     constexpr int BK = 32;
-    constexpr int STAGES = kUtqPrefillGemmStages;
+    constexpr int STAGES = kUrtqPrefillGemmStages;
     constexpr int WM = 64;          // 2 warps in M
     constexpr int WN = 32;          // 4 warps in N
     constexpr int MI = 4;           // 64 / 16
@@ -351,14 +351,14 @@ void utq_prefill_gemm(UtqPrefillGemmParams p)
     constexpr int ROW_B = BK * 2;   // 64 B per row
     constexpr int A_BYTES = BM * ROW_B;
     constexpr int STAGE_BYTES = (BM + BN) * ROW_B;
-    constexpr int RSTEP = kUtqThreads / CPR;  // 64 rows per iteration
+    constexpr int RSTEP = kUrtqThreads / CPR;  // 64 rows per iteration
     constexpr int A_IT = BM / RSTEP;          // 2
     constexpr int B_IT = BN / RSTEP;          // 2
 
     extern __shared__ __align__(128) uint8_t smem[];
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     int m0, tn;
-    utq_tile_pos<BM>(blockIdx.x, gridDim.x, (p.n_strip + BN - 1) / BN, m0, tn);
+    urtq_tile_pos<BM>(blockIdx.x, gridDim.x, (p.n_strip + BN - 1) / BN, m0, tn);
     const int n0 = tn * BN;
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -494,6 +494,6 @@ void utq_prefill_gemm(UtqPrefillGemmParams p)
     }
 
     pqx_cp_wait<0>();
-    utq_tile_epilogue<BM, 4>(p, UtqTileEpi<64>(p, utq_prefill_col(p, n0)), p.row_exp, smem, m0, acc);
+    urtq_tile_epilogue<BM, 4>(p, UrtqTileEpi<64>(p, urtq_prefill_col(p, n0)), p.row_exp, smem, m0, acc);
 #endif
 }

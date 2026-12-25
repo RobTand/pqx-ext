@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-// Host symbolic verifier of the RDNA 3 / 3.5 (__GFX11__) wave32 WMMA lane layout in csrc/utq/utq_mma.cuh and
-// csrc/utq/utq_moe.cuh: verifies every (lane, j) -> (row, col, k) index of the half16 A load (16 B aligned uint4
-// pairs over kUtqMmaLd = 72), half-wave trellis B decode + shfl_xor(16) exchange, exact AMD RDNA 3/3.5
-// v_wmma_f32_16x16x16_f16 contraction (including half-wave operand duplication), and interleaved utq_acc_pos
-// (r = 2 * j + (lane >> 4), c = lane & 15) D store across all 12 UTQ rates (k2 = 4..14, 16) on dense and MoE,
+// Host symbolic verifier of the RDNA 3 / 3.5 (__GFX11__) wave32 WMMA lane layout in csrc/urtq/urtq_mma.cuh and
+// csrc/urtq/urtq_moe.cuh: verifies every (lane, j) -> (row, col, k) index of the half16 A load (16 B aligned uint4
+// pairs over kUrtqMmaLd = 72), half-wave trellis B decode + shfl_xor(16) exchange, exact AMD RDNA 3/3.5
+// v_wmma_f32_16x16x16_f16 contraction (including half-wave operand duplication), and interleaved urtq_acc_pos
+// (r = 2 * j + (lane >> 4), c = lane & 15) D store across all 12 URTQ rates (k2 = 4..14, 16) on dense and MoE,
 // plus negative controls.
-// Build: g++ -O2 -std=c++20 -DPQX_COMPAT_HOST_TEST -DPQX_BF16_HOST_TEST -I csrc tests/utq_gfx11_wmma_host.cpp
+// Build: g++ -O2 -std=c++20 -DPQX_COMPAT_HOST_TEST -DPQX_BF16_HOST_TEST -I csrc tests/urtq_gfx11_wmma_host.cpp
 
 #include <array>
 #include <cmath>
@@ -14,7 +14,7 @@
 #include <cstring>
 #include <vector>
 #include "trellis_ring.cuh"
-#include "utq/utq_wmma_layout.h"
+#include "urtq/urtq_wmma_layout.h"
 
 static int g_fails = 0;
 
@@ -80,8 +80,8 @@ static uint16_t f32_to_f16_rn(float f)
     return static_cast<uint16_t>(sign | r);
 }
 
-// Host twin of utq_cw2(s0, s1) -> packed pair of IEEE FP16 codewords using exact utq1_cubic hash + byte sum
-static uint16_t utq_cw1_host(uint32_t s)
+// Host twin of urtq_cw2(s0, s1) -> packed pair of IEEE FP16 codewords using exact urtq1_cubic hash + byte sum
+static uint16_t urtq_cw1_host(uint32_t s)
 {
     const uint32_t h = (s & 0xFFFFu) * 0x83DCD12Du;
     const uint32_t z = pqx_bytesum_add_ref(h, 0u);
@@ -94,13 +94,13 @@ static uint16_t utq_cw1_host(uint32_t s)
     return f32_to_f16_rn(t * f16_to_f32(qh));
 }
 
-static uint32_t utq_cw2_host(uint32_t s0, uint32_t s1)
+static uint32_t urtq_cw2_host(uint32_t s0, uint32_t s1)
 {
-    return static_cast<uint32_t>(utq_cw1_host(s0)) | (static_cast<uint32_t>(utq_cw1_host(s1)) << 16);
+    return static_cast<uint32_t>(urtq_cw1_host(s0)) | (static_cast<uint32_t>(urtq_cw1_host(s1)) << 16);
 }
 
 // Independent AMD RDNA 3 / 3.5 (gfx1100, gfx1151) wave32 WMMA instruction oracle derived directly from the
-// inverse AMD ISA §7.9 lane mapping (does NOT reuse production utq_acc_pos_arch):
+// inverse AMD ISA §7.9 lane mapping (does NOT reuse production urtq_acc_pos_arch):
 //   v_wmma_f32_16x16x16_f16 D, A, B, C
 //   - A (src0): 16x16 FP16, lane L holds row (L % 16), k = 0..15; lanes L and L+16 MUST match.
 //   - B (src1): 16x16 FP16, lane L holds col (L % 16), k = 0..15; lanes L and L+16 MUST match.
@@ -140,7 +140,7 @@ static std::vector<uint32_t> make_tile(int k2, uint32_t seed)
     return words;
 }
 
-// Reference decode of a 16x16 trellis tile W[k][n] using canonical pqx_ring_extract8 (matching utq_decode_tiles)
+// Reference decode of a 16x16 trellis tile W[k][n] using canonical pqx_ring_extract8 (matching urtq_decode_tiles)
 template <int K2>
 static void ref_decode_tile(const uint32_t* tile, float W[16][16])
 {
@@ -150,18 +150,18 @@ static void ref_decode_tile(const uint32_t* tile, float W[16][16])
         pqx_ring_extract8<K2>(tile, pqx_ring_lane_meta(K2, lane), win,
                               K2 >= 14 ? pqx_ring_lane_meta(K2, lane, 3) : 0u);
         const int c = lane >> 2, r = 2 * (lane & 3);
-        W[r + 0][c + 0] = f16_to_f32(utq_cw1_host(win[0]));
-        W[r + 1][c + 0] = f16_to_f32(utq_cw1_host(win[1]));
-        W[r + 8][c + 0] = f16_to_f32(utq_cw1_host(win[2]));
-        W[r + 9][c + 0] = f16_to_f32(utq_cw1_host(win[3]));
-        W[r + 0][c + 8] = f16_to_f32(utq_cw1_host(win[4]));
-        W[r + 1][c + 8] = f16_to_f32(utq_cw1_host(win[5]));
-        W[r + 8][c + 8] = f16_to_f32(utq_cw1_host(win[6]));
-        W[r + 9][c + 8] = f16_to_f32(utq_cw1_host(win[7]));
+        W[r + 0][c + 0] = f16_to_f32(urtq_cw1_host(win[0]));
+        W[r + 1][c + 0] = f16_to_f32(urtq_cw1_host(win[1]));
+        W[r + 8][c + 0] = f16_to_f32(urtq_cw1_host(win[2]));
+        W[r + 9][c + 0] = f16_to_f32(urtq_cw1_host(win[3]));
+        W[r + 0][c + 8] = f16_to_f32(urtq_cw1_host(win[4]));
+        W[r + 1][c + 8] = f16_to_f32(urtq_cw1_host(win[5]));
+        W[r + 8][c + 8] = f16_to_f32(urtq_cw1_host(win[6]));
+        W[r + 9][c + 8] = f16_to_f32(urtq_cw1_host(win[7]));
     }
 }
 
-// Calls production utq_hip_wmma_b_stream_pos + utq_gfx11_combine_b16 from csrc/utq/utq_wmma_layout.h
+// Calls production urtq_hip_wmma_b_stream_pos + urtq_gfx11_combine_b16 from csrc/urtq/urtq_wmma_layout.h
 template <int K2>
 static void gfx11_decode_and_exchange_b(const uint32_t* tile, uint16_t B[32][16], bool do_shfl = true)
 {
@@ -170,12 +170,12 @@ static void gfx11_decode_and_exchange_b(const uint32_t* tile, uint16_t B[32][16]
     {
         for (int j = 0; j < 4; ++j)
         {
-            const uint32_t meta = pqx_ring_pair_meta(K2, utq_hip_wmma_b_stream_pos(lane, j));
+            const uint32_t meta = pqx_ring_pair_meta(K2, urtq_hip_wmma_b_stream_pos(lane, j));
             const uint32_t u0 = tile[meta & 63u];
             const uint32_t u1 = tile[(meta >> 6) & 63u];
             uint32_t wa, wb;
             pqx_ring_pair_words<K2>(u0, u1, meta, wa, wb);
-            bh[lane][j] = utq_cw2_host(wa, wb);
+            bh[lane][j] = urtq_cw2_host(wa, wb);
         }
     }
     for (int lane = 0; lane < 32; ++lane)
@@ -183,18 +183,18 @@ static void gfx11_decode_and_exchange_b(const uint32_t* tile, uint16_t B[32][16]
         uint32_t peer[4], b16[8];
         for (int j = 0; j < 4; ++j)
             peer[j] = do_shfl ? bh[lane ^ 16][j] : bh[lane][j];
-        utq_gfx11_combine_b16(lane, bh[lane], peer, b16);
+        urtq_gfx11_combine_b16(lane, bh[lane], peer, b16);
         std::memcpy(B[lane], b16, sizeof(B[lane]));
     }
 }
 
-// Calls production utq_gfx11_a_row + utq_gfx11_a_col from csrc/utq/utq_wmma_layout.h
+// Calls production urtq_gfx11_a_row + urtq_gfx11_a_col from csrc/urtq/urtq_wmma_layout.h
 template <int BM>
 static bool gfx11_load_a_from_lds(const uint16_t abuf[BM][72], int m, int ks, uint16_t A[32][16])
 {
     for (int lane = 0; lane < 32; ++lane)
     {
-        const uint16_t* row_ptr = &abuf[utq_gfx11_a_row(m, lane)][utq_gfx11_a_col(ks)];
+        const uint16_t* row_ptr = &abuf[urtq_gfx11_a_row(m, lane)][urtq_gfx11_a_col(ks)];
         if ((reinterpret_cast<uintptr_t>(row_ptr) & 15u) != 0u) return false;   // verify 16 B alignment!
         uint32_t a2[8];
         std::memcpy(a2, row_ptr, 32);
@@ -234,7 +234,7 @@ static void test_single_tile_and_negative_controls()
         for (int j = 0; j < 8; ++j)
         {
             int r, c;
-            utq_acc_pos_arch<true, true>(lane, j, r, c);
+            urtq_acc_pos_arch<true, true>(lane, j, r, c);
             out[r][c] = C_wave[lane][j];
         }
     float max_err = 0.0f;
@@ -243,20 +243,20 @@ static void test_single_tile_and_negative_controls()
             max_err = std::fmax(max_err, std::fabs(out[r][c] - ref[r][c]));
     expect(aligned && isa_ok && max_err == 0.0f, "Test 1: exact 16x16x16 non-symmetric gfx11 WMMA contraction (0.0 error)");
 
-    // Negative control A: using gfx12 utq_acc_pos on gfx11 WMMA output MUST fail
+    // Negative control A: using gfx12 urtq_acc_pos on gfx11 WMMA output MUST fail
     float bad_out[16][16] = {};
     for (int lane = 0; lane < 32; ++lane)
         for (int j = 0; j < 8; ++j)
         {
             int r, c;
-            utq_acc_pos_arch<true, false>(lane, j, r, c);
+            urtq_acc_pos_arch<true, false>(lane, j, r, c);
             bad_out[r][c] = C_wave[lane][j];
         }
     float neg_err_pos = 0.0f;
     for (int r = 0; r < 16; ++r)
         for (int c = 0; c < 16; ++c)
             neg_err_pos = std::fmax(neg_err_pos, std::fabs(bad_out[r][c] - ref[r][c]));
-    expect(neg_err_pos > 1.0f, "Negative control A: gfx12 utq_acc_pos fails on gfx11 WMMA output");
+    expect(neg_err_pos > 1.0f, "Negative control A: gfx12 urtq_acc_pos fails on gfx11 WMMA output");
 
     // Negative control B: swapped operands (B, A) MUST fail
     float C_swap[32][8] = {};
@@ -266,7 +266,7 @@ static void test_single_tile_and_negative_controls()
         for (int j = 0; j < 8; ++j)
         {
             int r, c;
-            utq_acc_pos_arch<true, true>(lane, j, r, c);
+            urtq_acc_pos_arch<true, true>(lane, j, r, c);
             swap_out[r][c] = C_swap[lane][j];
         }
     float neg_err_swap = 0.0f;
@@ -343,7 +343,7 @@ static bool run_dense_block_rate()
         }
     }
 
-    // Shared-memory k-half reduction using utq_acc_pos_gfx11 (exact mirror of utq_mma_body)
+    // Shared-memory k-half reduction using urtq_acc_pos_gfx11 (exact mirror of urtq_mma_body)
     float sm_red[BM][N] = {};
     for (int warp = 4; warp < 8; ++warp)
     {
@@ -353,7 +353,7 @@ static bool run_dense_block_rate()
                 for (int j = 0; j < 8; ++j)
                 {
                     int r, c;
-                    utq_acc_pos_arch<true, true>(lane, j, r, c);
+                    urtq_acc_pos_arch<true, true>(lane, j, r, c);
                     sm_red[16 * m + r][16 * wn + c] = acc[warp][lane][m][j];
                 }
     }
@@ -366,7 +366,7 @@ static bool run_dense_block_rate()
                 for (int j = 0; j < 8; ++j)
                 {
                     int r, c;
-                    utq_acc_pos_arch<true, true>(lane, j, r, c);
+                    urtq_acc_pos_arch<true, true>(lane, j, r, c);
                     const int rr = 16 * m + r, cc = 16 * wn + c;
                     out[rr][cc] = acc[warp][lane][m][j] + sm_red[rr][cc];
                 }
@@ -388,7 +388,7 @@ static bool run_dense_block_rate()
     return true;
 }
 
-// Host Sylvester 128-point Hadamard matching utq_had128 in csrc/utq/utq_moe.cuh
+// Host Sylvester 128-point Hadamard matching urtq_had128 in csrc/urtq/urtq_moe.cuh
 static void ref_had128(float v[128])
 {
     for (int len = 1; len < 128; len <<= 1)
@@ -461,7 +461,7 @@ static bool run_moe_block_rate(bool rot_out_had128)
 
     if (rot_out_had128)
     {
-        // Exact mirror of utq_moe_mma_out (E.rot & 2) using utq_acc_pos_gfx11
+        // Exact mirror of urtq_moe_mma_out (E.rot & 2) using urtq_acc_pos_gfx11
         float sm_y[ROWS][COLS] = {};
         for (int warp = 0; warp < 8; ++warp)
             for (int lane = 0; lane < 32; ++lane)
@@ -469,7 +469,7 @@ static bool run_moe_block_rate(bool rot_out_had128)
                     for (int i = 0; i < 8; ++i)
                     {
                         int r, c;
-                        utq_acc_pos_arch<true, true>(lane, i, r, c);
+                        urtq_acc_pos_arch<true, true>(lane, i, r, c);
                         sm_y[16 * m + r][16 * warp + c] = acc[warp][lane][m][i];
                     }
         for (int rr = 0; rr < ROWS; ++rr) ref_had128(sm_y[rr]);
@@ -479,7 +479,7 @@ static bool run_moe_block_rate(bool rot_out_had128)
                     for (int i = 0; i < 8; ++i)
                     {
                         int r, c;
-                        utq_acc_pos_arch<true, true>(lane, i, r, c);
+                        urtq_acc_pos_arch<true, true>(lane, i, r, c);
                         acc[warp][lane][m][i] = sm_y[16 * m + r][16 * warp + c];
                     }
     }
@@ -491,7 +491,7 @@ static bool run_moe_block_rate(bool rot_out_had128)
                 for (int i = 0; i < 8; ++i)
                 {
                     int r, c;
-                    utq_acc_pos_arch<true, true>(lane, i, r, c);
+                    urtq_acc_pos_arch<true, true>(lane, i, r, c);
                     out[16 * m + r][16 * warp + c] = acc[warp][lane][m][i];
                 }
 
@@ -540,7 +540,7 @@ int main()
         run_rate_suite<4>() && run_rate_suite<5>() && run_rate_suite<6>() && run_rate_suite<7>() &&
         run_rate_suite<8>() && run_rate_suite<9>() && run_rate_suite<10>() && run_rate_suite<11>() &&
         run_rate_suite<12>() && run_rate_suite<13>() && run_rate_suite<14>() && run_rate_suite<16>();
-    expect(all14, "All 14 UTQ rates (k2=2..14,16): Dense BM=16/64 + MoE (rot=0 & rot=2 had128) exact match");
-    std::printf("%s\n", g_fails ? "UTQ_GFX11_WMMA_FAIL" : "UTQ_GFX11_WMMA_PASS");
+    expect(all14, "All 14 URTQ rates (k2=2..14,16): Dense BM=16/64 + MoE (rot=0 & rot=2 had128) exact match");
+    std::printf("%s\n", g_fails ? "URTQ_GFX11_WMMA_FAIL" : "URTQ_GFX11_WMMA_PASS");
     return g_fails ? 1 : 0;
 }

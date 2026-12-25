@@ -316,10 +316,10 @@ def test_gates_and_audits():
     """The tree, workflow, gate and wheel audits stay in every build job, the tree audit before the build. Each job gates
     all four clean-room modules by the exact rosters of tools/kernel_rosters.json, hashes every gated .so into
     gated_so.sha256 for the wheel audit and requires every gate report: CUDA ptxas gates of all four modules, ROCm HIP
-    gates of the two UTQ modules across every compiled UTQ RDNA3/3.5/4 arch and of native_fp and ring on PYTORCH_ROCM_ARCH."""
+    gates of the two URTQ modules across every compiled URTQ RDNA3/3.5/4 arch and of native_fp and ring on PYTORCH_ROCM_ARCH."""
     rosters = json.loads((ROOT / "tools/kernel_rosters.json").read_text(encoding="utf-8"))
-    want = {"cuda": ("ptxas_gate.py", ["utq", "utq_encode", "native_fp", "ring"], "_gate.json"),
-            "rocm": ("hip_resource_gate.py", ["utq", "utq_encode", "native_fp", "ring"], "_hip_gate.json")}
+    want = {"cuda": ("ptxas_gate.py", ["urtq", "urtq_encode", "native_fp", "ring"], "_gate.json"),
+            "rocm": ("hip_resource_gate.py", ["urtq", "urtq_encode", "native_fp", "ring"], "_hip_gate.json")}
     bad, kinds = [], []
     for j, job in build_jobs().items():
         rs = [s.get("run", "") for s in steps(job)]
@@ -338,16 +338,16 @@ def test_gates_and_audits():
                          r"\s*sha256sum \"\$so\" >> /out/gated_so\.sha256\n\s*done", post)
         if not loop or loop.group(1).split() != mods or not all(m in rosters for m in mods):
             bad.append(f"{j}: no {tool} roster loop over {mods} that hashes each gated .so")
-        if kind == "cuda" and not ("setup.utq_encode_cuda_arches" in post and '[[ "$m" == "utq_encode" ]] && arch="$ENC_ARCH_LIST"' in post
+        if kind == "cuda" and not ("setup.urtq_encode_cuda_arches" in post and '[[ "$m" == "urtq_encode" ]] && arch="$ENC_ARCH_LIST"' in post
                                    and re.search(r'ptxas_gate\.py [^\n]*--expected-arch "\$arch" ', post)):
-            bad.append(f"{j}: the encoder gate does not use setup.utq_encode_cuda_arches")
+            bad.append(f"{j}: the encoder gate does not use setup.urtq_encode_cuda_arches")
         if kind == "rocm":
-            if "setup.utq_rocm_arches" not in post:
-                bad.append(f"{j}: UTQ_ARCH_LIST is not derived from setup.utq_rocm_arches")
-            if not ('arch="$UTQ_ARCH_LIST"' in post
+            if "setup.urtq_rocm_arches" not in post:
+                bad.append(f"{j}: URTQ_ARCH_LIST is not derived from setup.urtq_rocm_arches")
+            if not ('arch="$URTQ_ARCH_LIST"' in post
                     and '[[ "$m" == "native_fp" || "$m" == "ring" ]] && arch="$PYTORCH_ROCM_ARCH"' in post
                     and re.search(r'hip_resource_gate\.py [^\n]*--expected-arch "\$arch" ', post)):
-                bad.append(f"{j}: the HIP gate does not cover every compiled UTQ arch and PYTORCH_ROCM_ARCH (native_fp, ring)")
+                bad.append(f"{j}: the HIP gate does not cover every compiled URTQ arch and PYTORCH_ROCM_ARCH (native_fp, ring)")
         if not re.search(r"tools/audit_repo\.py --wheel \"\$wheel\" --gated-so /out/gated_so\.sha256", post):
             bad.append(f"{j}: the wheel is not audited against the gated .so digests")
         need = re.search(r"for f in ([^;\n]+); do\s+test -s \"\$DIST_DIR/\$f\"", post)

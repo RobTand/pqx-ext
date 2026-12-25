@@ -1,7 +1,7 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// Torch-free IEEE-754 scalar math helpers used by the UTQ and MoE kernels: denormal-mode-independent FP32 arithmetic,
+// Torch-free IEEE-754 scalar math helpers used by the URTQ and MoE kernels: denormal-mode-independent FP32 arithmetic,
 // BF16/FP16 round-to-nearest-even conversions, bounded scalar exp/SiLU/SwiGLU, and per-row scaling primitives.
 // Device code, and host code with -DPQX_BF16_HOST_TEST -DPQX_COMPAT_HOST_TEST (tools/test_csrc_guards.py); a host-only
 // translation unit that includes it gets nothing.
@@ -367,7 +367,7 @@ PQX_BF16_FN uint16_t pqx_bf16_unscale_one(float y, bool scaled, float first, flo
     return biased ? pqx_f32_to_bf16(pqx_bf16_fadd(pqx_bf16_to_f32(out), pqx_bf16_to_f32(bias))) : out;
 }
 
-// ---- Scalar FP32 exp / SiLU / SwiGLU helpers (used by csrc/utq/utq_moe.cuh)
+// ---- Scalar FP32 exp / SiLU / SwiGLU helpers (used by csrc/urtq/urtq_moe.cuh)
 PQX_BF16_FN float pqx_moe_fsub_hw(float a, float b)
 {
 #if PQX_BF16_PTX

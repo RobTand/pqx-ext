@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pqx_ext"
-version = "0.3.0"
-description = "Clean-room PQX v1.0 kernels for CUDA and ROCm: UTQ1 cubic trellis serving and encoding, native FP8 E4M3, and ring embedding sidecars"
+version = "0.4.0"
+description = "Clean-room PQX v1.0 kernels for CUDA and ROCm: URTQ1 cubic trellis serving and encoding, native FP8 E4M3, and ring embedding sidecars"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,7 +13,7 @@ requires-python = ">=3.10"
 authors = [
     { name = "Rob Tand" },
 ]
-keywords = ["cuda", "rocm", "pytorch", "quantization", "trellis", "utq1", "pqx", "fp8", "moe", "prismaquant"]
+keywords = ["cuda", "rocm", "pytorch", "quantization", "trellis", "urtq1", "pqx", "fp8", "moe", "prismaquant"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

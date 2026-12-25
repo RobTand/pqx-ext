@@ -1,23 +1,23 @@
 """pqx_ext: clean-room PQX v1.0 kernels for CUDA and ROCm (MIT).
 
 Compiled extension modules:
-  pqx_ext._utq         UTQ1 serving ABI v1: utq1_target, Utq1LinearPlan, Utq1MoePlan
+  pqx_ext._urtq         URTQ1 serving ABI v1: urtq1_target, Urtq1LinearPlan, Urtq1MoePlan
                        (CUDA sm_80/86/89/90/120/121a; ROCm gfx1201/1151/1100)
   pqx_ext._native_fp   native FP8 E4M3 kernels, exposed via pqx_ext.native_fp
                        (CUDA sm_80..sm_121a; ROCm gfx1100/1151/1200/1201)
   pqx_ext._ring        clean-room ring embedding sidecars: n-gram hash, coalesced POSIX pread gather,
                        and GPU ring dequantization with optional Walsh-Hadamard rotation
-  pqx_ext._utq_encode  UTQ1 trellis encoder, imported on demand by pqx_ext.encode
+  pqx_ext._urtq_encode  URTQ1 trellis encoder, imported on demand by pqx_ext.encode
 
-The public names of _utq, _ring, and the native_fp facade are re-exported at top level.
+The public names of _urtq, _ring, and the native_fp facade are re-exported at top level.
 """
 import torch  # noqa: F401 - loads libtorch before extension modules
 
-from . import _native_fp, _ring, _utq, native_fp
+from . import _native_fp, _ring, _urtq, native_fp
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
-for _m in (_utq, _ring):
+for _m in (_urtq, _ring):
     globals().update({k: v for k, v in vars(_m).items() if not k.startswith("_") and k != "info"})
 for _k in (
     "NATIVE_FP_ABI_VERSION",
@@ -39,7 +39,7 @@ def info() -> dict:
     """Build facts of the compiled modules."""
     return {
         "version": __version__,
-        "utq": _utq.info(),
+        "urtq": _urtq.info(),
         "native_fp": _native_fp.info(),
         "ring": _ring.info(),
     }
