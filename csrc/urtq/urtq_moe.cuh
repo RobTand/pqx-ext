@@ -59,6 +59,9 @@ struct UrtqMoeParams
     int staged;                     // every role is URTQ: the decode kernels run the staged decode over 64-column groups
     int shared_su_mode;             // 0: distinct, 1: gate/up share su per expert, 2: all experts share input su
     int direct_slots;               // 1: decode skips urtq_moe_route and maps chunk c directly to slot c in [0, m * topk)
+    int reference;                  // 1: the boundaries of a BF16 reference model: RN_BF16 of gate and up, down reads RN_BF16(w act), and
+                                    // the sum adds RN_BF16(y). 0: FP32 between the roles, and the sum adds w y
+    int out_fmt;                    // UrtqOutFmt
 };
 
 // The legacy mul1 weight of a state: (1774 (z - 510) - 476) / 2^18, exact in FP32
@@ -87,6 +90,14 @@ __device__ __forceinline__ float urtq_moe_weight(const UrtqMoeParams& p, int64_t
 {
     if (p.w_fmt == 2) return static_cast<const float*>(p.weights)[s];
     return urtq_h2f(static_cast<const uint16_t*>(p.weights)[s], p.w_fmt);
+}
+
+__device__ __forceinline__ float urtq_moe_rn_bf16(float v) { return pqx_bf16_to_f32(pqx_f32_to_bf16(v)); }
+
+// The term that slot value y adds to its token: w y, or RN_BF16(y) when the activation already holds w
+__device__ __forceinline__ float urtq_moe_term(const UrtqMoeParams& p, float w, float y)
+{
+    return p.reference ? urtq_moe_rn_bf16(y) : pqx_bf16_fmul(w, y);
 }
 
 // The local expert of slot s, or -1 (invalid, remote or zero weight): decided before any data read of the slot
@@ -475,8 +486,8 @@ __device__ __forceinline__ bool urtq_moe_chunk(const UrtqMoeParams& p, int64_t c
     return true;
 }
 
-// The activation of column n (n < ia) from the gate value gv and the up value uv (role outputs after sv); 0 past I
-__device__ __forceinline__ float urtq_moe_act(const UrtqMoeParams& p, int n, float gv, float uv)
+// The activation of slot s, column n (n < ia) from the gate value gv and the up value uv (role outputs after sv); 0 past I
+__device__ __forceinline__ float urtq_moe_act(const UrtqMoeParams& p, int64_t s, int n, float gv, float uv)
 {
     if (n >= p.i) return 0.0f;
     if (p.act_kind == kUrtqActRelu2) return gv > 0.0f ? pqx_bf16_fmul(gv, gv) : (gv != gv ? gv : 0.0f);
@@ -493,6 +504,7 @@ __device__ __forceinline__ float urtq_moe_act(const UrtqMoeParams& p, int n, flo
         const float v = pqx_bf16_fmul(s, uv);
         return pqx_bf16_fnan(pqx_bf16_fbits(v)) ? pqx_bf16_ffrom(kPqxMoeQNaN) : v;
     }
+    if (p.reference) return urtq_moe_rn_bf16(pqx_moe_swiglu_one(urtq_moe_rn_bf16(gv), urtq_moe_rn_bf16(uv), p.limit, urtq_moe_weight(p, s)));
     return pqx_moe_swiglu_one(gv, uv, p.limit, 1.0f);
 }
 
@@ -683,7 +695,7 @@ __device__ __forceinline__ void urtq_moe_lo_gu_body(const UrtqMoeParams& p, int 
         const int r = i / 64, cc = i % 64, n = 64 * g + cc;
         const int32_t sr = urtq_moe_slot(slot, r);
         if (sr >= 0 && n < p.ia)
-            p.act[static_cast<int64_t>(sr) * p.ia + n] = urtq_moe_act(p, n, sm.y[0][r][cc], p.r == 3 ? sm.y[1][r][cc] : 0.0f);
+            p.act[static_cast<int64_t>(sr) * p.ia + n] = urtq_moe_act(p, sr, n, sm.y[0][r][cc], p.r == 3 ? sm.y[1][r][cc] : 0.0f);
     }
 }
 
@@ -890,13 +902,13 @@ void urtq_moe_down_reduce_lo_r1(UrtqMoeParams p)
             {
                 const int k = k_base + r_sp;
                 if (k < p.topk && sm.s_e[k] >= 0)
-                    out_acc = pqx_bf16_fadd(out_acc, pqx_bf16_fmul(sm.s_w[k], sm.round_y[r_sp][tid]));
+                    out_acc = pqx_bf16_fadd(out_acc, urtq_moe_term(p, sm.s_w[k], sm.round_y[r_sp][tid]));
             }
         }
         if (k_base + 4 < p.topk) __syncthreads();
     }
     if (tid < 16)
-        static_cast<uint16_t*>(p.out)[t * p.h + col0 + tid] = p.x_bf16 ? pqx_f32_to_bf16(out_acc) : pqx_f32_to_f16(out_acc);
+        urtq_store_f32(p.out, t * p.h + col0 + tid, out_acc, nullptr, 0, p.out_fmt);
 }
 
 // Multi-row staged k2 <= 8 MoE decode kernels (no legacy 128-col or k2 > 8 paths).
@@ -935,7 +947,7 @@ __device__ __forceinline__ void urtq_moe_staged_gu(const UrtqMoeParams& p, int e
     {
         const int r = i / 64, cc = i % 64, n = 64 * g + cc;
         const int32_t sr = urtq_moe_slot(slot, r);
-        if (sr >= 0 && n < p.ia) p.act[static_cast<int64_t>(sr) * p.ia + n] = urtq_moe_act(p, n, sm.y[0][r][cc], p.r == 3 ? sm.y[1][r][cc] : 0.0f);
+        if (sr >= 0 && n < p.ia) p.act[static_cast<int64_t>(sr) * p.ia + n] = urtq_moe_act(p, sr, n, sm.y[0][r][cc], p.r == 3 ? sm.y[1][r][cc] : 0.0f);
     }
 }
 
@@ -981,7 +993,7 @@ void urtq_moe_gu(UrtqMoeParams p)
         const int r = i / kUrtqMoeCols, col = i % kUrtqMoeCols, n = kUrtqMoeCols * g + col;
         const int32_t sr = urtq_moe_slot(slot, r);
         if (sr < 0 || n >= p.ia) continue;
-        p.act[static_cast<int64_t>(sr) * p.ia + n] = urtq_moe_act(p, n, sm.y[0][r][col], p.r == 3 ? sm.y[1][r][col] : 0.0f);
+        p.act[static_cast<int64_t>(sr) * p.ia + n] = urtq_moe_act(p, sr, n, sm.y[0][r][col], p.r == 3 ? sm.y[1][r][col] : 0.0f);
     }
 }
 
@@ -1037,8 +1049,8 @@ void urtq_moe_reduce(UrtqMoeParams p)
         #pragma unroll 4
         for (int k = 0; k < p.topk; ++k)
             if (s_on[k])
-                acc = pqx_bf16_fadd(acc, pqx_bf16_fmul(s_w[k], yt[k * static_cast<int64_t>(p.h) + n]));
-        static_cast<uint16_t*>(p.out)[t * p.h + n] = p.x_bf16 ? pqx_f32_to_bf16(acc) : pqx_f32_to_f16(acc);
+                acc = pqx_bf16_fadd(acc, urtq_moe_term(p, s_w[k], yt[k * static_cast<int64_t>(p.h) + n]));
+        urtq_store_f32(p.out, t * p.h + n, acc, nullptr, 0, p.out_fmt);
     }
 }
 
@@ -1521,7 +1533,7 @@ void urtq_moe_gu_mma(UrtqMoeParams p)
             urtq_acc_pos(lane, i, r, c);
             const int row = 16 * m + r;
             const int n = kUrtqMoeCols * g + 16 * warp + c;
-            if (row < cnt && n < p.ia) p.act[static_cast<int64_t>(s_slot[row]) * p.ia + n] = urtq_moe_act(p, n, yg[m][i], yu[m][i]);
+            if (row < cnt && n < p.ia) p.act[static_cast<int64_t>(s_slot[row]) * p.ia + n] = urtq_moe_act(p, s_slot[row], n, yg[m][i], yu[m][i]);
         }
 }
 

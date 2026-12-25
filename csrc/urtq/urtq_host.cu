@@ -1066,7 +1066,8 @@ static int64_t ceil_to(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
 
 Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
                            const std::vector<int64_t>& codec, const std::vector<int64_t>& k2, const std::vector<int64_t>& rotation,
-                           const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit)
+                           const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
+                           bool reference, double h16_density)
 {
     const char* who = "Urtq1MoePlan";
     TORCH_CHECK(activation == "silu" || activation == "gelu_tanh" || activation == "relu2_no_mul", who,
@@ -1076,6 +1077,10 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
     TORCH_CHECK(std::isfinite(limit) && std::isfinite(lf) && lf >= 0.0f && (act_ == kUrtqActSilu || lf == 0.0f), who,
                 ": limit must be 0, or a finite positive FP32 value with silu");
     limit_ = lf;
+    TORCH_CHECK(!reference || act_ == kUrtqActSilu, who, ": reference boundaries need silu");
+    TORCH_CHECK(h16_density >= 0.0, who, ": h16_density must be >= 0");
+    reference_ = reference;
+    h16_density_ = h16_density;
     R_ = act_ == kUrtqActRelu2 ? 2 : 3;
     const size_t n = trellises.size();
     TORCH_CHECK(n > 0 && n % R_ == 0 && su.size() == n && sv.size() == n && codec.size() == n && k2.size() == n &&
@@ -1221,7 +1226,7 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     const int64_t M = x.size(0);
     check_tensor(ids, "ids", {at::kInt, at::kLong}, {M, topk_}, device_);
     check_tensor(weights, "weights", {at::kHalf, at::kBFloat16, at::kFloat}, {M, topk_}, device_);
-    check_tensor(out, "out", {x.scalar_type()}, {M, H_}, device_);
+    check_tensor(out, "out", {x.scalar_type(), at::kFloat}, {M, H_}, device_);
     check_tensor(work, "work", {at::kByte}, {-1}, device_, kUrtqWorkAlign);
     if (M == 0) return;
     Layout l;
@@ -1255,7 +1260,8 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
                     static_cast<int>(M), static_cast<int>(H_), static_cast<int>(I_), static_cast<int>(Ia_), static_cast<int>(topk_),
                     static_cast<int>(E_), static_cast<int>(R_), x.scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
                     weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16 ? 1 : 0, act_, 0,
-                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, shared_su_mode_, 0};
+                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, shared_su_mode_, 0, reference_,
+                    out.scalar_type() == at::kFloat ? kUrtqOutF32 : x.scalar_type() == at::kBFloat16 ? kUrtqOutBF16 : kUrtqOutF16};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = urtq_stream(device_);
     const int64_t cols = staged_ ? 64 : kUrtqMoeCols;                  // decode column group (the H16 MMA: 128)
