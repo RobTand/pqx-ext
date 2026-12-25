@@ -1074,7 +1074,7 @@ static int64_t ceil_to(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
 Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
                            const std::vector<int64_t>& codec, const std::vector<int64_t>& k2, const std::vector<int64_t>& rotation,
                            const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
-                           bool reference)
+                           bool reference, bool round_expert_bf16)
 {
     const char* who = "Urtq1MoePlan";
     TORCH_CHECK(activation == "silu" || activation == "gelu_tanh" || activation == "relu2_no_mul", who,
@@ -1084,8 +1084,8 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
     TORCH_CHECK(std::isfinite(limit) && std::isfinite(lf) && lf >= 0.0f && (act_ == kUrtqActSilu || lf == 0.0f), who,
                 ": limit must be 0, or a finite positive FP32 value with silu");
     limit_ = lf;
-    TORCH_CHECK(!reference || act_ == kUrtqActSilu, who, ": reference boundaries need silu");
-    reference_ = reference;
+    const char* bad = urtq_moe_reference(reference, round_expert_bf16, act_ == kUrtqActSilu, reference_);
+    TORCH_CHECK(bad == nullptr, who, ": ", bad);
     R_ = act_ == kUrtqActRelu2 ? 2 : 3;
     const size_t n = trellises.size();
     TORCH_CHECK(n > 0 && n % R_ == 0 && su.size() == n && sv.size() == n && codec.size() == n && k2.size() == n &&
@@ -1231,7 +1231,7 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     const int64_t M = x.size(0);
     check_tensor(ids, "ids", {at::kInt, at::kLong}, {M, topk_}, device_);
     check_tensor(weights, "weights", {at::kHalf, at::kBFloat16, at::kFloat}, {M, topk_}, device_);
-    check_tensor(out, "out", {x.scalar_type(), at::kFloat}, {M, H_}, device_);
+    check_tensor(out, "out", {reference_ == kUrtqMoePartialF32 ? at::kFloat : x.scalar_type(), at::kFloat}, {M, H_}, device_);
     check_tensor(work, "work", {at::kByte}, {-1}, device_, kUrtqWorkAlign);
     if (M == 0) return;
     Layout l;

@@ -213,6 +213,18 @@ static inline const char* urtq_check_shape(const UrtqShape& s)
     return groups > kUrtqGrid1D ? "the 64-column groups of N exceed one launch" : nullptr;
 }
 
+// The BF16 boundaries of a routed plan. kUrtqMoeWeighted: none, and the sum adds w y. The others round gate and up to BF16, and down
+// reads RN_BF16(w act). kUrtqMoeExpertBf16 adds RN_BF16(y) of each expert, so a rank must hold complete experts. kUrtqMoePartialF32 adds
+// the FP32 y: a rank with a part of the hidden width reduces FP32 sums over the ranks, and no partial value is cast to BF16
+enum UrtqMoeReference : int { kUrtqMoeWeighted = 0, kUrtqMoeExpertBf16 = 1, kUrtqMoePartialF32 = 2 };
+static inline const char* urtq_moe_reference(bool reference, bool round_expert_bf16, bool silu, int& mode)
+{
+    if (reference && !silu) return "reference boundaries need silu";
+    if (!reference && !round_expert_bf16) return "round_expert_bf16=False needs reference=True";
+    mode = !reference ? kUrtqMoeWeighted : round_expert_bf16 ? kUrtqMoeExpertBf16 : kUrtqMoePartialF32;
+    return nullptr;
+}
+
 // Mode of a routed call: F32 (decode kernels, 4 slots per chunk) up to 8 rows and while the slots are sparse, H16 (32-slot MMA chunks)
 // beyond. The mode changes the values, so a plan without reference boundaries keeps the rule of 0.4.0: at most 4 slots per LOCAL expert.
 // With them: at most 3 per GLOBAL expert, because a rank with a part of the experts gets the same part of the slots. Measured on sm_121a

@@ -66,7 +66,7 @@ public:
     Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
                  const std::vector<int64_t>& codec, const std::vector<int64_t>& k2, const std::vector<int64_t>& rotation,
                  const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
-                 bool reference = false);
+                 bool reference = false, bool round_expert_bf16 = true);
     int64_t workspace_bytes(int64_t rows) const;
     void run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& out,
                   const at::Tensor& work) const;
@@ -88,5 +88,5 @@ private:
     int device_ = 0, act_ = 0, shared_su_mode_ = 0, k2_max_ = 0;  // 0: distinct, 1: shared gate/up per expert, 2: shared across layer
     bool staged_ = true;                             // every role URTQ: the decode kernels run the staged decode
     float limit_ = 0.0f;
-    bool reference_ = false;                         // UrtqMoeParams::reference
+    int reference_ = kUrtqMoeWeighted;               // UrtqMoeReference
 };

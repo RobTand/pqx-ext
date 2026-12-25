@@ -13,7 +13,8 @@
 //                    codec, then the activation in FP32: silu with the pre-SiLU clamp (csrc/pqx_bf16_math.cuh),
 //                    gelu_tanh, or relu2_no_mul. act [S, Ia] FP32 (zeros from I to Ia).
 //   urtq_moe_down    the same over H, input act: y [S, H] FP32 per slot, unreduced.
-//   urtq_moe_reduce  out[t] = cast(sum over slots k in order of w_k * y_k) in FP32; inactive slots add nothing.
+//   urtq_moe_reduce  out[t] = cast(sum over slots k in order of w_k * y_k) in FP32; inactive slots add nothing. A plan with reference
+//                    boundaries applies w_k in urtq_moe_gu (pqx_moe_slot_act) and adds pqx_moe_term.
 // A layer whose roles are all URTQ runs the decode kernels as the GEMV's staged core over 64-column groups (p.staged,
 // urtq_moe_staged_*, 1, 2 or 4 rows by the chunk's slots); a layer with a legacy role keeps the 128-column decode below (its output had128 needs 128 columns).
 // A role is URTQ (q = RN32(in * su), urtq1_cubic codewords, y = RN32(acc * sv)) or legacy mul1/rtq1 on the 128-padded
@@ -45,7 +46,7 @@ struct UrtqMoeParams
     const void* x;                  // [M, H] F16 / BF16
     const void* ids;                // [M, topk] I32 / I64
     const void* weights;            // [M, topk] F16 / BF16 / F32
-    void* out;                      // [M, H] x dtype
+    void* out;                      // [M, H] x dtype or FP32
     int32_t* off;                   // [E + 1] sorted start of each expert (work)
     int32_t* sorted;                // [S] slot of each sorted position (work)
     float* act;                     // [S, ia] (work)
@@ -59,8 +60,7 @@ struct UrtqMoeParams
     int staged;                     // every role is URTQ: the decode kernels run the staged decode over 64-column groups
     int shared_su_mode;             // 0: distinct, 1: gate/up share su per expert, 2: all experts share input su
     int direct_slots;               // 1: decode skips urtq_moe_route and maps chunk c directly to slot c in [0, m * topk)
-    int reference;                  // 1: the boundaries of a BF16 reference model: RN_BF16 of gate and up, down reads RN_BF16(w act), and
-                                    // the sum adds RN_BF16(y). 0: FP32 between the roles, and the sum adds w y
+    int reference;                  // UrtqMoeReference
     int out_fmt;                    // UrtqOutFmt
 };
 
@@ -90,14 +90,6 @@ __device__ __forceinline__ float urtq_moe_weight(const UrtqMoeParams& p, int64_t
 {
     if (p.w_fmt == 2) return static_cast<const float*>(p.weights)[s];
     return urtq_h2f(static_cast<const uint16_t*>(p.weights)[s], p.w_fmt);
-}
-
-__device__ __forceinline__ float urtq_moe_rn_bf16(float v) { return pqx_bf16_to_f32(pqx_f32_to_bf16(v)); }
-
-// The term that slot value y adds to its token: w y, or RN_BF16(y) when the activation already holds w
-__device__ __forceinline__ float urtq_moe_term(const UrtqMoeParams& p, float w, float y)
-{
-    return p.reference ? urtq_moe_rn_bf16(y) : pqx_bf16_fmul(w, y);
 }
 
 // The local expert of slot s, or -1 (invalid, remote or zero weight): decided before any data read of the slot
@@ -504,10 +496,7 @@ __device__ __forceinline__ float urtq_moe_act(const UrtqMoeParams& p, int64_t s,
         const float v = pqx_bf16_fmul(s, uv);
         return pqx_bf16_fnan(pqx_bf16_fbits(v)) ? pqx_bf16_ffrom(kPqxMoeQNaN) : v;
     }
-    float w = 1.0f;
-    if (p.reference) { gv = urtq_moe_rn_bf16(gv); uv = urtq_moe_rn_bf16(uv); w = urtq_moe_weight(p, s); }
-    const float v = pqx_moe_swiglu_one(gv, uv, p.limit, w);           // one call: a second one stops the unroll of the HIP callers
-    return p.reference ? urtq_moe_rn_bf16(v) : v;
+    return pqx_moe_slot_act(p.reference, gv, uv, p.limit, p.reference ? urtq_moe_weight(p, s) : 1.0f);
 }
 
 // ---------------------------------------------------------------- staged decode (p.staged: every role URTQ)
@@ -904,7 +893,7 @@ void urtq_moe_down_reduce_lo_r1(UrtqMoeParams p)
             {
                 const int k = k_base + r_sp;
                 if (k < p.topk && sm.s_e[k] >= 0)
-                    out_acc = pqx_bf16_fadd(out_acc, urtq_moe_term(p, sm.s_w[k], sm.round_y[r_sp][tid]));
+                    out_acc = pqx_bf16_fadd(out_acc, pqx_moe_term(p.reference, sm.s_w[k], sm.round_y[r_sp][tid]));
             }
         }
         if (k_base + 4 < p.topk) __syncthreads();
@@ -1051,7 +1040,7 @@ void urtq_moe_reduce(UrtqMoeParams p)
         #pragma unroll 4
         for (int k = 0; k < p.topk; ++k)
             if (s_on[k])
-                acc = pqx_bf16_fadd(acc, urtq_moe_term(p, s_w[k], yt[k * static_cast<int64_t>(p.h) + n]));
+                acc = pqx_bf16_fadd(acc, pqx_moe_term(p.reference, s_w[k], yt[k * static_cast<int64_t>(p.h) + n]));
         urtq_store_f32(p.out, t * p.h + n, acc, nullptr, 0, p.out_fmt);
     }
 }

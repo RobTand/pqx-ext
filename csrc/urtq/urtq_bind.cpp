@@ -24,10 +24,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     py::class_<Urtq1MoePlan>(m, "Urtq1MoePlan")
         .def(py::init<const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
                       const std::vector<int64_t>&, const std::vector<int64_t>&, const std::vector<int64_t>&, const at::Tensor&,
-                      int64_t, int64_t, int64_t, const std::string&, double, bool>(),
+                      int64_t, int64_t, int64_t, const std::string&, double, bool, bool>(),
              py::arg("trellises"), py::arg("su"), py::arg("sv"), py::arg("codec"), py::arg("k2"), py::arg("rotation"),
              py::arg("g2l"), py::arg("H"), py::arg("I"), py::arg("topk"), py::arg("activation"), py::arg("limit"),
-             py::arg("reference") = false)
+             py::arg("reference") = false, py::arg("round_expert_bf16") = true)
         .def("workspace_bytes", &Urtq1MoePlan::workspace_bytes, py::arg("rows"))
         .def("run_into", &Urtq1MoePlan::run_into, py::arg("x"), py::arg("ids"), py::arg("weights"), py::arg("out"), py::arg("work"))
         .def("resident_tensors", &Urtq1MoePlan::resident_tensors);

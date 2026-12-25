@@ -437,4 +437,22 @@ PQX_BF16_FN float pqx_moe_swiglu_one(float g, float u, float limit, float w)
     const float v = pqx_bf16_fmul(w, pqx_bf16_fmul(s, u));
     return pqx_bf16_fnan(pqx_bf16_fbits(v)) ? pqx_bf16_ffrom(kPqxMoeQNaN) : v;
 }
+
+PQX_BF16_FN float pqx_moe_rn_bf16(float v) { return pqx_bf16_to_f32(pqx_f32_to_bf16(v)); }
+
+// The gated SiLU that the down role of a routed slot of weight w reads. reference 0: act(g, u), and pqx_moe_term applies w after the
+// down role. Else RN_BF16(w act(RN_BF16(g), RN_BF16(u)))
+PQX_BF16_FN float pqx_moe_slot_act(int reference, float g, float u, float limit, float w)
+{
+    if (reference) { g = pqx_moe_rn_bf16(g); u = pqx_moe_rn_bf16(u); }
+    const float v = pqx_moe_swiglu_one(g, u, limit, reference ? w : 1.0f);   // one call: a second one stops the unroll of the HIP callers
+    return reference ? pqx_moe_rn_bf16(v) : v;
+}
+
+// The FP32 term that the down output y of a slot adds to its token. reference 0: w y; 1: RN_BF16(y), y is a complete expert output;
+// 2: y, a part of an expert output that the caller still has to reduce over ranks
+PQX_BF16_FN float pqx_moe_term(int reference, float w, float y)
+{
+    return reference == 0 ? pqx_bf16_fmul(w, y) : reference == 1 ? pqx_moe_rn_bf16(y) : y;
+}
 #endif
