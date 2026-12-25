@@ -37,6 +37,8 @@ bool pqx_ring_gather_sync_core(
     uint8_t* dst,
     std::string* err_out);
 
+// inline_runs: when the rows form at most this many contiguous runs, the calling thread reads them before the return
+// and no pool thread wakes. A caller asks for it when no other work hides the read. A failure still appears in wait.
 int64_t pqx_ring_gather_start_core(
     int fd,
     int64_t base_offset,
@@ -48,7 +50,8 @@ int64_t pqx_ring_gather_start_core(
     uint8_t* dst,
     std::shared_ptr<void> keepalive,
     std::string* err_out,
-    bool* index_err_out);
+    bool* index_err_out,
+    int64_t inline_runs = 0);
 
 bool pqx_ring_gather_wait_core(
     int64_t handle,
@@ -89,7 +92,8 @@ int64_t ngram_gather_start_cpu(
     const at::Tensor& uids,
     int64_t uid_base,
     int64_t num_rows,
-    at::Tensor out);
+    at::Tensor out,
+    int64_t inline_runs = 0);
 
 void ngram_gather_wait_cpu(int64_t handle);
 

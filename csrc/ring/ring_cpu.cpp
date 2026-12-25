@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -24,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -43,7 +43,10 @@ struct GatherRun {
 constexpr size_t kMaxPreadChunk = 0x7ffff000u;   // Linux pread single-call ceiling
 constexpr size_t kMaxRunBytes = 16u * 1024u * 1024u;
 
-bool pread_exact(int fd, uint8_t* dst, size_t nbytes, off_t file_off, std::string* err_out)
+constexpr int kUnexpectedEof = -1;
+
+// Returns 0, an errno value or kUnexpectedEof. It runs on worker threads, so it must not allocate or throw.
+int pread_exact(int fd, uint8_t* dst, size_t nbytes, off_t file_off) noexcept
 {
     size_t done = 0;
     while (done < nbytes)
@@ -51,142 +54,205 @@ bool pread_exact(int fd, uint8_t* dst, size_t nbytes, off_t file_off, std::strin
         const size_t rem = nbytes - done;
         const size_t chunk = rem < kMaxPreadChunk ? rem : kMaxPreadChunk;
         const ssize_t got = ::pread(fd, dst + done, chunk, file_off + static_cast<off_t>(done));
-        if (got < 0)
-        {
-            if (errno == EINTR)
-                continue;
-            if (err_out)
-                *err_out = std::string("pread failed (errno=") + std::to_string(errno) + "): " + std::strerror(errno);
-            return false;
-        }
-        if (got == 0)
-        {
-            if (err_out)
-                *err_out = "pread encountered unexpected EOF";
-            return false;
-        }
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+            return got < 0 ? errno : kUnexpectedEof;
         done += static_cast<size_t>(got);
     }
-    return true;
+    return 0;
 }
+
+#if defined(PQX_RING_HOST_TEST)
+}  // namespace
+void (*pqx_ring_test_fault)(const char* point) = nullptr;  // The host tests throw from here.
+namespace {
+#define PQX_RING_FAULT(point) do { if (pqx_ring_test_fault) pqx_ring_test_fault(point); } while (false)
+#else
+#define PQX_RING_FAULT(point) do { } while (false)
+#endif
 
 // A worker waits in one pread, so the pool size is the storage queue depth. It is not a CPU count.
 unsigned int io_depth()
 {
-    const char* text = std::getenv("PQX_RING_IO_DEPTH");
-    char* end = nullptr;
-    const unsigned long value = text ? std::strtoul(text, &end, 10) : 64ul;
-    if (text && (end == text || *end != '\0' || value < 1ul || value > 256ul))
+    const char* const text = std::getenv("PQX_RING_IO_DEPTH");
+    if (!text)
+        return 64;
+    unsigned int value = 0;
+    const char* p = text;
+    for (; *p >= '0' && *p <= '9' && value <= 256; ++p)
+        value = value * 10 + static_cast<unsigned int>(*p - '0');
+    if (p == text || *p != '\0' || value < 1 || value > 256)
         throw std::invalid_argument("PQX_RING_IO_DEPTH must be an integer in 1..256");
-    return static_cast<unsigned int>(value);
+    return value;
 }
-
-class RingIoPool {
-public:
-    static RingIoPool& instance()
-    {
-        static RingIoPool pool;
-        return pool;
-    }
-
-    size_t num_threads() const { return workers_.size(); }
-
-    void submit(std::function<void()> task)
-    {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            queue_.push_back(std::move(task));
-        }
-        cv_.notify_one();
-    }
-
-private:
-    RingIoPool()
-    {
-        const unsigned int count = io_depth();
-        workers_.reserve(count);
-        for (unsigned int i = 0; i < count; ++i)
-        {
-            workers_.emplace_back([this]() { this->worker_loop(); });
-        }
-    }
-
-    ~RingIoPool()
-    {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        for (std::thread& t : workers_)
-        {
-            if (t.joinable())
-                t.join();
-        }
-    }
-
-    void worker_loop()
-    {
-        while (true)
-        {
-            std::function<void()> task;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [this]() { return stop_ || !queue_.empty(); });
-                if (stop_ && queue_.empty())
-                    return;
-                task = std::move(queue_.front());
-                queue_.pop_front();
-            }
-            task();
-        }
-    }
-
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<std::function<void()>> queue_;
-    std::vector<std::thread> workers_;
-    bool stop_ = false;
-};
 
 struct GatherBatchState {
     int fd = -1;
     std::vector<GatherRun> runs;
     std::shared_ptr<void> keepalive;
     std::atomic<size_t> next_run{0};
-    std::atomic<bool> failed{false};
+    std::atomic<int> error{0};
     std::mutex mu;
     std::condition_variable cv;
     size_t active_tasks = 0;
-    std::string err;
 
-    void run_worker_slice()
+    void run_worker_slice() noexcept
     {
-        const size_t total = runs.size();
-        while (!failed.load(std::memory_order_relaxed))
+        while (error.load(std::memory_order_relaxed) == 0)
         {
             const size_t idx = next_run.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= total)
+            if (idx >= runs.size())
                 break;
-            std::string local_err;
             const GatherRun& r = runs[idx];
-            if (!pread_exact(fd, r.dst, r.nbytes, r.file_off, &local_err))
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                if (!failed.exchange(true, std::memory_order_acq_rel))
-                    err = std::move(local_err);
-                break;
-            }
+            int first = 0;
+            if (const int code = pread_exact(fd, r.dst, r.nbytes, r.file_off))
+                error.compare_exchange_strong(first, code, std::memory_order_acq_rel);
         }
     }
 
-    void finish_task()
+    void finish_task() noexcept
     {
         std::lock_guard<std::mutex> lk(mu);
-        if (active_tasks > 0)
-            --active_tasks;
-        if (active_tasks == 0)
+        if (--active_tasks == 0)
             cv.notify_all();
+    }
+
+    // No worker touches the destination or this object after drain returns.
+    bool drain(std::string* err_out)
+    {
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [this]() { return active_tasks == 0; });
+        }
+        const int code = error.load(std::memory_order_acquire);
+        if (code != 0 && err_out)
+            *err_out = code == kUnexpectedEof ? std::string("pread encountered unexpected EOF")
+                                              : "pread failed (errno=" + std::to_string(code) + "): " + std::strerror(code);
+        return code == 0;
+    }
+};
+
+class RingIoPool {
+public:
+    // Exit stops the threads but never destroys the object: in a forked process, the destructor of the condition
+    // variable would wait forever for threads that only the parent has.
+    static RingIoPool& instance()
+    {
+        static const std::unique_ptr<RingIoPool, void (*)(RingIoPool*)> pool(new RingIoPool, [](RingIoPool* p) { p->stop(); });
+        return *pool;
+    }
+
+    size_t num_threads() const { return workers_.size(); }
+
+    // The queue takes the whole batch or throws before a worker can see it, so a batch is never partly submitted.
+    void submit(GatherBatchState* batch, size_t tasks)
+    {
+        if (::getpid() != pid_)
+            throw std::runtime_error("the ring I/O threads do not exist in a forked process; gather only after the fork");
+        PQX_RING_FAULT("submit");
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            queue_.push_back(Entry{batch, tasks});
+        }
+        for (size_t t = 0; t < tasks; ++t)
+            cv_.notify_one();
+    }
+
+private:
+    struct Entry {
+        GatherBatchState* batch;
+        size_t tasks;
+    };
+
+    RingIoPool()
+    {
+        const unsigned int count = io_depth();
+        workers_.reserve(count);
+        try
+        {
+            for (unsigned int i = 0; i < count; ++i)
+            {
+                PQX_RING_FAULT("thread");
+                workers_.emplace_back([this]() { this->worker_loop(); });
+            }
+        }
+        catch (...)
+        {
+            stop();  // Destroying a running std::thread would end the process.
+            throw;
+        }
+    }
+
+    void stop()
+    {
+        if (::getpid() != pid_)
+            return;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (std::thread& t : workers_)
+            t.join();
+        workers_.clear();
+    }
+
+    void worker_loop() noexcept
+    {
+        while (true)
+        {
+            GatherBatchState* batch;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this]() { return stop_ || !queue_.empty(); });
+                if (queue_.empty())
+                    return;
+                batch = queue_.front().batch;
+                if (--queue_.front().tasks == 0)
+                    queue_.pop_front();
+            }
+            batch->run_worker_slice();
+            batch->finish_task();
+        }
+    }
+
+    const pid_t pid_ = ::getpid();
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Entry> queue_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+};
+
+// A handle is a number that is never used again, so a stale, repeated or foreign handle is an error and not a pointer.
+struct GatherRegistry {
+    std::mutex mu;
+    std::unordered_map<int64_t, std::unique_ptr<GatherBatchState>> live;
+    int64_t last = 0;
+
+    static GatherRegistry& instance()
+    {
+        static GatherRegistry& registry = *new GatherRegistry;  // Never destroyed: a read can still run at exit.
+        return registry;
+    }
+
+    int64_t add(std::unique_ptr<GatherBatchState> state)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        live.emplace(last + 1, std::move(state));
+        return ++last;
+    }
+
+    std::unique_ptr<GatherBatchState> take(int64_t handle)
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        const auto it = live.find(handle);
+        if (it == live.end())
+            return nullptr;
+        std::unique_ptr<GatherBatchState> state = std::move(it->second);
+        live.erase(it);
+        return state;
     }
 };
 
@@ -422,42 +488,14 @@ bool pqx_ring_gather_sync_core(
     state.fd = fd;
     if (!build_gather_runs(base_offset, row_bytes, uids, n_uids, uid_base, false, 0, dst, state.runs, err_out, nullptr))
         return false;
-    if (state.runs.empty())
-        return true;
-
-    if (state.runs.size() == 1)
+    if (state.runs.size() > 1)
     {
-        const GatherRun& r = state.runs[0];
-        return pread_exact(fd, r.dst, r.nbytes, r.file_off, err_out);
+        RingIoPool& pool = RingIoPool::instance();
+        state.active_tasks = std::min(state.runs.size() - 1, pool.num_threads());
+        pool.submit(&state, state.active_tasks);
     }
-
-    RingIoPool& pool = RingIoPool::instance();
-    const size_t max_helpers = pool.num_threads();
-    const size_t helpers = (state.runs.size() - 1) < max_helpers ? (state.runs.size() - 1) : max_helpers;
-    {
-        std::lock_guard<std::mutex> lk(state.mu);
-        state.active_tasks = helpers;
-    }
-    for (size_t t = 0; t < helpers; ++t)
-    {
-        pool.submit([&state]() {
-            state.run_worker_slice();
-            state.finish_task();
-        });
-    }
-    // Calling thread participates directly so progress never stalls even if pool workers are busy.
-    state.run_worker_slice();
-    {
-        std::unique_lock<std::mutex> lk(state.mu);
-        state.cv.wait(lk, [&state]() { return state.active_tasks == 0; });
-    }
-    if (state.failed.load(std::memory_order_acquire))
-    {
-        if (err_out)
-            *err_out = state.err;
-        return false;
-    }
-    return true;
+    state.run_worker_slice();  // The calling thread also reads, so progress never stalls on a busy pool.
+    return state.drain(err_out);
 }
 
 int64_t pqx_ring_gather_start_core(
@@ -471,7 +509,8 @@ int64_t pqx_ring_gather_start_core(
     uint8_t* dst,
     std::shared_ptr<void> keepalive,
     std::string* err_out,
-    bool* index_err_out)
+    bool* index_err_out,
+    int64_t inline_runs)
 {
     auto req = std::make_unique<GatherBatchState>();
     req->fd = fd;
@@ -484,20 +523,26 @@ int64_t pqx_ring_gather_start_core(
     if (req->runs.empty())
         return 0;
 
-    RingIoPool& pool = RingIoPool::instance();
-    const size_t max_tasks = pool.num_threads();
-    const size_t n_tasks = req->runs.size() < max_tasks ? req->runs.size() : max_tasks;
-    req->active_tasks = n_tasks;
-
-    GatherBatchState* raw = req.release();
-    for (size_t t = 0; t < n_tasks; ++t)
+    GatherBatchState* const batch = req.get();
+    const int64_t handle = GatherRegistry::instance().add(std::move(req));
+    if (static_cast<int64_t>(batch->runs.size()) <= inline_runs)
     {
-        pool.submit([raw]() {
-            raw->run_worker_slice();
-            raw->finish_task();
-        });
+        batch->run_worker_slice();
+        return handle;
     }
-    return static_cast<int64_t>(reinterpret_cast<uintptr_t>(raw));
+    try
+    {
+        RingIoPool& pool = RingIoPool::instance();
+        const size_t tasks = std::min(batch->runs.size(), pool.num_threads());
+        batch->active_tasks = tasks;
+        pool.submit(batch, tasks);
+    }
+    catch (...)
+    {
+        GatherRegistry::instance().take(handle);  // No worker saw the batch.
+        throw;
+    }
+    return handle;
 }
 
 bool pqx_ring_gather_wait_core(
@@ -507,20 +552,17 @@ bool pqx_ring_gather_wait_core(
 {
     if (handle == 0)
         return true;
-    std::unique_ptr<GatherBatchState> req(reinterpret_cast<GatherBatchState*>(static_cast<uintptr_t>(handle)));
-    {
-        std::unique_lock<std::mutex> lk(req->mu);
-        req->cv.wait(lk, [&req]() { return req->active_tasks == 0; });
-    }
-    if (keepalive_out)
-        *keepalive_out = std::move(req->keepalive);
-    if (req->failed.load(std::memory_order_acquire))
+    const std::unique_ptr<GatherBatchState> req = GatherRegistry::instance().take(handle);
+    if (!req)
     {
         if (err_out)
-            *err_out = req->err;
+            *err_out = "unknown, repeated or already completed gather handle";
         return false;
     }
-    return true;
+    const bool ok = req->drain(err_out);
+    if (keepalive_out)
+        *keepalive_out = std::move(req->keepalive);
+    return ok;
 }
 
 #if !defined(PQX_RING_HOST_TEST)
@@ -657,9 +699,11 @@ int64_t ngram_gather_start_cpu(
     const at::Tensor& uids,
     int64_t uid_base,
     int64_t num_rows,
-    at::Tensor out)
+    at::Tensor out,
+    int64_t inline_runs)
 {
     TORCH_CHECK(fd >= 0 && fd <= std::numeric_limits<int>::max(), "ngram_gather_start_cpu: invalid file descriptor");
+    TORCH_CHECK(inline_runs >= 0, "ngram_gather_start_cpu: inline_runs must be non-negative");
     TORCH_CHECK(base_offset >= 0, "ngram_gather_start_cpu: base_offset must be non-negative");
     TORCH_CHECK(row_bytes >= 0, "ngram_gather_start_cpu: row_bytes must be non-negative");
     TORCH_CHECK(num_rows >= 0, "ngram_gather_start_cpu: num_rows must be non-negative");
@@ -684,7 +728,8 @@ int64_t ngram_gather_start_cpu(
         static_cast<uint8_t*>(out.data_ptr()),
         std::move(keepalive),
         &err,
-        &index_err);
+        &index_err,
+        inline_runs);
     if (handle < 0)
     {
         if (index_err)
