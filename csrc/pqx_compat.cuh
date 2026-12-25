@@ -8,7 +8,7 @@
 // permitted to contain inline PTX asm or __builtin_amdgcn_* intrinsics.
 //
 //   PQX_HIP          1 on HIP/ROCm, 0 on CUDA
-//   PQX_STAGE_BUFS   staged slices: 2 (cp.async) on CUDA, 1 (direct loads) on HIP
+//   pqx_mul24_split  exact 32-bit product (s * ((hi<<16)|lo)) mod 2^32 via 2-deep ILP u24+lshl_add on RDNA
 //   pqx_bytesum_add  unsigned 4-byte sum + carry (dp4a.u32.u32 / v_dot4_u32_u8)
 //   pqx_bytesum2     two 4-byte sums packed in 16-bit lanes (v_sad_u8 + v_sad_hi_u8 / dp4a + prmt)
 //   pqx_fshr         funnel shift right (shf.r.wrap.b32 / v_alignbit_b32)
@@ -39,12 +39,6 @@
 // Runtime plan constructors also verify device warpSize == 32 when __AMDGCN_WAVEFRONT_SIZE is absent.
 #if PQX_HIP && defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
     #error "pqx_ext: kernels require 32-lane waves (RDNA wave32 target)."
-#endif
-
-#if PQX_HIP
-    #define PQX_STAGE_BUFS 1
-#else
-    #define PQX_STAGE_BUFS 2
 #endif
 
 #if PQX_HIP || defined(PQX_COMPAT_HOST_TEST)
@@ -125,6 +119,22 @@ PQX_REF_FN float pqx_d2f_rn_ref(double x)
 #else
     #define PQX_AMD_BUILTINS 0
 #endif
+
+// 2-deep ILP 24-bit split multiply for (s * ((hi_c << 16) | lo_c)) mod 2^32 when s < 2^24 and hi_c, lo_c < 2^16.
+// On RDNA (gfx11/gfx12), v_mul_u32_u24 and v_lshl_add_u32 are full-rate (1.00x VALU) while 32-bit v_mul_lo_u32 is
+// quarter-rate (0.25x). Keeping hi and lo independent behind an empty asm barrier prevents LLVM from collapsing back
+// to v_mul_lo_u32 or v_mad_co_u64_u32 and emits two independent v_mul_u32_u24 + one v_lshl_add_u32.
+__device__ __forceinline__ uint32_t pqx_mul24_split(uint32_t s, uint32_t hi_c, uint32_t lo_c)
+{
+#if PQX_AMD_BUILTINS
+    uint32_t hi = __umul24(s, hi_c);
+    uint32_t lo = __umul24(s, lo_c);
+    asm("" : "+v"(hi), "+v"(lo));
+    return (hi << 16) + lo;
+#else
+    return s * ((hi_c << 16) | lo_c);
+#endif
+}
 
 // c + (sum of the four unsigned bytes of a)
 __device__ __forceinline__ uint32_t pqx_bytesum_add(uint32_t a, uint32_t c)
@@ -233,15 +243,6 @@ __device__ __forceinline__ void pqx_syncwarp()
 __device__ __forceinline__ void pqx_reg_fence() {}
 __device__ __forceinline__ void pqx_reg_fence(uint32_t& a) { asm volatile("" : "+r"(a)); }
 __device__ __forceinline__ void pqx_reg_fence(uint32_t& a, uint32_t& b) { asm volatile("" : "+r"(a), "+r"(b)); }
-// Keep AMDGPU LLVM from fusing two full-rate 24-bit multiplies back into a quarter-rate v_mul_lo_u32.
-__device__ __forceinline__ void pqx_mul24_fence(uint32_t& a)
-{
-#if PQX_HIP
-    asm("" : "+v"(a));
-#else
-    asm("" : "+r"(a));
-#endif
-}
 template <typename... T>
 __device__ __forceinline__ void pqx_sched_fence(T&... v)
 {

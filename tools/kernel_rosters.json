@@ -41,7 +41,8 @@
   "_Z16utq_prefill_gemm20UtqPrefillGemmParams",
   "_Z17utq_splitk_reduce15UtqLinearParams",
   "_Z18utq_act_wide_fixup12UtqActParamsi",
-  "_Z18utq_moe_down_lo_r112UtqMoeParams"
+  "_Z18utq_moe_down_lo_r112UtqMoeParams",
+  "_Z25utq_moe_down_reduce_lo_r112UtqMoeParams"
  ],
  "utq_encode": [
   "_Z14utq_pack_wordsPKtPjS1_lli",

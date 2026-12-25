@@ -253,26 +253,54 @@ static inline UtqSlots utq_slots_uniform(int64_t sms, int64_t per_sm, int target
     return s;
 }
 
-// Split-K slices of a pass of `blocks` blocks over `slots` concurrent blocks. None at two or more waves. A saturated grid
-// (two or more blocks per SM) splits only a deep K, in slices of kUtqSliceTilesSat: split into short slices, 2560x9728
-// (152 groups, 160 k tiles) ran 0.69 to 0.79x in the MMA route (A/B f9bF1DdXScX) and 0.87x in the GEMV route (A/B
-// f9bm4dD4q4T), while the 70B down projection (128 groups over 1,792 k tiles: two waves of 96 slots, the second one third
-// full) ran 1.19x faster split in 3 (GEMV, M = 1, b17 against b23 receipts). Below, the
-// count with the fewest waves per unit of work, ceil(blocks * ks / slots) / ks (the smallest of equal ones), so an
-// underfilled grid fills the device and a wave tail is not left a quarter full. Each slice keeps at least `slice_tiles`
-// k tiles; at most kUtqMaxSplit slices. No byte floor (an underfilled narrow projection splits). GEMV slices of 8 to 13
-// k tiles ran 5 to 30 % slower than 1 or 2 slices on gfx1201, slices of 43 or more 8 to 32 % faster (A/B f9bF1DdXScX):
-// a GEMV slice keeps 32 k tiles.
-static inline int utq_choose_split(int64_t blocks, int64_t tiles_k, int64_t slots, int64_t slice_tiles)
+// Per-target hardware-calibrated split-K cost model parameters (in units of one 8-warp K-tile iteration T / (8 * ks)):
+//   n = B * ks; f = floor(n / S); x = n / S - f; waves = f + (x > 0 ? theta + (1 - theta) * x : 0)
+//   J(ks) = waves * (T / (8 * ks) + beta) + (ks > 1 ? lambda + mu * ks : 0)
+// Prevents pathological oversplitting when queried occupancy is high (e.g. 8 blk/WGP on gfx1201 or 68 SMs on sm_86).
+struct UtqSplitModel
 {
-    if (blocks <= 0 || slots <= 0 || blocks >= 2 * slots) return 1;
+    double theta;
+    double beta;
+    double lambda;
+    double mu;
+    int occ_cap;
+};
+
+static inline UtqSplitModel utq_split_model(int target)
+{
+    if (utq_target_is_hip(target))
+        return {0.60, 3.0, 4.0, 0.40, 8};   // RDNA WGPs (2 CUs/WGP): full 8 blk/WGP keeps down_proj at ks=2
+    return {0.80, 2.5, 2.5, 0.25, 4};       // CUDA SMs: up to 4 blk/SM for lo_r1, 2-3 for multi-row
+}
+
+// Split-K slices of a pass of `blocks` blocks over `slots` concurrent blocks, minimizing the calibrated wave + reducer
+// cost J(ks) over ks in [1, min(kUtqMaxSplit, tiles_k / slice_tiles)]. None at two or more full waves (blocks >= 2 * slots).
+static inline int utq_choose_split(int64_t blocks, int64_t tiles_k, int64_t slots, int64_t slice_tiles,
+                                   int target = kUtqTargetSm121a)
+{
+    if (blocks <= 0 || slots <= 0 || slice_tiles <= 0 || blocks >= 2 * slots) return 1;
     int64_t cap = tiles_k / slice_tiles;
     cap = cap < kUtqMaxSplit ? cap : kUtqMaxSplit;
-    int64_t best = 1, best_w = utq_cdiv(blocks, slots);
+    if (cap < 2) return 1;
+    const UtqSplitModel m = utq_split_model(target);
+    const double inv_s = 1.0 / static_cast<double>(slots);
+    const double t8 = static_cast<double>(tiles_k) * 0.125;
+    const auto cost = [&](int64_t ks) -> double
+    {
+        const int64_t n = blocks * ks;
+        const int64_t f = n / slots;
+        const int64_t rem = n - f * slots;
+        const double x = static_cast<double>(rem) * inv_s;
+        const double waves = static_cast<double>(f) + (rem > 0 ? m.theta + (1.0 - m.theta) * x : 0.0);
+        return waves * (t8 / static_cast<double>(ks) + m.beta)
+             + (ks > 1 ? m.lambda + m.mu * static_cast<double>(ks) : 0.0);
+    };
+    int64_t best = 1;
+    double best_j = cost(1);
     for (int64_t ks = 2; ks <= cap; ++ks)
     {
-        const int64_t w = utq_cdiv(blocks * ks, slots);
-        if (w * best < best_w * ks) { best = ks; best_w = w; }       // strictly fewer waves per unit of work
+        const double j = cost(ks);
+        if (j < best_j * (1.0 - 1e-9)) { best = ks; best_j = j; }
     }
     return static_cast<int>(best);
 }
@@ -372,8 +400,9 @@ static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlot
     {
         l.rows = M <= 1 ? 1 : M <= 2 ? 2 : M <= 4 ? 4 : 8;
         l.row_blocks = 1;
-        l.ksplit = utq_choose_split(groups, tiles_k, slots.gemv[l.rows == 1 ? 0 : l.rows == 2 ? 1 : l.rows == 4 ? 2 : 3],
-                                     groups >= 2 * slots.sms ? kUtqSliceTilesSat : kUtqSliceTilesGemv);
+        const int64_t gslots = slots.gemv[l.rows == 1 ? 0 : l.rows == 2 ? 1 : l.rows == 4 ? 2 : 3];
+        l.ksplit = utq_choose_split(groups, tiles_k, gslots,
+                                     groups >= gslots ? kUtqSliceTilesSat : kUtqSliceTilesGemv, slots.target);
     }
     else
     {
@@ -394,7 +423,8 @@ static inline const char* utq_layout(const UtqShape& s, int64_t M, const UtqSlot
         {
             l.bm = kUtqMSmall;
             l.row_blocks = 1;
-            l.ksplit = utq_choose_split(groups, tiles_k, slots.small, groups >= 2 * slots.sms ? kUtqSliceTilesSat : kUtqSliceTilesMma);
+            l.ksplit = utq_choose_split(groups, tiles_k, slots.small,
+                                        groups >= 2 * slots.sms ? kUtqSliceTilesSat : kUtqSliceTilesMma, slots.target);
         }
         else if (l.route == kUtqRouteTile)
         {

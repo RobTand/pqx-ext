@@ -83,6 +83,7 @@ struct UtqBlasSlot
     cublasHandle_t h = nullptr;
     hipblasLtHandle_t lt = nullptr;
     hipblasLtMatmulPreference_t lt_pref = nullptr;
+    hipStream_t tune_st = nullptr;
     std::unordered_map<UtqHipBlasLtKey, UtqHipBlasLtEntry, UtqHipBlasLtKeyHash> lt_cache;
 #endif
 };
@@ -143,15 +144,15 @@ static void utq_hipblaslt_tune_shape(int device, int n_strip, int m_strip, int k
                 if (st) (void) hipStreamSynchronize(st);
                 if (e0) (void) hipEventDestroy(e0);
                 if (e1) (void) hipEventDestroy(e1);
-                if (st) (void) hipStreamDestroy(st);
                 if (buf) (void) hipFree(buf);
             }
         } tg;
+        tg.st = slot.tune_st;
         const size_t w_b = static_cast<size_t>(utq_align(static_cast<int64_t>(n_strip) * lda * 2));
         const size_t a_b = static_cast<size_t>(utq_align(static_cast<int64_t>(m_strip) * lda * 2));
         const size_t c_b = static_cast<size_t>(utq_align(static_cast<int64_t>(m_strip) * n_strip * 4));
         const size_t ws_b = static_cast<size_t>(kUtqBlasWsBytes);
-        if (hipStreamCreateWithFlags(&tg.st, hipStreamNonBlocking) == hipSuccess &&
+        if (tg.st != nullptr &&
             hipEventCreate(&tg.e0) == hipSuccess &&
             hipEventCreate(&tg.e1) == hipSuccess &&
             hipMalloc(&tg.buf, w_b + a_b + c_b + ws_b) == hipSuccess &&
@@ -240,7 +241,7 @@ static void utq_blas_prepare_device(int device)
             {
                 (void) cudaStreamSynchronize(st);
                 if (h) (void) cublasSetStream(h, nullptr);
-                (void) cudaStreamDestroy(st);
+                if (!committed) (void) cudaStreamDestroy(st);
             }
             if (buf) (void) cudaFree(buf);
             if (!committed)
@@ -315,6 +316,7 @@ static void utq_blas_prepare_device(int device)
     slot.h = g.h;
     slot.lt = g.lt;
     slot.lt_pref = g.lt_pref;
+    slot.tune_st = g.st;
     slot.prepared = true;
     g.committed = true;
 #endif
@@ -419,6 +421,30 @@ void utq_codeword_into(const at::Tensor& out)
     utq_launched("utq_codeword_into");
 }
 
+static UtqSlots utq_query_slots(int num_sms, int target, bool lo_gemv)
+{
+    UtqSlots slots;
+    slots.sms = num_sms;
+    slots.target = target;
+    const int occ_cap = utq_split_model(target).occ_cap;
+    const UtqKernel kernels[5] = {
+        lo_gemv ? utq_gemv_lo_r1 : utq_gemv_r1,
+        lo_gemv ? utq_gemv_lo_r2 : utq_gemv_r2,
+        lo_gemv ? utq_gemv_lo_r4 : utq_gemv_r4,
+        lo_gemv ? utq_gemv_lo_r8 : utq_gemv_r8,
+        utq_mma_small,
+    };
+    for (int i = 0; i < 5; ++i)                                       // effective concurrent blocks for split-K
+    {
+        int occ = 0;
+        UTQ_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernels[i], kUtqThreads, 0));
+        int eff = occ > 0 ? occ : 1;
+        if (eff > occ_cap) eff = occ_cap;
+        (i < 4 ? slots.gemv[i] : slots.small) = static_cast<int64_t>(num_sms) * eff;
+    }
+    return slots;
+}
+
 Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su,
                                  const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2, const std::vector<std::string>& act)
 {
@@ -436,8 +462,6 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
                 ": this build has no native UTQ code for cuda:", device_,
                 " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
     UTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
-    slots_.sms = num_sms_;
-    slots_.target = target_;
     shape_.num_leaves = static_cast<int>(J);
     shape_.K = su[0].defined() ? su[0].numel() : 0;
     for (size_t i = 0; i < J; ++i)
@@ -449,20 +473,7 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
     TORCH_CHECK(why == nullptr, who, ": ", why);
     for (size_t i = 0; i < J; ++i)
         k2_max_ = k2[i] > k2_max_ ? static_cast<int>(k2[i]) : k2_max_;
-    const bool lo_gemv = k2_max_ <= 8;
-    const UtqKernel kernels[5] = {
-        lo_gemv ? utq_gemv_lo_r1 : utq_gemv_r1,
-        lo_gemv ? utq_gemv_lo_r2 : utq_gemv_r2,
-        lo_gemv ? utq_gemv_lo_r4 : utq_gemv_r4,
-        lo_gemv ? utq_gemv_lo_r8 : utq_gemv_r8,
-        utq_mma_small,
-    };
-    for (int i = 0; i < 5; ++i)                                       // the split-K choice fills these slots
-    {
-        int occ = 0;
-        UTQ_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernels[i], kUtqThreads, 0));
-        (i < 4 ? slots_.gemv[i] : slots_.small) = static_cast<int64_t>(num_sms_) * (occ > 0 ? occ : 1);
-    }
+    slots_ = utq_query_slots(num_sms_, target_, k2_max_ <= 8);
     int rep[kUtqMaxLeaves] = {}, row[kUtqMaxLeaves] = {}, distinct = 0, group = 0, tile = 0, col = 0;
     for (size_t i = 0; i < J; ++i)
     {
@@ -485,7 +496,6 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
                             static_cast<int>(N), col, static_cast<int>(k2[i]), row[rep[i]], group, sdt == at::kBFloat16};
         tile_leaf_[i] = leaf_[i];
         tile_leaf_[i].group_begin = tile;
-        k2_max_ = k2[i] > k2_max_ ? static_cast<int>(k2[i]) : k2_max_;
         group += static_cast<int>(utq_cdiv(N, kUtqGroupCols));
         tile += static_cast<int>(utq_cdiv(N, kUtqTileBN));
         col += static_cast<int>(N);
@@ -840,6 +850,8 @@ Utq1LinearPlan::Utq1LinearPlan(const Utq1LinearPlan& whole, int first, int count
         tile += static_cast<int>(utq_cdiv(L.n, kUtqTileBN));
     }
     for (int i = count; i < kUtqMaxLeaves; ++i) { leaf_[i] = leaf_[0]; tile_leaf_[i] = tile_leaf_[0]; }
+    if ((k2_max_ <= 8) != (whole.k2_max_ <= 8))
+        slots_ = utq_query_slots(num_sms_, target_, k2_max_ <= 8);
 }
 
 void Utq1LinearPlan::set_modes(const std::vector<std::string>& act)
@@ -1243,7 +1255,7 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                     static_cast<int>(M), static_cast<int>(H_), static_cast<int>(I_), static_cast<int>(Ia_), static_cast<int>(topk_),
                     static_cast<int>(E_), static_cast<int>(R_), x.scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
                     weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16 ? 1 : 0, act_, 0,
-                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, shared_su_mode_};
+                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, shared_su_mode_, 0};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = utq_stream(device_);
     const int64_t cols = staged_ ? 64 : kUtqMoeCols;                  // decode column group (the H16 MMA: 128)
@@ -1260,21 +1272,34 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
     for (int64_t m0 = 0; m0 < M; m0 += pass_rows)                      // passes of at most pass_rows rows
     {
         const int64_t rows = M - m0 < pass_rows ? M - m0 : pass_rows, S = rows * topk_;
-        const bool direct_m1 = !h16 && rows == 1;
-        const int64_t chunks = direct_m1 ? topk_
-                                         : utq_cdiv(S, h16 ? kUtqMoeMmaRows : kUtqMoeRows) + (S < E_ ? S : E_);   // utq_moe_find
+        // Direct slot mapping skips utq_moe_route and utq_moe_find at M == 1 and sparse small-M decode.
+        // On HIP (RDNA4), keep 4 * S == E routed (e.g. M == 8 on E=256 topk=8) so popular experts share weight reads.
+        // Fused direct-slot down + reduce wins on M >= 2 on CUDA (M == 1 prefers 256 contiguous blocks on cold DRAM)
+        // and on all direct_decode rows (M >= 1) on HIP (exact wave fill on 32 WGPs + higher reduce launch cost).
+        const bool direct_decode = !h16 && (rows == 1 || (rows <= kUtqMGemv && (PQX_HIP ? 4 * S < E_ : 4 * S <= E_)));
+        const bool fused_down = direct_decode && staged_lo && (PQX_HIP || rows >= 2) && (H_ / 16 <= kUtqGrid1D);
+        const int64_t chunks = direct_decode ? S
+                                             : utq_cdiv(S, h16 ? kUtqMoeMmaRows : kUtqMoeRows) + (S < E_ ? S : E_);
         p.x = x0 + m0 * H_ * x.element_size();
         p.ids = i0 + m0 * topk_ * ids.element_size();
         p.weights = w0 + m0 * topk_ * weights.element_size();
         p.out = o0 + m0 * H_ * out.element_size();
         p.m = static_cast<int>(rows);
-        if (!direct_m1)
+        p.direct_slots = direct_decode ? 1 : 0;
+        if (!direct_decode)
         {
             utq_moe_route<<<route_blocks, kUtqThreads, 0, st>>>(p);
             utq_launched(who);
         }
         for (int stage = 0; stage < 2; ++stage)
         {
+            if (stage == 1 && fused_down)
+            {
+                const dim3 fgrid(static_cast<unsigned>(H_ / 16), static_cast<unsigned>(rows));
+                utq_moe_down_reduce_lo_r1<<<fgrid, kUtqThreads, 0, st>>>(p);
+                utq_launched(who);
+                break;
+            }
             if (h16)
             {
                 p.stage = stage;
@@ -1284,8 +1309,8 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                 utq_moe_rowexp<<<dim3(rx, ry), kUtqThreads, 0, st>>>(p);
                 utq_launched(who);
             }
-            const MoeKernel dec_gu = staged_lo ? (direct_m1 ? utq_moe_gu_lo_r1 : utq_moe_gu_lo) : utq_moe_gu;
-            const MoeKernel dec_dn = staged_lo ? (direct_m1 ? utq_moe_down_lo_r1 : utq_moe_down_lo) : utq_moe_down;
+            const MoeKernel dec_gu = staged_lo ? (direct_decode ? utq_moe_gu_lo_r1 : utq_moe_gu_lo) : utq_moe_gu;
+            const MoeKernel dec_dn = staged_lo ? (direct_decode ? utq_moe_down_lo_r1 : utq_moe_down_lo) : utq_moe_down;
             const MoeKernel role = stage ? (h16 ? utq_moe_down_mma : dec_dn) : (h16 ? utq_moe_gu_mma : dec_gu);
             for (p.chunk_base = 0; p.chunk_base < chunks; p.chunk_base += kUtqGridY)   // grid.y parts (static count)
             {
@@ -1295,9 +1320,12 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                 utq_launched(who);
             }
         }
-        const dim3 rgrid(static_cast<unsigned>(utq_grid1d(utq_cdiv(H_, kUtqMoeReduceThreads))), static_cast<unsigned>(rows));   // rows <= 4096
-        utq_moe_reduce<<<rgrid, kUtqMoeReduceThreads, 0, st>>>(p);
-        utq_launched(who);
+        if (!fused_down)
+        {
+            const dim3 rgrid(static_cast<unsigned>(utq_grid1d(utq_cdiv(H_, kUtqMoeReduceThreads))), static_cast<unsigned>(rows));
+            utq_moe_reduce<<<rgrid, kUtqMoeReduceThreads, 0, st>>>(p);
+            utq_launched(who);
+        }
     }
 }
 

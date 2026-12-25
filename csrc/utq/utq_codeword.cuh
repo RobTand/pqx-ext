@@ -12,14 +12,11 @@
 
 constexpr uint32_t kUtqHashM = 0x83DCD12Du;
 
-// (s * 0x83DCD12D) mod 2^32 for s < 2^16. gfx1201: two full-rate 24-bit multiplies in place of the quarter-rate
-// v_mul_lo_u32, exact because s * 0x83DC and s * 0xD12D are below 2^32. Without the fence LLVM re-combines them.
+// (s * 0x83DCD12D) mod 2^32 for s < 2^16.
 __device__ __forceinline__ uint32_t utq_hash(uint32_t s)
 {
 #if PQX_HIP
-    uint32_t hi = __umul24(s, 0x83DCu);
-    pqx_mul24_fence(hi);
-    return (hi << 16) + __umul24(s, 0xD12Du);
+    return pqx_mul24_split(s, kUtqHashM >> 16, kUtqHashM & 0xFFFFu);
 #else
     return s * kUtqHashM;
 #endif

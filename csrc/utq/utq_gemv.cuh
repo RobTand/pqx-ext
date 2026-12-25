@@ -12,13 +12,13 @@
 #include "utq/utq_columns.cuh"
 
 // Shared staging for the unified staged decode core (GEMV and MoE):
-//   - MAX_CHUNKS == 32 (k2 <= 8): 2-stage warp-local cp.async.cg on CUDA (64 uint4/warp), 1-stage direct on HIP (32 uint4/warp).
-//   - MAX_CHUNKS == 64 (k2 <= 16): 1-stage register-prefetched direct loads on both CUDA and HIP (64 uint4/warp).
+//   - 1-stage L1-cached register-prefetched direct 16 B loads on both CUDA and HIP (avoids cp.async.cg L1 bypass,
+//     doubles L1 capacity, and eliminates sm_121a 2x K-loop unroll bloat).
+//   - MAX_CHUNKS == 32 (k2 <= 8): 4 KB tiles/block; MAX_CHUNKS == 64 (k2 <= 16): 8 KB tiles/block.
 template <int ROWS, int MAX_CHUNKS>
 struct UtqStagedSmem
 {
-    static constexpr int kBufs = (!PQX_HIP && MAX_CHUNKS == 32) ? 2 : 1;
-    uint4 tiles[kUtqWarps][kBufs * MAX_CHUNKS];
+    uint4 tiles[kUtqWarps][MAX_CHUNKS];
     float q[kUtqWarps][ROWS][16];                  // at utq_q_slot(k): one 16 B load per row and mma lane
 };
 
@@ -39,13 +39,13 @@ __device__ __forceinline__ void utq_slice(int tiles_k, int z, int ksplit, int& b
 // Slot of k row k in q: mma lane 4c + i reads k rows 2i, 2i + 1, 2i + 8, 2i + 9 from slots 4i .. 4i + 3
 __device__ __forceinline__ int utq_q_slot(int k) { return 4 * ((k & 7) >> 1) + 2 * (k >> 3) + (k & 1); }
 
-// Running-pointer q source for GEMV: one su pointer per lane (shared across all ROWS) and one base x pointer,
-// incremented by 16 * kUtqWarps per k-tile to avoid per-iteration 64-bit multiplies in the hot loop.
+// Running-pointer q source for GEMV: pointers are formed only on active lanes and active tiles, and advanced only when
+// another valid tile follows (zero OOB pointer formation UB and minimal live registers across the K loop).
 template <int ROWS>
 struct UtqGemvQSrc
 {
     static constexpr int kN = (ROWS * 16 + 31) / 32;
-    const uint16_t* xp0 = nullptr;
+    const uint16_t* xp = nullptr;
     const uint16_t* sp = nullptr;
     int64_t row_step2 = 0;
     int m_rem = 0;
@@ -55,19 +55,19 @@ struct UtqGemvQSrc
     uint32_t x[kN] = {};
     uint32_t s = 0u;
 
-    __device__ __forceinline__ void init(const UtqLinearParams& p, const UtqLeaf& L, int row0, int kt, int lane)
+    __device__ __forceinline__ void init(const UtqLinearParams& p, const UtqLeaf& L, int row0, int kt, int kt1, int lane)
     {
         x_bf16 = p.x_bf16;
         scale_bf16 = L.scale_bf16;
         const int r0 = lane >> 4;
         m_rem = p.m - (row0 + r0);
-        lane_on = lane < ROWS * 16 && m_rem > 0;
-        row_step2 = static_cast<int64_t>(2) * p.k;
-        const int64_t k = 16 * static_cast<int64_t>(kt) + (lane & 15);
+        lane_on = lane < ROWS * 16 && m_rem > 0 && kt < kt1;
+        if constexpr (kN > 1) row_step2 = static_cast<int64_t>(2) * p.k;
         if (lane_on)
         {
-            xp0 = p.x + static_cast<int64_t>(row0 + r0) * p.k + k;
-            sp = L.su + k;
+            const int64_t k0 = 16 * static_cast<int64_t>(kt) + (lane & 15);
+            xp = p.x + static_cast<int64_t>(row0 + r0) * p.k + k0;
+            sp = L.su + k0;
         }
     }
 
@@ -75,11 +75,24 @@ struct UtqGemvQSrc
     {
         if (!lane_on) return;
         s = *sp;
+        if constexpr (kN == 1)
+        {
+            x[0] = *xp;
+        }
+        else
+        {
+            #pragma unroll
+            for (int j = 0; j < kN; ++j)
+                if (2 * j < m_rem) x[j] = xp[j * row_step2];
+        }
+    }
+
+    __device__ __forceinline__ void step_and_load()
+    {
+        if (!lane_on) return;
         sp += 16 * kUtqWarps;
-        #pragma unroll
-        for (int j = 0; j < kN; ++j)
-            if (2 * j < m_rem) x[j] = xp0[j * row_step2];
-        xp0 += 16 * kUtqWarps;
+        xp += 16 * kUtqWarps;
+        load();
     }
 
     __device__ __forceinline__ void stage(int lane, float (&q)[ROWS][16]) const
@@ -163,8 +176,8 @@ __device__ __forceinline__ void utq_gemv_span(const uint32_t (&v)[pqx_span_len<K
     (utq_gemv_span_lane<K2, ROWS, I>(v, q, acc), ...);              // mma lanes 4c .. 4c + 3 in order
 }
 
-// Unified staged decode core shared by GEMV and staged MoE decode (zero lambdas, running pointers, warp-local
-// 2-stage cp.async.cg on CUDA when MAX_CHUNKS == 32).
+// Unified staged decode core shared by GEMV and staged MoE decode (zero lambdas, valid-load pointer formation and
+// advance only when another valid tile follows, 1-stage L1-cached register-prefetched 16 B loads on CUDA and HIP).
 template <int K2, int ROWS, int MAX_CHUNKS, typename QSrc>
 __device__ __forceinline__ void utq_staged_range(const uint32_t* trellis, int tiles_n, int tn0, int ntiles,
                                                   int kt0, int kt1, QSrc& qsrc, uint4* stage, float (&q_warp)[ROWS][16],
@@ -175,64 +188,25 @@ __device__ __forceinline__ void utq_staged_range(const uint32_t* trellis, int ti
     const int chunks = ntiles * K2;                 // uint4 of the group's tiles in one k row (contiguous in memory)
     const int64_t kstride = static_cast<int64_t>(tiles_n) * K2;     // uint4 per k row of tiles
     const int64_t step_src = static_cast<int64_t>(kUtqWarps) * kstride;
-    const uint4* src = reinterpret_cast<const uint4*>(trellis) + static_cast<int64_t>(tn0) * K2;
+    const uint4* const base = reinterpret_cast<const uint4*>(trellis);
     const uint32_t* tile0 = reinterpret_cast<const uint32_t*>(stage + t * K2);
     const uint32_t* wrap0 = tile0 + pqx_span_wrap(K2, c);
     const uint32_t* body0 = tile0 + pqx_span_first(K2, c);
     const uint32_t sh16 = 16u - 16u * static_cast<uint32_t>(c & 1);
     int kt = kt0 + warp;
-    const uint4* cur_src = src + static_cast<int64_t>(kt) * kstride + lane;
     const bool lane_ok = lane < chunks;
-#if !PQX_HIP
-    if constexpr (MAX_CHUNKS == 32)
-    {
-        if (kt < kt1)
-        {
-            pqx_cp16z(&stage[lane], lane_ok ? cur_src : src, lane_ok);
-            pqx_cp_commit();
-            qsrc.load();
-            cur_src += step_src;
-        }
-        int buf = 0;
-        for (; kt < kt1; kt += kUtqWarps)
-        {
-            qsrc.stage(lane, q_warp);
-            const int nk = kt + kUtqWarps;
-            const int nbuf = buf ^ 1;
-            if (nk < kt1)
-            {
-                pqx_cp16z(&stage[nbuf * 32 + lane], lane_ok ? cur_src : src, lane_ok);
-                pqx_cp_commit();
-                qsrc.load();
-                cur_src += step_src;
-                pqx_cp_wait<1>();
-            }
-            else
-            {
-                pqx_cp_wait<0>();
-            }
-            pqx_syncwarp();
-            const int off = buf << 7;                               // 32 uint4 = 128 uint32 per buffer
-            uint32_t u[pqx_span_words<K2>()], v[pqx_span_len<K2>()];
-            utq_span_load<K2>(wrap0 + off, body0 + off, u);
-            pqx_span_align<K2>(u, sh16, v);
-            utq_gemv_span<K2, ROWS>(v, q_warp, acc, std::make_integer_sequence<int, 4>{});
-            pqx_syncwarp();
-            buf = nbuf;
-        }
-        return;
-    }
-#endif
+    const uint4* tp = (kt < kt1 && lane_ok)
+        ? base + (static_cast<int64_t>(kt) * tiles_n + tn0) * K2 + lane
+        : base;
     uint4 pre0 = make_uint4(0, 0, 0, 0);
     [[maybe_unused]] uint4 pre1 = pre0;
     const bool lane1_ok = MAX_CHUNKS > 32 && (lane + 32 < chunks);
     if (kt < kt1)
     {
-        if (lane_ok) pre0 = cur_src[0];
+        if (lane_ok) pre0 = *tp;
         if constexpr (MAX_CHUNKS > 32)
-            if (lane1_ok) pre1 = cur_src[32];
+            if (lane1_ok) pre1 = tp[32];
         qsrc.load();
-        cur_src += step_src;
     }
     for (; kt < kt1; kt += kUtqWarps)
     {
@@ -242,11 +216,14 @@ __device__ __forceinline__ void utq_staged_range(const uint32_t* trellis, int ti
         const int nk = kt + kUtqWarps;
         if (nk < kt1)
         {
-            if (lane_ok) pre0 = cur_src[0];
+            if (lane_ok)
+            {
+                tp += step_src;
+                pre0 = *tp;
+            }
             if constexpr (MAX_CHUNKS > 32)
-                if (lane1_ok) pre1 = cur_src[32];
-            qsrc.load();
-            cur_src += step_src;
+                if (lane1_ok) pre1 = tp[32];
+            qsrc.step_and_load();
         }
         pqx_syncwarp();
         uint32_t u[pqx_span_words<K2>()], v[pqx_span_len<K2>()];
@@ -263,7 +240,7 @@ __device__ __forceinline__ void utq_gemv_range(const UtqLinearParams& p, const U
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     UtqGemvQSrc<ROWS> qsrc;
-    qsrc.init(p, L, row0, kt0 + warp, lane);
+    qsrc.init(p, L, row0, kt0 + warp, kt1, lane);
     utq_staged_range<K2, ROWS, MAX_CHUNKS>(L.trellis, L.n / 16, tn0, ntiles, kt0, kt1, qsrc,
                                            sm.st.tiles[warp], sm.st.q[warp], acc);
 }
@@ -325,8 +302,8 @@ __device__ __forceinline__ void utq_gemv_body(const UtqLinearParams& p)
 
 // Two blocks of 256 per SM / CU and no spills (ptxas and HIP gates). Eight rows too: r8 ran at 126 registers on
 // sm_121a uncapped (ncu f9f9bjiuBmq), and the cap keeps a larger span from dropping it to one block per SM unseen.
-// The k2 <= 8 entry points (_lo_) drop K2=9..16 (smaller u/v spans) and use warp-local cp.async.cg on CUDA to reach
-// higher occupancy (4/4/3/2 blocks/SM on CUDA, 2 on HIP) with zero spills.
+// The k2 <= 8 entry points (_lo_) drop K2=9..16 (smaller u/v spans and 4 KB tile smem) to reach higher occupancy
+// (4/3/2/2 blocks/SM on CUDA, 2 on HIP) with zero spills across all supported arches.
 #define UTQ_GEMV_BOUNDS __launch_bounds__(kUtqThreads, 2)
 #define UTQ_GEMV_LO_BOUNDS(b) __launch_bounds__(kUtqThreads, PQX_HIP ? 2 : (b))
 #if PQX_HIP
@@ -340,8 +317,8 @@ __global__ UTQ_GEMV_BOUNDS void utq_gemv_r8(UtqLinearParams p) { utq_gemv_body<8
 __attribute__((aligned(4096)))
 #endif
 __global__ UTQ_GEMV_LO_BOUNDS(4) void utq_gemv_lo_r1(UtqLinearParams p) { utq_gemv_body<1, true>(p); }
-__global__ UTQ_GEMV_LO_BOUNDS(4) void utq_gemv_lo_r2(UtqLinearParams p) { utq_gemv_body<2, true>(p); }
-__global__ UTQ_GEMV_LO_BOUNDS(3) void utq_gemv_lo_r4(UtqLinearParams p) { utq_gemv_body<4, true>(p); }
+__global__ UTQ_GEMV_LO_BOUNDS(3) void utq_gemv_lo_r2(UtqLinearParams p) { utq_gemv_body<2, true>(p); }
+__global__ UTQ_GEMV_LO_BOUNDS(2) void utq_gemv_lo_r4(UtqLinearParams p) { utq_gemv_body<4, true>(p); }
 __global__ UTQ_GEMV_LO_BOUNDS(2) void utq_gemv_lo_r8(UtqLinearParams p) { utq_gemv_body<8, true>(p); }
 
 // Pass 2 of split-K (GEMV and MMA): the slices of (row, col) summed in slice order, then the epilogue of mode F32

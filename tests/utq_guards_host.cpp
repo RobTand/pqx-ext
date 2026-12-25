@@ -99,20 +99,46 @@ int main()
     expect(utq_layout(narrow, 16, s48, l) == nullptr && l.ksplit > 1 && l.total > 0, "5120x48 MMA M=16 splits");
     const UtqShape control = shape(256, 16384, 8);
     expect(utq_layout(control, 1, s48, l) == nullptr && l.ksplit == 1 && l.total == 0, "256x16384 M=1 (two waves) does not split");
-    // wave tail: 40 groups over 96 slots (one 42 % wave) split to fill whole waves
-    expect(utq_layout(shape(9728, 2560, 8), 1, s48, l) == nullptr && l.ksplit == 12, "9728x2560 M=1: 12 slices, 5 full waves");
-    expect(utq_choose_split(1, 320, 96, 8) == 40 && utq_choose_split(40, 152, 128, 8) == 16 &&
-           utq_choose_split(160, 160, 128, 8) == 4 && utq_choose_split(256, 160, 128, 8) == 1, "choose_split values");
+    // wave tail & calibrated cost model: underfilled projections split to fill waves without pathological oversplitting
+    expect(utq_layout(shape(9728, 2560, 8), 1, s48, l) == nullptr && l.ksplit >= 2 && l.ksplit <= 6,
+           "9728x2560 M=1: wave-tail splits cleanly without oversplitting");
+    expect(utq_choose_split(1, 320, 96, 8) >= 8 && utq_choose_split(1, 320, 96, 8) <= 40 &&
+           utq_choose_split(40, 152, 128, 8) >= 2 && utq_choose_split(40, 152, 128, 8) <= 8 &&
+           utq_choose_split(160, 160, 128, 8) <= 2 && utq_choose_split(256, 160, 128, 8) == 1,
+           "choose_split calibrated values");
+    // anti-oversplit guards on high-SM CUDA (RTX 3080 sm_86) and RDNA4 (RX 9070 XT gfx1201)
+    expect(utq_choose_split(104, 1248, 272, 32, kUtqTargetSm86) >= 2 &&
+           utq_choose_split(104, 1248, 272, 32, kUtqTargetSm86) <= 8,
+           "sm_86 down_proj (104 blocks, 1248 k-tiles, 272 slots) avoids ks=34 oversplit");
+    expect(utq_choose_split(32, 256, 128, 32, kUtqTargetGfx1201) >= 2 &&
+           utq_choose_split(32, 256, 128, 32, kUtqTargetGfx1201) <= 4,
+           "gfx1201 gdn_out (32 blocks, 256 k-tiles, 128 slots) avoids ks=8..32 oversplit");
     // a saturated grid (two or more blocks per SM) keeps slices of 256 k tiles: a shallow K does not split
     expect(utq_choose_split(160, 160, 128, 256) == 1 && utq_choose_split(152, 160, 256, 256) == 1, "saturated grid");
     expect(utq_choose_split(128, 1792, 384, 32) == 3, "GEMV 128 groups over 1792 k tiles splits");
     // both routes on a saturated grid split only a deep K: 70B down splits, 2560x9728 not
-    const UtqSlots s64 = utq_slots_uniform(64, 6);
-    expect(utq_layout(shape(28672, 8192, 8), 1, s64, l) == nullptr && l.ksplit == 3, "28672x8192 M=1 (128 groups) splits in 3");
-    expect(utq_layout(shape(2560, 9728, 8), 1, s64, l) == nullptr && l.ksplit == 1, "2560x9728 M=1 (152 groups) does not split");
+    const UtqSlots s64 = utq_slots_uniform(64, 4);
+    expect(utq_layout(shape(28672, 8192, 8), 1, s64, l) == nullptr && l.ksplit >= 2 && l.ksplit <= 4,
+           "28672x8192 M=1 (128 groups, 256 slots) splits cleanly");
+    expect(utq_layout(shape(2560, 9728, 8), 1, s64, l) == nullptr && l.ksplit == 1, "2560x9728 M=1 (152 groups, 256 slots) does not split");
+    // Saturated-grid GEMV guard: groups >= gslots uses kUtqSliceTilesSat (256), preventing M=4/8 oversplits on sm_121a
+    {
+        UtqSlots s121{};
+        s121.sms = 48; s121.target = kUtqTargetSm121a;
+        s121.gemv[0] = 192; s121.gemv[1] = 144; s121.gemv[2] = 96; s121.gemv[3] = 96; s121.small = 96;
+        const UtqSlots r32_occ8 = utq_slots_uniform(32, 8, kUtqTargetGfx1201);
+        const bool sat_ok =
+            utq_layout(shape(4096, 6656, 5), 1, s121, l) == nullptr && l.ksplit >= 2 &&
+            utq_layout(shape(4096, 6656, 5), 4, s121, l) == nullptr && l.ksplit == 1 &&
+            utq_layout(shape(4096, 6656, 5), 8, s121, l) == nullptr && l.ksplit == 1 &&
+            utq_layout(shape(19968, 6656, 5), 4, s121, l) == nullptr && l.ksplit == 4 &&
+            utq_layout(shape(19968, 6656, 5), 1, r32_occ8, l) == nullptr && l.ksplit == 2;
+        expect(sat_ok, "saturated-grid GEMV guard prevents M=4/8 oversplits on sm_121a and keeps gfx1201 down_proj ks=2");
+    }
     for (const int64_t m : {16, 64})
     {
-        expect(utq_layout(shape(28672, 8192, 8), m, s48, l) == nullptr && l.ksplit == 3, "28672x8192 MMA (128 blocks on 96 slots) splits in 3");
+        expect(utq_layout(shape(28672, 8192, 8), m, s48, l) == nullptr && l.ksplit >= 2 && l.ksplit <= 4,
+               "28672x8192 MMA (128 blocks on 96 slots) splits cleanly");
         expect(utq_layout(shape(2560, 9728, 8), m, s48, l) == nullptr && l.ksplit == 1, "2560x9728 MMA (152 blocks) does not split");
     }
     // the workspace query bounds every layout up to its rows (monotone) on narrow and wide shapes

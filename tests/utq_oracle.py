@@ -5,6 +5,7 @@ one K<rate>/ directory per rate (model.safetensors, expected.npz). Exit 0 when e
 import argparse
 import hashlib
 import json
+import re
 import runpy
 import struct
 import sys
@@ -183,7 +184,9 @@ def v8s(ref, fixtures):
     res, ok = {}, True
     slots = plan_of(*rand_leaf(rng, 256, 64, 8), 8).info()["slots_gemv_r1"]
     wide = 64 * 2 * slots                                              # 2 x slots groups: two full waves, no split
-    for name, K, ns, k2s, M, split in (("narrow 5120x48 M=1", 5120, [48], [12], 1, True), ("narrow 5120x48 M=4", 5120, [48], [16], 4, True),
+    for name, K, ns, k2s, M, split in (("narrow 5120x48 M=1 k2=12", 5120, [48], [12], 1, True),
+                                       ("narrow 5120x48 M=1 k2=6 (lo)", 5120, [48], [6], 1, True),
+                                       ("narrow 5120x48 M=4", 5120, [48], [16], 4, True),
                                        ("narrow 5120x48 M=8", 5120, [48], [6], 8, True), ("narrow 5120x48 MMA M=16", 5120, [48], [9], 16, True),
                                        ("wave tail 2560x9728 M=1", 2560, [9728], [6], 1, None),
                                        (f"control 256x{wide} M=1 (two waves)", 256, [wide], [8], 1, False)):
@@ -212,17 +215,22 @@ def v8s(ref, fixtures):
             torch.cuda.synchronize()
             same = same and torch.equal(a.view(torch.int16), out.view(torch.int16))
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            torch.cuda.synchronize()
             g.replay()
             torch.cuda.synchronize()
+            if getattr(torch.version, "hip", None) is not None:
+                time.sleep(0.005)
         names = [e.name for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
-        reducer = sum("utq_splitk_reduce" in n for n in names)
-        route = sum(("utq_gemv_r" in n) or ("utq_mma_" in n) for n in names)
+        want_kernel = (f"utq_gemv_lo_r{M}" if max(k2s) <= 8 else f"utq_gemv_r{M}") if M <= 8 else "utq_mma_small"
+        pat = re.compile(rf"\b{re.escape(want_kernel)}\b")
+        reducer = sum(bool(re.search(r"\butq_splitk_reduce\b", n)) for n in names)
+        route = sum(bool(pat.search(n)) for n in names)
         y64, S, sv, A = lin.reference(x)
         mx = bound_check(f64(out), y64, S, sv, A, K, "bf16", "F32" if M <= 8 else "H16", depth_f32(K) if M <= 8 else K)[0]
-        row = {"ksplit": ks, "workspace": need, "replay_reducer_launches": reducer, "replay_route_launches": route,
-               "replay_equals_eager": same, "ratio_max": round(mx, 4)}
+        row = {"ksplit": ks, "workspace": need, "want_kernel": want_kernel, "replay_reducer_launches": reducer,
+               "replay_route_launches": route, "replay_equals_eager": same, "ratio_max": round(mx, 4)}
         want_split = ks > 1 if split is None else split
-        row["pass"] = bool(same and mx <= 1.0 and route >= 1 and ((ks > 1 and need > 0 and reducer == 1) if want_split else
+        row["pass"] = bool(same and mx <= 1.0 and route == 1 and ((ks > 1 and need > 0 and reducer == 1) if want_split else
                                                                   (ks == 1 and need == 0 and reducer == 0)) and (split is None or (ks > 1) == split))
         ok = ok and row["pass"]
         res[name] = row
@@ -1065,6 +1073,8 @@ class MoeCase:
             g2l[rng.permutation(Eg)[:E]] = np.arange(E)
         self.g2l = g2l
         self.planes = (tr_l, su_l, sv_l)
+        self.staged = all(c == 1 and r == 0 for c, r in zip(cod, rotl))
+        self.k2_max = max(k2l)
         self.plan = pqx_ext.Utq1MoePlan(tr_l, su_l, sv_l, cod, k2l, rotl, torch.from_numpy(g2l).to(DEV), H, I, topk, act, limit)
 
     def run(self, x, ids, w):
@@ -1079,14 +1089,19 @@ class MoeCase:
         """Ratios (each <= 1 to pass) of act, y and out against their bounds, and the cast class of out."""
         M, S = x.shape[0], x.shape[0] * self.topk
         mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Utq1MoePlan::moe_h16
+        is_hip = getattr(torch.version, "hip", None) is not None
+        direct_decode = (mode == "F32") and (M == 1 or (M <= 8 and (4 * S < self.E if is_hip else 4 * S <= self.E)))
+        fused_down = direct_decode and self.staged and self.k2_max <= 8 and (is_hip or M >= 2)
         xs, ids_np, ws = f64(x), ids.cpu().numpy().astype(np.int64).reshape(-1), f64(w).reshape(-1)
         a_off, y_off = moe_layout(self.E, S, self.Ia)
         act_f32 = work[a_off:a_off + S * self.Ia * 4].view(torch.float32).view(S, self.Ia).cpu().numpy()
-        ydev_f32 = work[y_off:y_off + S * self.H * 4].view(torch.float32).view(S, self.H).cpu().numpy()
+        ydev_f32 = None if fused_down else work[y_off:y_off + S * self.H * 4].view(torch.float32).view(S, self.H).cpu().numpy()
         gid = ids_np
         loc = np.where((gid >= 0) & (gid < self.Eg), self.g2l[np.clip(gid, 0, self.Eg - 1)], -1)
         active = (loc >= 0) & (ws != 0)
         r_act, r_y = [np.zeros(1)], [np.zeros(1)]
+        y_ref = np.zeros((S, self.H), dtype=np.float64) if fused_down else None
+        ey_ref = np.zeros((S, self.H), dtype=np.float64) if fused_down else None
         pad_ok, worst = True, {"r": -1.0}
         for l in np.unique(loc[active]):
             s = np.flatnonzero(active & (loc == l))
@@ -1109,13 +1124,22 @@ class MoeCase:
                                  silu_u_g=float(silu64(u[i, n]) * g[i, n]))
             pad_ok = pad_ok and bool((act_s[:, self.I:] == 0).all())
             y, ey = self.roles[l * self.R + self.R - 1].eval(act_s[:, :self.I], mode)
-            ydev_s = ydev_f32[s].astype(np.float64)
-            r_y.append(ratios(ydev_s, y, ey).reshape(-1) if classes_ok(ydev_s, y) else np.array([np.inf]))
+            if fused_down:
+                y_ref[s] = y
+                ey_ref[s] = ey
+            else:
+                ydev_s = ydev_f32[s].astype(np.float64)
+                r_y.append(ratios(ydev_s, y, ey).reshape(-1) if classes_ok(ydev_s, y) else np.array([np.inf]))
         wy = np.zeros((S, self.H), dtype=np.float64)
-        wy[active] = ws[active, None] * ydev_f32[active].astype(np.float64)
+        wy_src = y_ref if fused_down else ydev_f32.astype(np.float64)
+        wy[active] = ws[active, None] * wy_src[active]
         wy = wy.reshape(M, self.topk, self.H)
         ref_out = wy.sum(1)
         b = gamma(2 * self.topk) * np.abs(wy).sum(1)
+        if fused_down:
+            wey = np.zeros((S, self.H), dtype=np.float64)
+            wey[active] = np.abs(ws[active, None]) * ey_ref[active]
+            b = b + wey.reshape(M, self.topk, self.H).sum(1)
         xdt = "bf16" if x.dtype == torch.bfloat16 else "f16"
         top = 65520.0 if xdt == "f16" else 3.3961e38
         o = f64(out)
@@ -1164,22 +1188,24 @@ def routes(rng, case, M, kind="uniform", ids_i64=False, wdt=torch.float32, inact
     return (torch.from_numpy(ids if ids_i64 else ids.astype(np.int32)).to(DEV), torch.from_numpy(w).to(DEV, wdt))
 
 
-PASS_ROWS = 512                                                       # token rows of one pass of Utq1MoePlan
+PASS_ROWS = 2048                                                      # default pass capacity (Utq1MoePlan::kUtqMoePassRows)
 
 
 def moe_run_check(case, rng, M, xdt, kind="uniform", x_scale=1.0, **kw):
     """One call checked against the bounds. Above one pass (the workspace keeps the last pass only) every pass must equal
     the standalone call of its rows bit for bit (the same mode, H16), and a first, a middle and the last pass are
-    checked against the bounds."""
+    checked against the bounds. For moderate multi-pass calls, also observes exact utq_moe_route pass launches."""
     x = rand_x(rng, M, case.H, xdt, x_scale)
     ids, w = routes(rng, case, M, kind, **kw)
     out, work = case.run(x, ids, w)
     if M <= PASS_ROWS:
         r = case.check(x, ids, w, out, work)
     else:
-        starts, r, same = list(range(0, M, PASS_ROWS)), None, True
+        n_passes = -(-M // PASS_ROWS)
+        pass_len = -(-M // n_passes)                                   # balanced passes matching Utq1MoePlan::run_into
+        starts, r, same = list(range(0, M, pass_len)), None, True
         for i, m0 in enumerate(starts):
-            m1 = min(M, m0 + PASS_ROWS)
+            m1 = min(M, m0 + pass_len)
             xs, ii, ww = x[m0:m1].contiguous(), ids[m0:m1].contiguous(), w[m0:m1].contiguous()
             o, wk = case.run(xs, ii, ww)
             same = same and torch.equal(o.view(torch.int16), out[m0:m1].view(torch.int16))
@@ -1187,7 +1213,18 @@ def moe_run_check(case, rng, M, xdt, kind="uniform", x_scale=1.0, **kw):
                 ri = case.check(xs, ii, ww, o, wk)
                 r = ri if r is None else {**r, **{k: max(r[k], ri[k]) for k in ("act", "y", "out")},
                                           "pad_zero": r["pad_zero"] and ri["pad_zero"], "cast_class": r["cast_class"] and ri["cast_class"]}
-        r.update(passes=len(starts), passes_bitwise=bool(same), cast_class=r["cast_class"] and same)
+        route_ok = True
+        if M <= 8192:
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                torch.cuda.synchronize()
+                case.plan.run_into(x, ids, w, out, work)
+                torch.cuda.synchronize()
+                if getattr(torch.version, "hip", None) is not None:
+                    time.sleep(0.005)
+            route_launches = sum(1 for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA and "utq_moe_route" in e.name)
+            route_ok = (route_launches == len(starts))
+            r["route_launches"] = route_launches
+        r.update(passes=len(starts), passes_bitwise=bool(same), cast_class=r["cast_class"] and same and route_ok)
     r["pass"] = r["act"] <= 1 and r["y"] <= 1 and r["out"] <= 1 and r["pad_zero"] and r["cast_class"]
     if kind == "remote":
         r["empty_rank_zero"] = bool((out == 0).all())
@@ -1275,12 +1312,13 @@ def v6l(ref, fixtures):
 
 @test("V6p")
 def v6p(ref, fixtures):
-    """Prefill: the F32 / H16 boundary (M 8 / 9), LFM2.5-8B-A1B shapes (H 2048, I 1792, E 32, topk 4, silu) at M 1 .. 2048,
-    and 2,097,088 .. 2,097,127 rows (4,096 passes; the old single-grid limit of 65,535 chunks of 32 slots)."""
+    """Prefill: the F32 / H16 boundary (M 8 / 9), LFM2.5-8B-A1B shapes (H 2048, I 1792, E 32, topk 4, silu) across the
+    default pass boundary (M 1 .. 2048 single pass, M 2049 two passes), and 2,097,088 .. 2,097,127 rows (1,024 passes
+    at kUtqMoePassRows = 2048; above the old single-grid limit of 65,535 chunks of 32 slots)."""
     rng = np.random.default_rng(67)
     rows, ok = [], True
     lfm = MoeCase(ref, rng, E=32, Eg=32, H=2048, I=1792, topk=4, act="silu", limit=0.0, codecs=[1], rots=[0], k2s=[8, 9, 10], sdt=torch.bfloat16)
-    for M in (1, 8, 9, 64, 256, 1024, 2048):
+    for M in (1, 8, 9, 64, 256, 1024, 2048, 2049):
         t0 = time.time()
         r = moe_run_check(lfm, rng, M, "bf16")
         ok = ok and r["pass"]
@@ -1289,7 +1327,7 @@ def v6p(ref, fixtures):
     for M in (65534 * 32, 65534 * 32 + 1, 65535 * 32 + 7):              # chunks = ceil(M / 32) + 1 = 65535, 65536, 65537
         r = moe_run_check(tiny, rng, M, "f16", inactive=False)
         ok = ok and r["pass"]
-        rows.append({"case": "chunk grid", "M": M, "chunks": -(-M // 32) + 1, **r})
+        rows.append({"case": "chunk grid", "M": M, "chunks": -(-M // 32) + 1, "passes_at_2048": -(-M // PASS_ROWS), **r})
     return {"cases": rows, "pass": bool(ok)}
 
 

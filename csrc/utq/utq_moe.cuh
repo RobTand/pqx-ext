@@ -57,6 +57,7 @@ struct UtqMoeParams
     float limit;
     int staged;                     // every role is UTQ: the decode kernels run the staged decode over 64-column groups
     int shared_su_mode;             // 0: distinct, 1: gate/up share su per expert, 2: all experts share input su
+    int direct_slots;               // 1: decode skips utq_moe_route and maps chunk c directly to slot c in [0, m * topk)
 };
 
 // The legacy mul1 weight of a state: (1774 (z - 510) - 476) / 2^18, exact in FP32
@@ -453,12 +454,12 @@ __device__ __forceinline__ bool utq_moe_find(const UtqMoeParams& p, int64_t c, i
 }
 
 // The expert and the 4 sorted slots of block chunk c (slot -1: none); false when c is past the work.
-// At M == 1 decode (direct route: utq_moe_route skipped), chunk c maps directly to slot c.
+// When direct_slots is set (utq_moe_route skipped on sparse small-M decode), chunk c maps directly to slot c.
 __device__ __forceinline__ bool utq_moe_chunk(const UtqMoeParams& p, int64_t c, int& e, int32_t (&slot)[kUtqMoeRows])
 {
-    if (p.m == 1)
+    if (p.direct_slots)
     {
-        if (c >= p.topk) return false;
+        if (c >= static_cast<int64_t>(p.m) * p.topk) return false;
         e = utq_moe_local(p, c);
         if (e < 0) return false;
         slot[0] = static_cast<int32_t>(c);
@@ -495,8 +496,8 @@ __device__ __forceinline__ float utq_moe_act(const UtqMoeParams& p, int n, float
 }
 
 // ---------------------------------------------------------------- staged decode (p.staged: every role UTQ)
-// Running-pointer q source for staged MoE decode: shares utq_staged_range with GEMV (zero lambdas, no per-k-tile
-// slot/topk division, one su load per lane across all ROWS).
+// Running-offset q source for staged MoE decode: shares utq_staged_range with GEMV (zero lambdas, no per-k-tile
+// slot/topk division, one su load per lane across all ROWS, int64 running k offset with valid-load pointer formation only).
 template <int ROWS, bool GU>
 struct UtqMoeQSrc
 {
@@ -512,11 +513,12 @@ struct UtqMoeQSrc
     uint32_t s = 0u;
 
     __device__ __forceinline__ void init(const UtqMoeParams& p, const UtqMoeEntry& E, const int32_t (&slot)[kUtqMoeRows],
-                                         int kt, int lane)
+                                         int kt, int kt1, int lane)
     {
         x_bf16 = p.x_bf16;
         scale_bf16 = E.scale_bf16;
-        const int64_t k = 16 * static_cast<int64_t>(kt) + (lane & 15);
+        if (kt >= kt1) return;
+        const int64_t k0 = 16 * static_cast<int64_t>(kt) + (lane & 15);
         #pragma unroll
         for (int j = 0; j < kN; ++j)
         {
@@ -527,36 +529,45 @@ struct UtqMoeQSrc
             if (sr >= 0)
             {
                 if constexpr (GU)
-                    xp_h[j] = static_cast<const uint16_t*>(p.x) + static_cast<int64_t>(sr / p.topk) * p.h + k;
+                    xp_h[j] = static_cast<const uint16_t*>(p.x) + static_cast<int64_t>(sr / p.topk) * p.h + k0;
                 else
-                    xp_f[j] = p.act + static_cast<int64_t>(sr) * p.ia + k;
+                    xp_f[j] = p.act + static_cast<int64_t>(sr) * p.ia + k0;
             }
         }
-        if (any_active) sp = E.su + k;
+        if (any_active) sp = E.su + k0;
     }
 
     __device__ __forceinline__ void load()
     {
         if (!any_active) return;
         s = *sp;
-        sp += 16 * kUtqWarps;
         #pragma unroll
         for (int j = 0; j < kN; ++j)
         {
             if (active[j])
             {
                 if constexpr (GU)
-                {
                     qin[j] = *xp_h[j];
-                    xp_h[j] += 16 * kUtqWarps;
-                }
                 else
-                {
                     qin[j] = __float_as_uint(*xp_f[j]);
-                    xp_f[j] += 16 * kUtqWarps;
-                }
             }
         }
+    }
+
+    __device__ __forceinline__ void step_and_load()
+    {
+        if (!any_active) return;
+        sp += 16 * kUtqWarps;
+        #pragma unroll
+        for (int j = 0; j < kN; ++j)
+        {
+            if (active[j])
+            {
+                if constexpr (GU) xp_h[j] += 16 * kUtqWarps;
+                else xp_f[j] += 16 * kUtqWarps;
+            }
+        }
+        load();
     }
 
     __device__ __forceinline__ void stage(int lane, float (&q)[ROWS][16]) const
@@ -570,7 +581,7 @@ struct UtqMoeQSrc
             if (i >= ROWS * 16) continue;
             const float in = !active[j] ? 0.0f
                            : GU ? utq_h2f(static_cast<uint16_t>(qin[j]), x_bf16) : __uint_as_float(qin[j]);
-            q[i >> 4][sl] = pqx_bf16_fmul(in, sv);
+            q[i >> 4][sl] = pqx_bf16_fmul_hw(in, sv);
         }
     }
 };
@@ -592,10 +603,10 @@ __device__ __forceinline__ void utq_moe_staged_range(const UtqMoeParams& p, cons
                                                       int tn0, int ntiles, uint4* stage, float (&q_warp)[ROWS][16],
                                                       float (&acc)[ROWS][2])
 {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, kt1 = E.kp / 16;
     UtqMoeQSrc<ROWS, GU> qsrc;
-    qsrc.init(p, E, slot, warp, lane);
-    utq_staged_range<K2, ROWS, MAX_CHUNKS>(E.trellis, E.np / 16, tn0, ntiles, 0, E.kp / 16, qsrc, stage, q_warp, acc);
+    qsrc.init(p, E, slot, warp, kt1, lane);
+    utq_staged_range<K2, ROWS, MAX_CHUNKS>(E.trellis, E.np / 16, tn0, ntiles, 0, kt1, qsrc, stage, q_warp, acc);
 }
 
 template <bool GU, int ROWS>
@@ -688,16 +699,21 @@ __device__ __forceinline__ void utq_moe_lo_down_body(const UtqMoeParams& p, int 
     }
 }
 
-// Dedicated M == 1 (direct_m1) staged k2 <= 8 MoE decode kernels: single-row smem (9 KB CUDA / 5 KB HIP) and small
-// register footprint without legacy or multi-row paths.
-#define UTQ_MOE_LO_R1_BOUNDS __launch_bounds__(kUtqThreads, PQX_HIP ? 2 : 4)
+// Dedicated direct-slot (M = 1..8 sparse decode) staged k2 <= 8 MoE decode kernels: single-row 5 KB smem and
+// 3 blocks/SM (80 regs) on sm_80/86/89/120/121a; relax to 2 blocks/SM on Hopper (sm_90 spills 4 B at 3 blocks/SM,
+// matching utq_tile_m) and on HIP — zero spills across all 6 CUDA and 2 ROCm architectures.
+#if PQX_HIP || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900)
+#define UTQ_MOE_LO_R1_BOUNDS __launch_bounds__(kUtqThreads, 2)
+#else
+#define UTQ_MOE_LO_R1_BOUNDS __launch_bounds__(kUtqThreads, 3)
+#endif
 
 __global__ UTQ_MOE_LO_R1_BOUNDS
 void utq_moe_gu_lo_r1(UtqMoeParams p)
 {
     __shared__ UtqMoeLoSmem<1, 2> sm;
     const int64_t c = p.chunk_base + blockIdx.y;
-    if (c >= p.topk) return;
+    if (c >= static_cast<int64_t>(p.m) * p.topk) return;
     const int e = utq_moe_local(p, c);
     if (e < 0) return;
     const int32_t slot[kUtqMoeRows] = {static_cast<int32_t>(c), -1, -1, -1};
@@ -709,11 +725,170 @@ void utq_moe_down_lo_r1(UtqMoeParams p)
 {
     __shared__ UtqMoeLoSmem<1, 1> sm;
     const int64_t c = p.chunk_base + blockIdx.y;
-    if (c >= p.topk) return;
+    if (c >= static_cast<int64_t>(p.m) * p.topk) return;
     const int e = utq_moe_local(p, c);
     if (e < 0) return;
     const int32_t slot[kUtqMoeRows] = {static_cast<int32_t>(c), -1, -1, -1};
     utq_moe_lo_down_body<1>(p, e, slot, blockIdx.x, sm);
+}
+
+// Fused direct-slot down + reduce for staged k2 <= 8 decode (grid = (H / 16, M), 256 threads = 4 slot-pairs x 2 warps):
+// each 64-thread slot-pair processes one active slot across the exact 8 mod-8 K-tile buckets (b = 0..7) so per-slot y
+// and weighted out match utq_moe_down_lo_r1 + utq_moe_reduce to 0 ULP, while writing both p.y (oracle/contract) and
+// p.out in one launch (zero atomics, stream-reentrant, 6.5 KB smem on CUDA and HIP).
+struct UtqMoeDownReduceSmem
+{
+    union
+    {
+        struct
+        {
+            uint4 tiles[kUtqWarps][32];                    // 4 KB (1-stage L1-cached register-prefetched loads)
+            float q[kUtqWarps][4][16];                     // 4 sub-buckets of 16 inputs per warp (2 KB)
+        } st;
+        float red[4][8][16];                               // [slot_pair][bucket 0..7][col 0..15] (2 KB, overlays st)
+    } u;
+    float round_y[4][16];                                  // 4 slots of current k_base round (256 B)
+    float s_w[32];                                         // routing weights for token's topk <= 32 slots
+    int32_t s_e[32];                                       // local expert id or -1 per slot
+};
+
+template <int K2>
+__device__ __forceinline__ void utq_moe_down_reduce_slot(const UtqMoeEntry& E, const float* act_row, int tn0,
+                                                          int b, uint4* stage, float (&q_sub)[16], float (&acc)[1][2])
+{
+    const int lane = threadIdx.x & 31, sb = lane >> 3, c = lane & 7;
+    const int tiles_k = E.kp / 16, tiles_n = E.np / 16;
+    const int64_t kstride = static_cast<int64_t>(tiles_n) * K2;
+    const int64_t step_src = static_cast<int64_t>(8) * kstride;
+    const uint4* const src = reinterpret_cast<const uint4*>(E.trellis) + static_cast<int64_t>(tn0) * K2;
+    const uint32_t* const tile0 = reinterpret_cast<const uint32_t*>(stage + sb * 8);
+    const uint32_t* const wrap0 = tile0 + pqx_span_wrap(K2, c);
+    const uint32_t* const body0 = tile0 + pqx_span_first(K2, c);
+    const uint32_t sh16 = 16u - 16u * static_cast<uint32_t>(c & 1);
+    const bool col_ok = c < K2;
+    const int sl0 = 4 * (c & 3) + 2 * (c >> 2);            // utq_q_slot(2 * c); sl0 + 1 == utq_q_slot(2 * c + 1)
+    int64_t src_off = static_cast<int64_t>(b) * kstride + c;
+    int64_t k_off = static_cast<int64_t>(16 * b + 2 * c);
+    float a0 = 0.0f, a1 = 0.0f;
+    uint16_t su0 = 0u, su1 = 0u;
+    const auto load_q = [&](int kt, bool has_next)
+    {
+        if (kt < tiles_k)
+        {
+            a0 = act_row[k_off];
+            a1 = act_row[k_off + 1];
+            su0 = E.su[k_off];
+            su1 = E.su[k_off + 1];
+            if (has_next) k_off += 128;
+        }
+    };
+    const auto stage_q = [&](int kt)
+    {
+        if (kt < tiles_k)
+        {
+            q_sub[sl0] = pqx_bf16_fmul_hw(a0, utq_h2f(su0, E.scale_bf16));
+            q_sub[sl0 + 1] = pqx_bf16_fmul_hw(a1, utq_h2f(su1, E.scale_bf16));
+        }
+    };
+    uint4 pre = make_uint4(0u, 0u, 0u, 0u);
+    if (tiles_k > 0)
+    {
+        if (b < tiles_k && col_ok) pre = src[src_off];
+        const bool has_next = (b + 8) < tiles_k;
+        load_q(b, has_next);
+        if (has_next) src_off += step_src;
+    }
+    for (int kt_base = 0; kt_base < tiles_k; kt_base += 8)
+    {
+        const int kt = kt_base + b;
+        stage[lane] = pre;
+        stage_q(kt);
+        const int nk_base = kt_base + 8;
+        if (nk_base < tiles_k)
+        {
+            const int nk = nk_base + b;
+            if (nk < tiles_k && col_ok) pre = src[src_off];
+            const bool has_next = (nk + 8) < tiles_k;
+            load_q(nk, has_next);
+            if (has_next) src_off += step_src;
+        }
+        pqx_syncwarp();
+        if (kt < tiles_k)
+        {
+            uint32_t u[pqx_span_words<K2>()], v[pqx_span_len<K2>()];
+            utq_span_load<K2>(wrap0, body0, u);
+            pqx_span_align<K2>(u, sh16, v);
+            utq_gemv_span<K2, 1>(v, reinterpret_cast<const float (&)[1][16]>(q_sub), acc, std::make_integer_sequence<int, 4>{});
+        }
+        pqx_syncwarp();
+    }
+}
+
+__global__ UTQ_MOE_LO_R1_BOUNDS
+void utq_moe_down_reduce_lo_r1(UtqMoeParams p)
+{
+    __shared__ UtqMoeDownReduceSmem sm;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int sp = warp >> 1, wp = warp & 1, sb = lane >> 3, c = lane & 7;
+    const int b = (wp << 2) | sb;                          // exact 8 mod-8 K-tile buckets (0..7)
+    const int tn0 = static_cast<int>(blockIdx.x), col0 = 16 * tn0;
+    const int64_t t = blockIdx.y;
+    if (tid < p.topk)
+    {
+        const int64_t s = t * p.topk + tid;
+        const int e = utq_moe_local(p, s);
+        sm.s_e[tid] = e;
+        sm.s_w[tid] = e >= 0 ? utq_moe_weight(p, s) : 0.0f;
+    }
+    __syncthreads();
+    float out_acc = 0.0f;
+    for (int k_base = 0; k_base < p.topk; k_base += 4)
+    {
+        const int k_sp = k_base + sp;
+        const int e_sp = k_sp < p.topk ? sm.s_e[k_sp] : -1;
+        float acc[1][2] = {{0.0f, 0.0f}};
+        if (e_sp >= 0)
+        {
+            const UtqMoeEntry& E = p.table[e_sp * p.r + p.r - 1];
+            const float* const act_row = p.act + (t * p.topk + k_sp) * p.ia;
+            UTQ_K2_SWITCH_LO(E.k2, (utq_moe_down_reduce_slot<K2>(E, act_row, tn0, b, sm.u.st.tiles[warp], sm.u.st.q[warp][sb], acc)));
+        }
+        __syncthreads();                                   // all warps finished sm.u.st; red overlays st
+        if (e_sp >= 0)
+        {
+            sm.u.red[sp][b][c] = acc[0][0];
+            sm.u.red[sp][b][c + 8] = acc[0][1];
+        }
+        __syncthreads();
+        if (tid < 64)
+        {
+            const int r_sp = tid >> 4, col = tid & 15, k = k_base + r_sp;
+            if (k < p.topk && sm.s_e[k] >= 0)
+            {
+                const UtqMoeEntry& E = p.table[sm.s_e[k] * p.r + p.r - 1];
+                float s = 0.0f;
+                #pragma unroll
+                for (int bb = 0; bb < 8; ++bb) s = pqx_bf16_fadd(s, sm.u.red[r_sp][bb][col]);
+                const float yv = pqx_bf16_fmul(s, utq_h2f(E.sv[col0 + col], E.scale_bf16));
+                p.y[(t * p.topk + k) * p.h + col0 + col] = yv;
+                sm.round_y[r_sp][col] = yv;
+            }
+        }
+        __syncthreads();
+        if (tid < 16)
+        {
+            #pragma unroll
+            for (int r_sp = 0; r_sp < 4; ++r_sp)
+            {
+                const int k = k_base + r_sp;
+                if (k < p.topk && sm.s_e[k] >= 0)
+                    out_acc = pqx_bf16_fadd(out_acc, pqx_bf16_fmul(sm.s_w[k], sm.round_y[r_sp][tid]));
+            }
+        }
+        if (k_base + 4 < p.topk) __syncthreads();
+    }
+    if (tid < 16)
+        static_cast<uint16_t*>(p.out)[t * p.h + col0 + tid] = p.x_bf16 ? pqx_f32_to_bf16(out_acc) : pqx_f32_to_f16(out_acc);
 }
 
 // Multi-row staged k2 <= 8 MoE decode kernels (no legacy 128-col or k2 > 8 paths).
