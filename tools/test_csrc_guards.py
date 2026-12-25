@@ -654,6 +654,9 @@ def main() -> int:
                 out = compile_and_run(root, td, name, srcs, flags, args)
                 if name == "ring_cpu":
                     verify_ring_hash_oracle(out)
+                    for depth, ok in (("1", True), ("256", True), ("0", False), ("257", False), ("8x", False)):
+                        run = subprocess.run([str(td / name), *args], capture_output=True, env={**os.environ, "PQX_RING_IO_DEPTH": depth})
+                        assert (run.returncode == 0) is ok, f"PQX_RING_IO_DEPTH={depth} returned {run.returncode}"
                 summary = [ln for ln in out.splitlines() if ln.strip()][-1] if out.strip() else "ok"
                 print(f"PASS {name} ({summary})")
             except Exception as exc:

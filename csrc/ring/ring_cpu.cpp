@@ -13,12 +13,14 @@
 #include <atomic>
 #include <cerrno>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -68,6 +70,17 @@ bool pread_exact(int fd, uint8_t* dst, size_t nbytes, off_t file_off, std::strin
     return true;
 }
 
+// A worker waits in one pread, so the pool size is the storage queue depth. It is not a CPU count.
+unsigned int io_depth()
+{
+    const char* text = std::getenv("PQX_RING_IO_DEPTH");
+    char* end = nullptr;
+    const unsigned long value = text ? std::strtoul(text, &end, 10) : 64ul;
+    if (text && (end == text || *end != '\0' || value < 1ul || value > 256ul))
+        throw std::invalid_argument("PQX_RING_IO_DEPTH must be an integer in 1..256");
+    return static_cast<unsigned int>(value);
+}
+
 class RingIoPool {
 public:
     static RingIoPool& instance()
@@ -90,11 +103,9 @@ public:
 private:
     RingIoPool()
     {
-        unsigned int hw = std::thread::hardware_concurrency();
-        if (hw < 2u) hw = 2u;
-        if (hw > 8u) hw = 8u;
-        workers_.reserve(hw);
-        for (unsigned int i = 0; i < hw; ++i)
+        const unsigned int count = io_depth();
+        workers_.reserve(count);
+        for (unsigned int i = 0; i < count; ++i)
         {
             workers_.emplace_back([this]() { this->worker_loop(); });
         }
