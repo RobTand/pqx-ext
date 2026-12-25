@@ -6,7 +6,7 @@ Run from anywhere with `python -I -B tools/audit_repo.py [options]`:
   --check-workflows             pinned actions, minimal permissions, no expression inside a run: script
   --sdist PATH                  audit the sdist members against the tree
   --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the four gated .so files:
-                                _utq, _utq_encode, _native_fp, _ring)
+                                _urtq, _urtq_encode, _native_fp, _ring)
 Exit 0 when every check passes, 1 when one fails."""
 import argparse
 import ast
@@ -27,9 +27,9 @@ from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DIST = f"pqx_ext-{VERSION}"
-MODULES = ("utq", "utq_encode", "native_fp", "ring")
+MODULES = ("urtq", "urtq_encode", "native_fp", "ring")
 results = {}
 
 
@@ -190,12 +190,12 @@ def _():
     present_bad = sorted(forbidden_keys & set(M))
     assert not present_bad, f"legacy manifest keys present: {present_bad}"
     counts = {k: len(v) for k, v in M["sources"].items()}
-    assert counts == {"utq": 2, "utq_encode": 2, "native_fp": 2, "ring": 3}, counts
+    assert counts == {"urtq": 2, "urtq_encode": 2, "native_fp": 2, "ring": 3}, counts
     all_srcs = sorted(set(sum(M["sources"].values(), [])))
     missing = [s for s in all_srcs if s not in CSRC]
     assert not missing, missing
     assert M.get("source_digests") == {s: CSRC[s] for s in all_srcs}, "manifest source_digests mismatch"
-    enc = [s for k, v in M["sources"].items() if k != "utq_encode" for s in v if re.search(r"viterbi|quantize|encode", s, re.I)]
+    enc = [s for k, v in M["sources"].items() if k != "urtq_encode" for s in v if re.search(r"viterbi|quantize|encode", s, re.I)]
     assert not enc, enc
     return {"csrc_files": len(CSRC), "sources": counts}
 
@@ -306,14 +306,14 @@ def _():
 
 @check("05_bindings_and_plans")
 def _():
-    ub = read("csrc/utq/utq_bind.cpp")
-    for need in ('"UTQ1_ABI_VERSION"', '"utq1_target"', '"Utq1LinearPlan"', '"Utq1MoePlan"',
-                 'd["module"] = "_utq"', 'd["is_hip"]', 'd["has_mma"] = 1'):
-        assert need in ub, f"utq_bind.cpp missing: {need}"
-    eb = read("csrc/utq_encode/utq_encode_bind.cpp")
-    for need in ('"utq_trellis_search"', '"utq_trellis_search_workspace_bytes"', '"utq_pack"',
-                 '"utq_codeword_table"', 'd["module"] = "_utq_encode"', 'd["is_hip"]'):
-        assert need in eb, f"utq_encode_bind.cpp missing: {need}"
+    ub = read("csrc/urtq/urtq_bind.cpp")
+    for need in ('"URTQ1_ABI_VERSION"', '"urtq1_target"', '"Urtq1LinearPlan"', '"Urtq1MoePlan"',
+                 'd["module"] = "_urtq"', 'd["is_hip"]', 'd["has_mma"] = 1'):
+        assert need in ub, f"urtq_bind.cpp missing: {need}"
+    eb = read("csrc/urtq_encode/urtq_encode_bind.cpp")
+    for need in ('"urtq_trellis_search"', '"urtq_trellis_search_workspace_bytes"', '"urtq_pack"',
+                 '"urtq_codeword_table"', 'd["module"] = "_urtq_encode"', 'd["is_hip"]'):
+        assert need in eb, f"urtq_encode_bind.cpp missing: {need}"
     nb = read("csrc/native_fp/native_fp_bind.cpp")
     for need in ('"NATIVE_FP_ABI_VERSION"', '"device_capabilities"', '"linear_workspace_bytes"',
                  '"dequant_into"', '"gemv_into"', '"dequant_blas_into"', '"hw_fp8_gemm_into"',
@@ -344,22 +344,22 @@ def _():
     rh = read("csrc/trellis_ring.cuh")
     assert "return pqx_fshr(lo, hi, n);" in rh and "return pqx_bytesum_add(a, c);" in rh, "trellis_ring.cuh compat forms"
 
-    ug = read("csrc/utq/utq_guards.h")
+    ug = read("csrc/urtq/urtq_guards.h")
     for need in ("struct PqxEpiSpan", "pqx_epi_span(", "pqx_epi_check_spans("):
-        assert need in ug, f"utq_guards.h missing: {need}"
+        assert need in ug, f"urtq_guards.h missing: {need}"
 
-    for rel in ("csrc/utq/utq_mma.cuh", "csrc/utq/utq_moe.cuh"):
+    for rel in ("csrc/urtq/urtq_mma.cuh", "csrc/urtq/urtq_moe.cuh"):
         t = read(rel)
         assert "pqx_mma_m16n8k16_f32(" in t, f"{rel} missing pqx_mma_m16n8k16_f32"
         assert "ext_rates" not in t and "xr_mma16816" not in t, f"{rel} still references legacy MMA helper"
-    return "utq, utq_encode, native_fp, ring bindings and shared math/ring/guard headers verified"
+    return "urtq, urtq_encode, native_fp, ring bindings and shared math/ring/guard headers verified"
 
 
 FAKE_TORCH = r'''
 import sys, types, importlib.util, json
 pkg = sys.argv[1]; hip = sys.argv[2] == "1"
 torch = types.ModuleType("torch"); torch.version = types.SimpleNamespace(hip="7.1" if hip else None); sys.modules["torch"] = torch
-for m in ("_utq", "_native_fp", "_ring"):
+for m in ("_urtq", "_native_fp", "_ring"):
     mod = types.ModuleType("pqx_ext." + m); mod.info = (lambda m=m: {"module": m})
     setattr(mod, m.lstrip("_") + "_sym", m)
     if m == "_native_fp":
@@ -372,7 +372,7 @@ p = importlib.util.module_from_spec(spec); sys.modules["pqx_ext"] = p; spec.load
 out = {
     "info": p.info(),
     "v": p.__version__,
-    "utq_sym": p.utq_sym,
+    "urtq_sym": p.urtq_sym,
     "ring_sym": p.ring_sym,
     "legacy": [k for k in ("_C", "_optionb", "_ext_rates", "recommend_moe_backend", "HAS_OPTIONB_MOE") if hasattr(p, k)],
 }
@@ -388,10 +388,10 @@ def _():
         assert cp.returncode == 0, cp.stderr
         res[hip] = json.loads(cp.stdout)
     for r in res.values():
-        assert r["v"] == VERSION and r["utq_sym"] == "_utq" and r["ring_sym"] == "_ring" and not r["legacy"], r
+        assert r["v"] == VERSION and r["urtq_sym"] == "_urtq" and r["ring_sym"] == "_ring" and not r["legacy"], r
         assert r["info"] == {
             "version": VERSION,
-            "utq": {"module": "_utq"},
+            "urtq": {"module": "_urtq"},
             "native_fp": {"module": "_native_fp"},
             "ring": {"module": "_ring"},
         }, r["info"]
@@ -434,13 +434,13 @@ def _():
     funcs = [ast.get_source_segment(src, n) for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("selected_modules", "rocm_arches")]
     assert len(funcs) == 2
     exec(f"import re\nMODULES = {MODULES!r}\n" + "\n\n".join(funcs), ns)
-    for v in ("unknown", "C", "optionb", "utq,bogus", "", " , "):
+    for v in ("unknown", "C", "optionb", "urtq,bogus", "", " , "):
         try:
             ns["selected_modules"](v)
             raise AssertionError(f"accepted PQX_EXT_MODULES={v!r}")
         except SystemExit:
             pass
-    assert ns["selected_modules"]("ring,utq") == ["utq", "ring"]
+    assert ns["selected_modules"]("ring,urtq") == ["urtq", "ring"]
     for v in ("gfx90a", "gfx942", "gfx1201;gfx906", "sm_121a", ""):
         try:
             ns["rocm_arches"](v)

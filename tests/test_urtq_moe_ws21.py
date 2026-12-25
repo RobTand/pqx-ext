@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""GPU test of the WS-21 branches of Utq1MoePlan that tests/utq_oracle.py does not reach: passes of 513 to 4,096 rows,
+"""GPU test of the WS-21 branches of Urtq1MoePlan that tests/urtq_oracle.py does not reach: passes of 513 to 4,096 rows,
 uneven passes, shared_su_mode 1 and 2 with more than one expert, the route histogram and the M = 1 path.
 
-Usage: python tests/test_utq_moe_ws21.py [--out RESULT.json] [--gelu-dump FILE.pt], or pytest tests/test_utq_moe_ws21.py.
+Usage: python tests/test_urtq_moe_ws21.py [--out RESULT.json] [--gelu-dump FILE.pt], or pytest tests/test_urtq_moe_ws21.py.
 """
 import argparse
 import hashlib
@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 import torch
-from pqx_ext import _utq
+from pqx_ext import _urtq
 
 
 def file_sha256(path: str | Path) -> str:
@@ -66,11 +66,11 @@ def observe_moe_launches(plan, x, ids, w, ws_bytes: int) -> dict:
         if evt.get("cat") not in ("kernel", "gpu_kernel"):
             continue
         name = str(evt.get("name", ""))
-        for tag in ("utq_moe_route", "utq_moe_rowexp", "utq_moe_gu_lo_r1", "utq_moe_down_lo_r1",
-                    "utq_moe_down_reduce_lo_r1", "utq_moe_reduce"):
+        for tag in ("urtq_moe_route", "urtq_moe_rowexp", "urtq_moe_gu_lo_r1", "urtq_moe_down_lo_r1",
+                    "urtq_moe_down_reduce_lo_r1", "urtq_moe_reduce"):
             if tag in name:
                 counts[tag] = counts.get(tag, 0) + 1
-        if "utq_moe_rowexp" in name:
+        if "urtq_moe_rowexp" in name:
             grid = (evt.get("args") or {}).get("grid")
             if isinstance(grid, (list, tuple)) and len(grid) >= 2:
                 rowexp_timed.append((float(evt.get("ts", 0.0)), (int(grid[0]), int(grid[1]))))
@@ -80,8 +80,8 @@ def observe_moe_launches(plan, x, ids, w, ws_bytes: int) -> dict:
 
 
 def count_route_launches(plan, x, ids, w, ws_bytes: int) -> int:
-    """Observable oracle: count utq_moe_route kernel launches for a single plan.run_into call."""
-    return observe_moe_launches(plan, x, ids, w, ws_bytes)["counts"].get("utq_moe_route", 0)
+    """Observable oracle: count urtq_moe_route kernel launches for a single plan.run_into call."""
+    return observe_moe_launches(plan, x, ids, w, ws_bytes)["counts"].get("urtq_moe_route", 0)
 
 
 def tensor_sha256(t: torch.Tensor) -> str:
@@ -99,7 +99,7 @@ def make_plan(E: int, H: int, I: int, topk: int, *, act: str = "silu", limit: fl
               k2: int = 8, su_mode: str = "distinct", alias_su: bool = False,
               dtype=torch.bfloat16, seed: int = 12345, extra_distinct_expert: bool = False,
               codecs=None, rots=None, sdts=None):
-    """Build deterministic Utq1MoePlan; extra_distinct_expert adds 1 unrouted expert to force shared_su_mode=0."""
+    """Build deterministic Urtq1MoePlan; extra_distinct_expert adds 1 unrouted expert to force shared_su_mode=0."""
     R = 2 if act == "relu2_no_mul" else 3
     gen = torch.Generator(device="cpu").manual_seed(seed)
 
@@ -172,7 +172,7 @@ def make_plan(E: int, H: int, I: int, topk: int, *, act: str = "silu", limit: fl
             cod_l.append(1); k2_l.append(k2); rot_l.append(0)
 
     g2l = torch.arange(E_tot, dtype=torch.int64, device="cuda")
-    plan = _utq.Utq1MoePlan(tr_l, su_l, sv_l, cod_l, k2_l, rot_l, g2l, H, I, topk, act, limit)
+    plan = _urtq.Urtq1MoePlan(tr_l, su_l, sv_l, cod_l, k2_l, rot_l, g2l, H, I, topk, act, limit)
     return plan, (tr_l, su_l, sv_l, g2l)
 
 
@@ -187,7 +187,7 @@ def run_plan(plan, x, ids, w, ws_bytes=None):
 
 
 def check_dynamic_pass_rows():
-    """The output does not depend on the pass size, and a buffer gives the number of passes that its bytes allow (one utq_moe_route
+    """The output does not depend on the pass size, and a buffer gives the number of passes that its bytes allow (one urtq_moe_route
     launch per pass). One byte less than a pass of min(M, 512) rows is refused."""
     gen = torch.Generator(device="cpu").manual_seed(102)
     results = []
@@ -238,7 +238,7 @@ def check_route_histogram_edge_cases():
     results = []
     gen = torch.Generator(device="cpu").manual_seed(201)
 
-    # 1. E=1024 (max allowed E in utq_moe_route shared memory!)
+    # 1. E=1024 (max allowed E in urtq_moe_route shared memory!)
     E, H, I, topk, M = 1024, 128, 128, 4, 600
     # Fast plan construction for E=1024
     tr_base = torch.randint(-32768, 32767, (H // 16, I // 16, 64), generator=gen, dtype=torch.int16).cuda()
@@ -248,7 +248,7 @@ def check_route_histogram_edge_cases():
     su_l = [su_base] * (E * 3)
     sv_l = [sv_base] * (E * 3)
     g2l = torch.arange(E, dtype=torch.int64, device="cuda")
-    plan1024 = _utq.Utq1MoePlan(tr_l, su_l, sv_l, [1] * (E * 3), [8] * (E * 3), [0] * (E * 3), g2l, H, I, topk, "silu", 0.0)
+    plan1024 = _urtq.Urtq1MoePlan(tr_l, su_l, sv_l, [1] * (E * 3), [8] * (E * 3), [0] * (E * 3), g2l, H, I, topk, "silu", 0.0)
     x = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16).cuda()
     ids = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32).cuda()
     # Inject edge slots: expert 0, expert 1023, negative id, out-of-range id, duplicates
@@ -291,13 +291,13 @@ def check_route_histogram_edge_cases():
         obs_mr = observe_moe_launches(p_e, x_e[:M_routed], ids_e[:M_routed], w_e[:M_routed], ws_mr)["counts"]
         obs_m1 = observe_moe_launches(p_e, x_e[:1], ids_e[:1], w_e[:1], ws_m1)["counts"]
         is_hip = bool(getattr(torch.version, "hip", None))
-        assert obs_mr.get("utq_moe_route", 0) == 1, f"E={E_edge} M={M_routed} expected routed F32, got {obs_mr}"
+        assert obs_mr.get("urtq_moe_route", 0) == 1, f"E={E_edge} M={M_routed} expected routed F32, got {obs_mr}"
         if is_hip:
-            assert obs_m1.get("utq_moe_route", 0) == 0 and obs_m1.get("utq_moe_down_reduce_lo_r1", 0) == 1, (
+            assert obs_m1.get("urtq_moe_route", 0) == 0 and obs_m1.get("urtq_moe_down_reduce_lo_r1", 0) == 1, (
                 f"E={E_edge} M=1 expected direct+fused down_reduce on HIP, got {obs_m1}"
             )
         else:
-            assert obs_m1.get("utq_moe_route", 0) == 0 and obs_m1.get("utq_moe_down_lo_r1", 0) == 1 and obs_m1.get("utq_moe_reduce", 0) == 1, (
+            assert obs_m1.get("urtq_moe_route", 0) == 0 and obs_m1.get("urtq_moe_down_lo_r1", 0) == 1 and obs_m1.get("urtq_moe_reduce", 0) == 1, (
                 f"E={E_edge} M=1 expected direct unfused down_lo_r1+reduce on CUDA, got {obs_m1}"
             )
         results.append({"case": f"E{E_edge}_M{M_edge}_route_partition", "M_routed": M_routed, "ok": True})
@@ -312,7 +312,7 @@ def check_route_histogram_edge_cases():
     w_q = torch.rand((9, topk_q), generator=gen, dtype=torch.float32).cuda()
     o_m9, ws_m9 = run_plan(p_q, x_q, ids_q, w_q)
     obs_m9 = observe_moe_launches(p_q, x_q, ids_q, w_q, ws_m9)["counts"]
-    assert obs_m9.get("utq_moe_route", 0) == 1 and obs_m9.get("utq_moe_reduce", 0) == 1, f"M=9 expected routed F32: {obs_m9}"
+    assert obs_m9.get("urtq_moe_route", 0) == 1 and obs_m9.get("urtq_moe_reduce", 0) == 1, f"M=9 expected routed F32: {obs_m9}"
     is_hip = bool(getattr(torch.version, "hip", None))
     for m_dec in (1, 2, 4, 8):
         o_md, ws_md = run_plan(p_q, x_q[:m_dec], ids_q[:m_dec], w_q[:m_dec])
@@ -322,15 +322,15 @@ def check_route_histogram_edge_cases():
         expect_direct = (m_dec == 1) or (4 * m_dec * topk_q < E_q if is_hip else 4 * m_dec * topk_q <= E_q)
         expect_fused = expect_direct and (is_hip or m_dec >= 2)
         if expect_fused:
-            assert obs_md.get("utq_moe_route", 0) == 0 and obs_md.get("utq_moe_reduce", 0) == 0 and obs_md.get("utq_moe_down_reduce_lo_r1", 0) == 1, (
+            assert obs_md.get("urtq_moe_route", 0) == 0 and obs_md.get("urtq_moe_reduce", 0) == 0 and obs_md.get("urtq_moe_down_reduce_lo_r1", 0) == 1, (
                 f"E=256 M={m_dec} expected direct+fused down_reduce, got {obs_md}"
             )
         elif expect_direct:
-            assert obs_md.get("utq_moe_route", 0) == 0 and obs_md.get("utq_moe_down_lo_r1", 0) == 1 and obs_md.get("utq_moe_reduce", 0) == 1, (
+            assert obs_md.get("urtq_moe_route", 0) == 0 and obs_md.get("urtq_moe_down_lo_r1", 0) == 1 and obs_md.get("urtq_moe_reduce", 0) == 1, (
                 f"E=256 M={m_dec} expected direct unfused down_lo_r1+reduce, got {obs_md}"
             )
         else:
-            assert obs_md.get("utq_moe_route", 0) == 1 and obs_md.get("utq_moe_reduce", 0) == 1 and obs_md.get("utq_moe_down_reduce_lo_r1", 0) == 0, (
+            assert obs_md.get("urtq_moe_route", 0) == 1 and obs_md.get("urtq_moe_reduce", 0) == 1 and obs_md.get("urtq_moe_down_reduce_lo_r1", 0) == 0, (
                 f"E=256 M={m_dec} expected routed F32 on HIP M=8, got {obs_md}"
             )
     results.append({"case": "E256_sparse_direct_fused_M1_2_4_8_vs_routed_M9", "diff": 0, "ok": True})
@@ -395,7 +395,7 @@ def check_shared_su_modes():
                 want = exact_layout_bytes(E, H, I, topk, M, 2048, R=R, shared_su_mode=1 if su_mode == "shared_gu" else 2)
                 assert ws_sh == want <= ws_ref, f"act={act} {su_mode}: workspace {ws_sh}, the shared mode needs {want}, mode 0 {ws_ref}"
                 obs_sh = observe_moe_launches(plan, x, ids, w, ws_sh)
-                assert obs_sh["counts"].get("utq_moe_rowexp", 0) == 2, f"expected 2 rowexp launches, got {obs_sh}"
+                assert obs_sh["counts"].get("urtq_moe_rowexp", 0) == 2, f"expected 2 rowexp launches, got {obs_sh}"
                 want_g0 = (M, 1) if su_mode == "shared_layer" else (M * topk, 1)
                 if obs_sh["rowexp_grids"]:
                     assert obs_sh["rowexp_grids"][0] == want_g0, f"act={act} {su_mode}: rowexp grid {obs_sh['rowexp_grids'][0]} != {want_g0}"
@@ -430,9 +430,9 @@ def check_shared_su_modes():
                 k_ref[1][e_i * 3 + 1] = su_fp16.clone()
                 k_test[1][e_i * 3 + 0] = su_bf16.clone()
                 k_test[1][e_i * 3 + 1] = su_fp16.clone()
-            p_ref = _utq.Utq1MoePlan(k_ref[0], k_ref[1], k_ref[2], [1] * ((E + 1) * 3), [8] * ((E + 1) * 3), [0] * ((E + 1) * 3),
+            p_ref = _urtq.Urtq1MoePlan(k_ref[0], k_ref[1], k_ref[2], [1] * ((E + 1) * 3), [8] * ((E + 1) * 3), [0] * ((E + 1) * 3),
                                      k_ref[3], H, I, topk, "silu", 0.0)
-            p_test = _utq.Utq1MoePlan(k_test[0], k_test[1], k_test[2], [1] * (E * 3), [8] * (E * 3), [0] * (E * 3),
+            p_test = _urtq.Urtq1MoePlan(k_test[0], k_test[1], k_test[2], [1] * (E * 3), [8] * (E * 3), [0] * (E * 3),
                                       k_test[3], H, I, topk, "silu", 0.0)
             assert torch.equal(k_test[1][0].view(torch.int16), k_test[1][1].view(torch.int16))
         for idx in range(E * 3):
@@ -445,7 +445,7 @@ def check_shared_su_modes():
         assert ws_test == exp_distinct_ws, f"{tag}: expected shared_su_mode=0 ws {exp_distinct_ws}, got {ws_test}"
         assert d == 0, f"{tag}: mismatch vs forced-distinct reference: {d} bytes"
         obs_neg = observe_moe_launches(p_test, x, ids, w, ws_test)
-        assert obs_neg["counts"].get("utq_moe_rowexp", 0) == 2, f"{tag}: expected 2 rowexp launches"
+        assert obs_neg["counts"].get("urtq_moe_rowexp", 0) == 2, f"{tag}: expected 2 rowexp launches"
         if obs_neg["rowexp_grids"]:
             assert obs_neg["rowexp_grids"][0] == (M * topk, 2), f"{tag}: rowexp grid {obs_neg['rowexp_grids'][0]} != {(M * topk, 2)}"
         results.append({"case": tag, "ws": ws_test, "expected_distinct_ws": exp_distinct_ws,
@@ -500,9 +500,9 @@ def active_slot_mask(ids: torch.Tensor, w: torch.Tensor, E: int) -> torch.Tensor
 
 
 def check_fused_down_reduce_contracts():
-    """Verify fused utq_moe_down_reduce_lo_r1 FP32 y (bitwise uint32 on active slots) + out parity across
+    """Verify fused urtq_moe_down_reduce_lo_r1 FP32 y (bitwise uint32 on active slots) + out parity across
     k2 in 2..8, H=I=16 at M=1,2, topk=32, non-multiple-of-4 topk=5, fused graph capture/replay, and
-    concurrent two-stream execution of a single Utq1MoePlan with separate workspaces."""
+    concurrent two-stream execution of a single Urtq1MoePlan with separate workspaces."""
     gen = torch.Generator(device="cpu").manual_seed(601)
     is_hip = bool(getattr(torch.version, "hip", None))
     results = []
@@ -524,8 +524,8 @@ def check_fused_down_reduce_contracts():
         assert bit_diff_count(out2, out9[:2]) == 0, f"k2={k2}: out bits differ"
         obs2 = observe_moe_launches(plan, x9[:2].contiguous(), ids9[:2].contiguous(), w9[:2].contiguous(), ws2)["counts"]
         obs9 = observe_moe_launches(plan, x9, ids9, w9, ws9)["counts"]
-        assert obs2.get("utq_moe_down_reduce_lo_r1", 0) == 1 and obs2.get("utq_moe_reduce", 0) == 0, f"k2={k2}: expected fused launch, got {obs2}"
-        assert obs9.get("utq_moe_route", 0) == 1 and obs9.get("utq_moe_reduce", 0) == 1, f"k2={k2}: expected routed F32 ref, got {obs9}"
+        assert obs2.get("urtq_moe_down_reduce_lo_r1", 0) == 1 and obs2.get("urtq_moe_reduce", 0) == 0, f"k2={k2}: expected fused launch, got {obs2}"
+        assert obs9.get("urtq_moe_route", 0) == 1 and obs9.get("urtq_moe_reduce", 0) == 1, f"k2={k2}: expected routed F32 ref, got {obs9}"
         results.append({"case": f"fused_k2_{k2}_M2_vs_M9", "active_slots": int(act2.sum().item()), "diff": 0})
 
     # 2. Tiny H=16, I=16 at decode M=1 and M=2 vs routed F32 M=9
@@ -538,7 +538,7 @@ def check_fused_down_reduce_contracts():
     w9 = torch.rand((9, topk), generator=gen, dtype=torch.float32).cuda() + 0.05
     out9, y9, ws9 = run_plan_poisoned(p_tiny, x9, ids9, w9, E, H, I, topk)
     obs9 = observe_moe_launches(p_tiny, x9, ids9, w9, ws9)["counts"]
-    assert obs9.get("utq_moe_route", 0) == 1 and obs9.get("utq_moe_reduce", 0) == 1
+    assert obs9.get("urtq_moe_route", 0) == 1 and obs9.get("urtq_moe_reduce", 0) == 1
     for m_dec in (1, 2):
         xm, im, wm = x9[:m_dec].contiguous(), ids9[:m_dec].contiguous(), w9[:m_dec].contiguous()
         outm, ym, wsm = run_plan_poisoned(p_tiny, xm, im, wm, E, H, I, topk)
@@ -548,9 +548,9 @@ def check_fused_down_reduce_contracts():
         assert bit_diff_count(outm, out9[:m_dec]) == 0, f"H=I=16 M={m_dec}: out bits differ"
         obsm = observe_moe_launches(p_tiny, xm, im, wm, wsm)["counts"]
         if is_hip or m_dec >= 2:
-            assert obsm.get("utq_moe_down_reduce_lo_r1", 0) == 1 and obsm.get("utq_moe_reduce", 0) == 0, f"H=I=16 M={m_dec}: {obsm}"
+            assert obsm.get("urtq_moe_down_reduce_lo_r1", 0) == 1 and obsm.get("urtq_moe_reduce", 0) == 0, f"H=I=16 M={m_dec}: {obsm}"
         else:
-            assert obsm.get("utq_moe_down_lo_r1", 0) == 1 and obsm.get("utq_moe_reduce", 0) == 1, f"H=I=16 M={m_dec}: {obsm}"
+            assert obsm.get("urtq_moe_down_lo_r1", 0) == 1 and obsm.get("urtq_moe_reduce", 0) == 1, f"H=I=16 M={m_dec}: {obsm}"
         results.append({"case": f"tiny_H16_I16_M{m_dec}", "active_slots": int(actm.sum().item()), "diff": 0})
 
     # 3. Max topk=32 (8 rounds of 4 slots) and non-multiple-of-4 topk=5 (1 full + 1 partial round)
@@ -576,8 +576,8 @@ def check_fused_down_reduce_contracts():
         assert bit_diff_count(out2, out9[:2]) == 0, f"{tag}: out bits differ"
         obs2 = observe_moe_launches(p_tk, x2, i2, w2, ws2)["counts"]
         obs9 = observe_moe_launches(p_tk, x9, ids9, w9, ws9)["counts"]
-        assert obs2.get("utq_moe_down_reduce_lo_r1", 0) == 1 and obs2.get("utq_moe_reduce", 0) == 0, f"{tag}: expected fused, got {obs2}"
-        assert obs9.get("utq_moe_route", 0) == 1 and obs9.get("utq_moe_reduce", 0) == 1, f"{tag}: expected routed ref, got {obs9}"
+        assert obs2.get("urtq_moe_down_reduce_lo_r1", 0) == 1 and obs2.get("urtq_moe_reduce", 0) == 0, f"{tag}: expected fused, got {obs2}"
+        assert obs9.get("urtq_moe_route", 0) == 1 and obs9.get("urtq_moe_reduce", 0) == 1, f"{tag}: expected routed ref, got {obs9}"
         results.append({"case": tag, "topk": topk, "active_slots": int(act2.sum().item()), "diff": 0})
 
     # 4. Fused CUDA/HIP graph capture + replay (uniform staged k2 <= 8, verifying both out and active FP32 y)
@@ -588,7 +588,7 @@ def check_fused_down_reduce_contracts():
     wg = torch.rand((M, topk), generator=gen, dtype=torch.float32).cuda() + 0.05
     ws_g = p_gr.workspace_bytes(M)
     obs_g = observe_moe_launches(p_gr, xg, idsg, wg, ws_g)["counts"]
-    assert obs_g.get("utq_moe_down_reduce_lo_r1", 0) == 1 and obs_g.get("utq_moe_reduce", 0) == 0, f"graph setup not fused: {obs_g}"
+    assert obs_g.get("urtq_moe_down_reduce_lo_r1", 0) == 1 and obs_g.get("urtq_moe_reduce", 0) == 0, f"graph setup not fused: {obs_g}"
     work_g = torch.full((max(ws_g, 256),), 0xFF, dtype=torch.uint8, device="cuda")
     out_g = torch.empty(M, H, dtype=torch.bfloat16, device="cuda")
     y_off_g = moe_y_offset(E, M * topk, I)
@@ -624,7 +624,7 @@ def check_fused_down_reduce_contracts():
             assert torch.equal(yg_rep[act_g], y_ref[act_g].view(torch.int32)), f"fused graph replay rep={rep}: active y differs"
     results.append({"case": "fused_graph_capture_replay_M2", "replays": 3, "diff": 0})
 
-    # 5. Concurrent execution of ONE Utq1MoePlan on two streams with separate poisoned workspaces (16 rounds)
+    # 5. Concurrent execution of ONE Urtq1MoePlan on two streams with separate poisoned workspaces (16 rounds)
     s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
     e_start, e1, e2 = torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()
     work1 = torch.empty(max(ws_g, 256), dtype=torch.uint8, device="cuda")
@@ -673,7 +673,7 @@ def pytest_generate_tests(metafunc):
     metafunc.parametrize("name", CHECKS)
 
 
-def test_utq_moe_ws21(name):
+def test_urtq_moe_ws21(name):
     CHECKS[name]()
 
 
@@ -683,7 +683,7 @@ def main():
     ap.add_argument("--gelu-dump")
     args = ap.parse_args()
     out = {"device": torch.cuda.get_device_name(0), "is_hip": bool(torch.version.hip),
-           "utq_so_path": _utq.__file__, "utq_so_sha256": file_sha256(_utq.__file__), "script_sha256": file_sha256(__file__)}
+           "urtq_so_path": _urtq.__file__, "urtq_so_sha256": file_sha256(_urtq.__file__), "script_sha256": file_sha256(__file__)}
     for name, check in CHECKS.items():
         out[name] = check(args.gelu_dump) if check is check_gelu_tanh_cross_silicon else check()
         print(f"[PASS] {name}: {len(out[name])} records", flush=True)
@@ -691,7 +691,7 @@ def main():
         print(f"  {row['case']:24s} sha256={row['sha256']}")
     if args.out:
         Path(args.out).write_text(json.dumps({**out, "status": "PASS"}, indent=2))
-    print(f"UTQ_MOE_WS21_PASS utq_so_sha256={out['utq_so_sha256']}")
+    print(f"URTQ_MOE_WS21_PASS urtq_so_sha256={out['urtq_so_sha256']}")
 
 
 if __name__ == "__main__":

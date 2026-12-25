@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Clean-room host C++17/C++20 tests of csrc/ guards, math, and ring CPU cores (not part of the package; needs g++).
 Compiles and runs real sources under csrc/ and tests/:
-  utq_guards        tests/utq_guards_host.cpp (checked int64 UTQ layouts, launch bounds, target matching)
-  utq_ring          tests/utq_ring_host.cpp (csrc/trellis_ring.cuh bit-window extraction across all UTQ rates)
-  utq_gfx11_wmma    tests/utq_gfx11_wmma_host.cpp (RDNA 3 / 3.5 wave32 WMMA lane layout across all 12 rates)
+  urtq_guards        tests/urtq_guards_host.cpp (checked int64 URTQ layouts, launch bounds, target matching)
+  urtq_ring          tests/urtq_ring_host.cpp (csrc/trellis_ring.cuh bit-window extraction across all URTQ rates)
+  urtq_gfx11_wmma    tests/urtq_gfx11_wmma_host.cpp (RDNA 3 / 3.5 wave32 WMMA lane layout across all 12 rates)
   native_fp_guards  tests/native_fp_guards_host.cpp (bit-exact FP8 E4M3fn, BF16 RNE, workspace invariants)
   bf16_math         csrc/pqx_bf16_math.cuh compiled whole with x86 FTZ/DAZ off and on (plus positive FTZ control)
-  utq_epi_spans     PqxEpiSpan / pqx_epi_span / pqx_epi_check_spans from csrc/utq/utq_guards.h at 64-bit addresses
+  urtq_epi_spans     PqxEpiSpan / pqx_epi_span / pqx_epi_check_spans from csrc/urtq/urtq_guards.h at 64-bit addresses
   ring_cpu          real csrc/ring/ring_cpu.cpp compiled with -DPQX_RING_HOST_TEST:
                     - pqx_ring_hash_core cross-checked bit-for-bit against an independent Python oracle
                     - pqx_ring_gather_sync_core coalesced pread & multithreaded worker pool
@@ -176,7 +176,7 @@ EPI_SPANS_HARNESS = r'''
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include "utq/utq_guards.h"
+#include "urtq/urtq_guards.h"
 
 static int fails = 0, cases = 0;
 static void expect(bool ok, const char* what)
@@ -229,7 +229,7 @@ int main()
     };
     expect(pqx_epi_check_spans(w_wrap, 1, r, 0) != nullptr, "address wrap refused");
 
-    std::printf("UTQ_EPI_SPANS cases=%d fail=%d\n", cases, fails);
+    std::printf("URTQ_EPI_SPANS cases=%d fail=%d\n", cases, fails);
     return fails == 0 ? 0 : 1;
 }
 '''
@@ -626,24 +626,24 @@ def main() -> int:
         td = Path(td_str)
         bf16_src = td / "bf16_math_host.cpp"
         bf16_src.write_text(BF16_MATH_HARNESS, encoding="utf-8")
-        epi_src = td / "utq_epi_spans_host.cpp"
+        epi_src = td / "urtq_epi_spans_host.cpp"
         epi_src.write_text(EPI_SPANS_HARNESS, encoding="utf-8")
         ring_src = td / "ring_cpu_host.cpp"
         ring_src.write_text(RING_CPU_HARNESS, encoding="utf-8")
         ring_data = td / "ring_gather.bin"
 
         suites = [
-            ("utq_guards", [root / "tests/utq_guards_host.cpp"],
+            ("urtq_guards", [root / "tests/urtq_guards_host.cpp"],
              ["-O3", "-std=c++17", "-DPQX_COMPAT_HOST_TEST", "-DPQX_BF16_HOST_TEST", "-I", csrc_inc], []),
-            ("utq_ring", [root / "tests/utq_ring_host.cpp"],
+            ("urtq_ring", [root / "tests/urtq_ring_host.cpp"],
              ["-O3", "-std=c++17", "-DPQX_COMPAT_HOST_TEST", "-I", csrc_inc], []),
-            ("utq_gfx11_wmma", [root / "tests/utq_gfx11_wmma_host.cpp"],
+            ("urtq_gfx11_wmma", [root / "tests/urtq_gfx11_wmma_host.cpp"],
              ["-O3", "-std=c++20", "-DPQX_COMPAT_HOST_TEST", "-DPQX_BF16_HOST_TEST", "-I", csrc_inc], []),
             ("native_fp_guards", [root / "tests/native_fp_guards_host.cpp"],
              ["-O3", "-std=c++17", "-I", csrc_inc], []),
             ("bf16_math", [bf16_src],
              ["-O3", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-DPQX_BF16_HOST_TEST", "-DPQX_COMPAT_HOST_TEST", "-I", csrc_inc], []),
-            ("utq_epi_spans", [epi_src],
+            ("urtq_epi_spans", [epi_src],
              ["-O3", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", csrc_inc], []),
             ("ring_cpu", [root / "csrc/ring/ring_cpu.cpp", ring_src],
              ["-O3", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-DPQX_RING_HOST_TEST", "-pthread", "-I", csrc_inc], [str(ring_data)]),

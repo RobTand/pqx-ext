@@ -2,20 +2,20 @@
 
 // SPDX-License-Identifier: MIT
 // Single authoritative WMMA lane-layout and RDNA 3 / 3.5 (gfx11) half-wave exchange helpers.
-// Shared directly between device kernels (utq_mma.cuh, utq_moe.cuh) and the host symbolic verifier
-// (tests/utq_gfx11_wmma_host.cpp) so the test exercises production indexing with zero copy-paste drift.
+// Shared directly between device kernels (urtq_mma.cuh, urtq_moe.cuh) and the host symbolic verifier
+// (tests/urtq_gfx11_wmma_host.cpp) so the test exercises production indexing with zero copy-paste drift.
 
 #include <cstdint>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
-#define UTQ_WMMA_HD __host__ __device__ __forceinline__
+#define URTQ_WMMA_HD __host__ __device__ __forceinline__
 #else
-#define UTQ_WMMA_HD inline
+#define URTQ_WMMA_HD inline
 #endif
 
 // Fragment element j in [0..7] of warp tile accumulator -> (row, col) in [0..15] x [0..15].
 template <bool Hip, bool Gfx11>
-UTQ_WMMA_HD void utq_acc_pos_arch(int lane, int j, int& r, int& c)
+URTQ_WMMA_HD void urtq_acc_pos_arch(int lane, int j, int& r, int& c)
 {
     if constexpr (Hip)
     {
@@ -33,7 +33,7 @@ UTQ_WMMA_HD void utq_acc_pos_arch(int lane, int j, int& r, int& c)
 }
 
 // HIP WMMA B-fragment ring stream position for lane L (col = L & 15, half-wave k = 8*(L >> 4) + 2*j..+1).
-UTQ_WMMA_HD int utq_hip_wmma_b_stream_pos(int lane, int j)
+URTQ_WMMA_HD int urtq_hip_wmma_b_stream_pos(int lane, int j)
 {
     const int n = lane & 15;
     const int pi = 4 * (lane >> 4) + j;
@@ -42,7 +42,7 @@ UTQ_WMMA_HD int utq_hip_wmma_b_stream_pos(int lane, int j)
 
 // RDNA 3 / 3.5 (gfx11) half-wave B exchange: combine this lane's 4 half2 words (bh) with peer (lane ^ 16)
 // into 8 half2 words ordered k = 0..7 in b16[0..3] and k = 8..15 in b16[4..7] for both wave halves.
-UTQ_WMMA_HD void utq_gfx11_combine_b16(int lane, const uint32_t bh[4], const uint32_t peer[4], uint32_t b16[8])
+URTQ_WMMA_HD void urtq_gfx11_combine_b16(int lane, const uint32_t bh[4], const uint32_t peer[4], uint32_t b16[8])
 {
     const bool hi = (lane & 16) != 0;
     #pragma unroll
@@ -54,5 +54,5 @@ UTQ_WMMA_HD void utq_gfx11_combine_b16(int lane, const uint32_t bh[4], const uin
 }
 
 // RDNA 3 / 3.5 (gfx11) LDS A-operand coordinates for warp m-tile m, k-tile ks, lane L.
-UTQ_WMMA_HD int utq_gfx11_a_row(int m, int lane) { return 16 * m + (lane & 15); }
-UTQ_WMMA_HD int utq_gfx11_a_col(int ks) { return 16 * ks; }
+URTQ_WMMA_HD int urtq_gfx11_a_row(int m, int lane) { return 16 * m + (lane & 15); }
+URTQ_WMMA_HD int urtq_gfx11_a_col(int ks) { return 16 * ks; }

@@ -5,35 +5,35 @@
   "csrc/native_fp/native_fp_guards.h": "39835f7971f8166c5a52768f064a313256b73c7bb09fdf09e4a13e2c162ddeff",
   "csrc/native_fp/native_fp_host.cu": "8656bc23545da71e259c0730c4264288b4f9cdcc10b894535f283673978e2102",
   "csrc/native_fp/native_fp_kernels.cuh": "c27f208936b1b6c376203ba68b6ad87831491daf7a17fc7a2aba0bc080adf44a",
-  "csrc/native_fp/native_fp_moe.cuh": "dd62546f43239f4afd36b20c6a76a44c030d76a6adb500317e9353430746fe36",
+  "csrc/native_fp/native_fp_moe.cuh": "e68afd0dc2b31bbc4030bb348fe6b289e1704aef05507a29618ac51c998ebb01",
   "csrc/native_fp/native_fp_plan.h": "3c88813897a8cc17a40a0becc21c362ed71b64e02df204953e15d1f77246b8d5",
-  "csrc/pqx_bf16_math.cuh": "f2134e12d4eb2b1cfcb90fcc2ee9d6eb4d66a493f10102c810bdb48f714fc515",
-  "csrc/pqx_compat.cuh": "2e8faac932da91e35d5c065edc491a950acd5abf4ac25dfe0c2cf03adaefadc3",
+  "csrc/pqx_bf16_math.cuh": "eba9cabc1aedeec31c70101b4b0c23417bde88fe7fa4a1c95853f873fd95db62",
+  "csrc/pqx_compat.cuh": "0b7deef694956c089d33d97f3feaf28e282f46c21ab161e01b9d8747292cf7c7",
   "csrc/ring/ring_bind.cpp": "6b6c5b09c22d472ef8435e21b94b34d1ca20faa67180abd7ae192ddd6dc83058",
   "csrc/ring/ring_cpu.cpp": "a0e43a46413d5f05a4342b0e1c2a90369840ed910d90c42ec64b480caf206ba2",
   "csrc/ring/ring_gpu.cu": "68318547ed1f4aeba885cdfca1e789d91b16008170815bf5c6b8ce201775d69c",
   "csrc/ring/ring_plan.h": "2824a78f8b422c5221925346bdb6ffb89dbc039aa8ee0c897ef7a9c09845e1e3",
-  "csrc/trellis_ring.cuh": "c5d983df70c7f59c61575a1830dfb68c77a73f7a2c59a6d0a6954f20a7bdeb52",
-  "csrc/utq/utq_act.cuh": "926b1cd34751cd3f30769cb528ba5a1b22a66608581c3d56088951324052ec32",
-  "csrc/utq/utq_bind.cpp": "6a6e7eec624b67d1070bed7b449158a1b6f87dde7916981c045ee3303ccc5de4",
-  "csrc/utq/utq_codeword.cuh": "dbf3d43b58388220c31e7e9ea5e879d35fe5b1b71704ec140d3b3dbf1f42986a",
-  "csrc/utq/utq_columns.cuh": "a7931a2e0338383621aa00e3c33dcc36ccdc1438fc5940226689736c2f70b6dc",
-  "csrc/utq/utq_gemv.cuh": "b91ed4976ab8e98ea59d5a5cf0aab2b5aa127ee5a8e02c11061fa2a84a78efff",
-  "csrc/utq/utq_guards.h": "504ee04082c2a1b662e8269d6f72fb987eecba0aeba8b0217921a65a48794d03",
-  "csrc/utq/utq_host.cu": "7235afa2fa2e915caebb31e65c10962bacf69dc39b31ecf59e4520cc5c70b816",
-  "csrc/utq/utq_leaf.h": "c2328d3667083ff6bf064a1f8b54b1a22f5d04303d3dbefd236b9b60d2510a59",
-  "csrc/utq/utq_mma.cuh": "cc8a53a83709ea223ee396018221fb56469449e902234b4660a275bbc5eb805f",
-  "csrc/utq/utq_moe.cuh": "cfc101c0022d82eb5f512841e9812ea4056335edc1530dbc2b65fcaef6049325",
-  "csrc/utq/utq_params.cuh": "f2a246213ed52d43b3c4da821019a4d9075d44eb55e43c4896c2ef1b3b02951a",
-  "csrc/utq/utq_plan.h": "376a68939ef5c82f17829e4b07c9042db5e4479e9c9c3beffd882874d815504d",
-  "csrc/utq/utq_prefill.cuh": "19fa7ebed1550228591f4c2ce2b8dd0bbc7d165ba329ee3dce7283d167bd33b4",
-  "csrc/utq/utq_target.h": "9f78da145fb3c9c14538196c10444b9527e0e21a35ed5f0ed1b568afa1a7c31c",
-  "csrc/utq/utq_tile.cuh": "1ef1fccc3bda601cdddabc56ba7243d24f58416b7e53f340ba11e5d2ade74b4a",
-  "csrc/utq/utq_wmma_layout.h": "f2fec002766b923f0633bfb3bfcbc5106e8b555e62b898c862128dbe04da2cdc",
-  "csrc/utq_encode/utq_encode_bind.cpp": "23a647bde636dba2c2e6b288dd361c871cdb2578f3d552fb530964804b006782",
-  "csrc/utq_encode/utq_encode_host.cu": "17e413b78ab1bb235ea4b4e55c04294d793e589904bbfa1bedc02adfe184d910",
-  "csrc/utq_encode/utq_encode_plan.h": "34eed41cb697ce3a7406a688e5035e6666069a0c556a04ac7b021e2733da8e1e",
-  "csrc/utq_encode/utq_viterbi.cuh": "d3cf3dcd14d436c78325ab91f037cab3592ec91bf24b26507fc4b28360e50479"
+  "csrc/trellis_ring.cuh": "965b6be5e998f702eef998a20e994f88793e02321aa1cd0a98eb20f4150970a7",
+  "csrc/urtq/urtq_act.cuh": "c902fb0fdf15679eb7a0bd4d76dc765622a6037eca0ad1f4bbe843732039cdc0",
+  "csrc/urtq/urtq_bind.cpp": "e34b813f6b0c74d098dd492f45efd3dabb5219fb2e738d5ff2893ab32407d8b4",
+  "csrc/urtq/urtq_codeword.cuh": "c12cdf7e46c29cba65bf4e56259ce3735e41dad70f60c335425347b213a929be",
+  "csrc/urtq/urtq_columns.cuh": "7f9d70dd2d51e6804d7b3091fc02a5cd7ee1906aeaca76676e2f2816d3f76a2c",
+  "csrc/urtq/urtq_gemv.cuh": "c1692e29446d13c9132d2f75b5e7ec30bce8607b6568ab342702351318ba7018",
+  "csrc/urtq/urtq_guards.h": "de878747229b39808b9d82a5a0eca88307156a938beee439b6c3b45eac1157c2",
+  "csrc/urtq/urtq_host.cu": "51a54615d22befdf4ced1d85b0f07c2577333a06f2e88b88c045334895d64273",
+  "csrc/urtq/urtq_leaf.h": "31bc878bc9398261f74ec798c0bc331ef4b253d8c96c473b21774fb8b84a7f77",
+  "csrc/urtq/urtq_mma.cuh": "de8e6f2f49158ebc9a403996035844800f8cb373de8c0dc3a936bc380fcb377c",
+  "csrc/urtq/urtq_moe.cuh": "46542fea75664e2ca6601c26c4effd2f6e675dc8d6936d78d34ee37257d66197",
+  "csrc/urtq/urtq_params.cuh": "ee3ae58d9316ba4e1a23c7b1295be3a40210ac13f791a7b1f4f4c9d36ebc18e3",
+  "csrc/urtq/urtq_plan.h": "84b63125fd86d74f231ca74116a1d7fb86da7c0d132315d6b40f2538088fd915",
+  "csrc/urtq/urtq_prefill.cuh": "22645ecb0c3cf9da1c480fb0a8a6815b65d5475dbf2c2d594356a18960b725d0",
+  "csrc/urtq/urtq_target.h": "4ab30506e8a5c9bfb64b341fc75be16aa6ab12daf2aa8dccbafefa4687469ff1",
+  "csrc/urtq/urtq_tile.cuh": "c010d6a846757cfb5819f8094b6b6de3b9cc2367ca609a5e73bd403a66b0a32a",
+  "csrc/urtq/urtq_wmma_layout.h": "db7180ed7a328154488d3ce940d4417900869bbe819099311c896dc5f97045db",
+  "csrc/urtq_encode/urtq_encode_bind.cpp": "cd1b8adfbc0af832f9cbabb3e360d0f02961dfba96bff20a4139b4749ee89e1f",
+  "csrc/urtq_encode/urtq_encode_host.cu": "6bb7413007fa4f8a7e5b61c23d8eafbe4136a311cc78c086855239c6785085aa",
+  "csrc/urtq_encode/urtq_encode_plan.h": "e9e6eb091dcb8b5bd74c4be11a320aee6992a6a8110ee2a44c8725b16eaae3b6",
+  "csrc/urtq_encode/urtq_viterbi.cuh": "90943119f1b2a468b04784772903fe582bed1277664a68a903f6adefd1ae6580"
  },
  "include_dirs": [
   "csrc"
@@ -44,10 +44,10 @@
   "csrc/ring/ring_bind.cpp": "6b6c5b09c22d472ef8435e21b94b34d1ca20faa67180abd7ae192ddd6dc83058",
   "csrc/ring/ring_cpu.cpp": "a0e43a46413d5f05a4342b0e1c2a90369840ed910d90c42ec64b480caf206ba2",
   "csrc/ring/ring_gpu.cu": "68318547ed1f4aeba885cdfca1e789d91b16008170815bf5c6b8ce201775d69c",
-  "csrc/utq/utq_bind.cpp": "6a6e7eec624b67d1070bed7b449158a1b6f87dde7916981c045ee3303ccc5de4",
-  "csrc/utq/utq_host.cu": "7235afa2fa2e915caebb31e65c10962bacf69dc39b31ecf59e4520cc5c70b816",
-  "csrc/utq_encode/utq_encode_bind.cpp": "23a647bde636dba2c2e6b288dd361c871cdb2578f3d552fb530964804b006782",
-  "csrc/utq_encode/utq_encode_host.cu": "17e413b78ab1bb235ea4b4e55c04294d793e589904bbfa1bedc02adfe184d910"
+  "csrc/urtq/urtq_bind.cpp": "e34b813f6b0c74d098dd492f45efd3dabb5219fb2e738d5ff2893ab32407d8b4",
+  "csrc/urtq/urtq_host.cu": "51a54615d22befdf4ced1d85b0f07c2577333a06f2e88b88c045334895d64273",
+  "csrc/urtq_encode/urtq_encode_bind.cpp": "cd1b8adfbc0af832f9cbabb3e360d0f02961dfba96bff20a4139b4749ee89e1f",
+  "csrc/urtq_encode/urtq_encode_host.cu": "6bb7413007fa4f8a7e5b61c23d8eafbe4136a311cc78c086855239c6785085aa"
  },
  "sources": {
   "native_fp": [
@@ -59,14 +59,14 @@
    "csrc/ring/ring_cpu.cpp",
    "csrc/ring/ring_gpu.cu"
   ],
-  "utq": [
-   "csrc/utq/utq_bind.cpp",
-   "csrc/utq/utq_host.cu"
+  "urtq": [
+   "csrc/urtq/urtq_bind.cpp",
+   "csrc/urtq/urtq_host.cu"
   ],
-  "utq_encode": [
-   "csrc/utq_encode/utq_encode_bind.cpp",
-   "csrc/utq_encode/utq_encode_host.cu"
+  "urtq_encode": [
+   "csrc/urtq_encode/urtq_encode_bind.cpp",
+   "csrc/urtq_encode/urtq_encode_host.cu"
   ]
  },
- "version": "0.3.0"
+ "version": "0.4.0"
 }

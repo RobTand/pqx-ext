@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PrismaQuant Contributors
 //
-// Platform compatibility layer for pqx_ext kernels (csrc/utq/, csrc/utq_encode/, csrc/native_fp/, csrc/ring/):
+// Platform compatibility layer for pqx_ext kernels (csrc/urtq/, csrc/urtq_encode/, csrc/native_fp/, csrc/ring/):
 // standard CUDA PTX (nvcc) and AMD HIP/ROCm builtins (hipcc, RDNA wave32). This is the sole file in csrc/
 // permitted to contain inline PTX asm or __builtin_amdgcn_* intrinsics.
 //
@@ -292,7 +292,7 @@ __device__ __forceinline__ T pqx_shfl_up(T v, int delta)
 #endif
 }
 
-// Targets with native FP8, INT8, and 4-bit matrix instructions used by utq/utq_act.cuh (sm_121a and gfx1201).
+// Targets with native FP8, INT8, and 4-bit matrix instructions used by urtq/urtq_act.cuh (sm_121a and gfx1201).
 #if (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1210) || (PQX_HIP && defined(__gfx1201__))
     #define PQX_ACT_NATIVE 1
 #else

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 PrismaQuant Contributors
 //
-// UTQ1 circular 16-bit bit-window extraction helpers for 16x16 trellis tiles.
+// URTQ1 circular 16-bit bit-window extraction helpers for 16x16 trellis tiles.
 // A 16x16 tile at half-bit rate k2 in {2..14, 16} (1.0..7.0 and 8.0 bpp) stores 128 * k2 bits in a circular
 // MSB-first ring of 4 * k2 uint32 words. Window t in [0, 255] spans the 16 bits ending at bit offset
 // E(t) = ((t + 1) * k2) >> 1 (modulo 128 * k2). Each 32-lane warp assigns lane L positions 8L..8L+7 matching

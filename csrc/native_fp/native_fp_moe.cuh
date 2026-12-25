@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 // Zero-spill fused MoE kernels for pqx_ext._native_fp supporting homogeneous and
 // heterogeneous per-expert codec tables (fp8_e4m3 channel/block, bf16, fp16)
-// and hybrid UTQ1+NativeFP composition via g2l (-1 skips remote/other-codec experts) + accumulate flag.
+// and hybrid URTQ1+NativeFP composition via g2l (-1 skips remote/other-codec experts) + accumulate flag.
 
 #include "native_fp/native_fp_kernels.cuh"
 
@@ -237,7 +237,7 @@ __global__ void nfp_moe_decode_down(NfpMoeParams p)
     }
 }
 
-// Deterministic FP32 weighted scatter-reduce across topk slots (supports accumulate=1 for hybrid UTQ1+NativeFP).
+// Deterministic FP32 weighted scatter-reduce across topk slots (supports accumulate=1 for hybrid URTQ1+NativeFP).
 // Grid: (M, ceil(H / 256)), Block: 256.
 __global__ void nfp_moe_scatter_reduce(NfpMoeParams p)
 {
