@@ -1074,7 +1074,7 @@ static int64_t ceil_to(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
 Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
                            const std::vector<int64_t>& codec, const std::vector<int64_t>& k2, const std::vector<int64_t>& rotation,
                            const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
-                           bool reference, double h16_density)
+                           bool reference)
 {
     const char* who = "Urtq1MoePlan";
     TORCH_CHECK(activation == "silu" || activation == "gelu_tanh" || activation == "relu2_no_mul", who,
@@ -1085,9 +1085,7 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
                 ": limit must be 0, or a finite positive FP32 value with silu");
     limit_ = lf;
     TORCH_CHECK(!reference || act_ == kUrtqActSilu, who, ": reference boundaries need silu");
-    TORCH_CHECK(h16_density >= 0.0, who, ": h16_density must be >= 0");
     reference_ = reference;
-    h16_density_ = h16_density;
     R_ = act_ == kUrtqActRelu2 ? 2 : 3;
     const size_t n = trellises.size();
     TORCH_CHECK(n > 0 && n % R_ == 0 && su.size() == n && sv.size() == n && codec.size() == n && k2.size() == n &&

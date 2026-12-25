@@ -34,7 +34,7 @@ def exact_layout_bytes(E: int, H: int, I: int, topk: int, M: int, max_pass: int,
     S, Ia, hp = pass_rows * topk, (I + 127) // 128 * 128, (H + 127) // 128 * 128
     y = align256((E + 1) * 4) + align256(S * 4) + align256(S * 8) + align256(S * Ia * 4)
     a16 = y + align256(S * H * 4)
-    if M <= 8 or M * topk <= 4 * E:
+    if M <= 8 or M * topk <= 3 * E:
         return a16
     gu_a16 = pass_rows * hp * 2 if shared_su_mode == 2 else S * hp * 2 if shared_su_mode == 1 else S * (R - 1) * hp * 2
     return max(y + align256(gu_a16), a16 + align256(S * Ia * 2))
