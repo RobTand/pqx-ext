@@ -10,8 +10,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("_codeword_into", &urtq_codeword_into, py::arg("out"));
     py::class_<Urtq1LinearPlan>(m, "Urtq1LinearPlan")
         .def(py::init<const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
-                      const std::vector<int64_t>&, const std::vector<std::string>&>(),
-             py::arg("trellises"), py::arg("su"), py::arg("sv"), py::arg("k2"), py::arg("act") = std::vector<std::string>{})
+                      const std::vector<int64_t>&, const std::vector<std::string>&, bool>(),
+             py::arg("trellises"), py::arg("su"), py::arg("sv"), py::arg("k2"), py::arg("act") = std::vector<std::string>{},
+             py::arg("grouped") = false)
         .def("activation_formats", &Urtq1LinearPlan::activation_formats, py::arg("rows") = -1)
         .def("workspace_bytes", &Urtq1LinearPlan::workspace_bytes, py::arg("rows"), py::arg("selected"))
         .def("run_into", &Urtq1LinearPlan::run_into, py::arg("x"), py::arg("out"), py::arg("work"), py::arg("bias") = py::none())

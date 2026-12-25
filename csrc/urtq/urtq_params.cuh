@@ -15,13 +15,14 @@
 struct UrtqLinearParams
 {
     UrtqLeaf leaf[kUrtqMaxLeaves];
-    const uint16_t* x;              // [M, K] F16 or BF16
+    const uint16_t* x;              // [M, ldx] F16 or BF16: leaf L reads the K columns at L.su_idx * x_group
     const void* bias;               // [n_total] in the output dtype, or null
     void* out;                      // [M, n_total]
     float* partials;                // [ksplit, M, p_cols] (ksplit > 1; p_cols = n_total for whole plans, urtq_total_n for sub-plans), else null
     int32_t* row_exp;               // [num_su, M] (MMA), else null
     uint16_t* a16;                  // [num_su, M, lda] FP16 operands RN16(RN32(x * su) * 2^-e) (H16), else null
     int m, k, num_leaves, num_su, ksplit, x_bf16, out_fmt, n_total, total_groups;
+    int ldx, x_group;               // shared input: K, 0. Grouped plan (one input per leaf): num_leaves * K, K
     int lda, row_base, h16;         // row stride of a16; first row of this launch (row-chunked tile grids); h16: the reduce applies mode H16
 };
 

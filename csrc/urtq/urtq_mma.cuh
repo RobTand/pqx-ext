@@ -90,7 +90,7 @@ __device__ __forceinline__ void urtq_row_exp_row(const UrtqLinearParams& p, int6
                                                  uint32_t (&s_max)[kUrtqWarps], uint32_t (&s_bad)[kUrtqWarps], int& s_e,
                                                  uint4* s_x)
 {
-    const uint4* xr = reinterpret_cast<const uint4*>(p.x + row * p.k);
+    const uint4* xr = reinterpret_cast<const uint4*>(p.x + row * p.ldx + static_cast<int64_t>(s_beg) * p.x_group);   // grouped: one su per block
     const int64_t nvec = p.k / 8;
     const int64_t v0 = threadIdx.x;
     const int64_t v1 = threadIdx.x + kUrtqThreads;

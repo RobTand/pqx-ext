@@ -504,8 +504,10 @@ __device__ __forceinline__ float urtq_moe_act(const UrtqMoeParams& p, int64_t s,
         const float v = pqx_bf16_fmul(s, uv);
         return pqx_bf16_fnan(pqx_bf16_fbits(v)) ? pqx_bf16_ffrom(kPqxMoeQNaN) : v;
     }
-    if (p.reference) return urtq_moe_rn_bf16(pqx_moe_swiglu_one(urtq_moe_rn_bf16(gv), urtq_moe_rn_bf16(uv), p.limit, urtq_moe_weight(p, s)));
-    return pqx_moe_swiglu_one(gv, uv, p.limit, 1.0f);
+    float w = 1.0f;
+    if (p.reference) { gv = urtq_moe_rn_bf16(gv); uv = urtq_moe_rn_bf16(uv); w = urtq_moe_weight(p, s); }
+    const float v = pqx_moe_swiglu_one(gv, uv, p.limit, w);           // one call: a second one stops the unroll of the HIP callers
+    return p.reference ? urtq_moe_rn_bf16(v) : v;
 }
 
 // ---------------------------------------------------------------- staged decode (p.staged: every role URTQ)

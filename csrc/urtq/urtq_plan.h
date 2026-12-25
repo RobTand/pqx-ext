@@ -21,7 +21,7 @@ class Urtq1LinearPlan
 {
 public:
     Urtq1LinearPlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su,
-                    const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2, const std::vector<std::string>& act = {});
+                    const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2, const std::vector<std::string>& act = {}, bool grouped = false);
     // The prefill activation format that each leaf executes in a call of `rows` rows: the requested one, or bf16 (A16) when this
     // device has no kernel for it or the call has at most kUrtqMBlas rows. rows = -1: a long call
     std::vector<std::string> activation_formats(int64_t rows = -1) const;
@@ -48,6 +48,7 @@ private:
     int act_[kUrtqMaxLeaves] = {};                   // UrtqActMode (urtq_act.cuh)
     int32_t leaf_exp_[kUrtqMaxLeaves] = {};           // el of the FP8 and NVFP4 leaves
     int64_t stride_ = 0;                            // columns of an output row
+    bool grouped_ = false;                          // x is [M, num_leaves K] and leaf i reads columns [i K, (i + 1) K)
     int64_t split_tile_cols_ = 0;                   // whole-plan 128-col tile count for split-K parity on A16 sub-plans
     void prepare(Call& c, const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias, int64_t width) const;
     std::vector<at::Tensor> trellises_, su_, sv_;
