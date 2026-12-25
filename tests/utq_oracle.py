@@ -1080,7 +1080,7 @@ class MoeCase:
     def run(self, x, ids, w):
         M = x.shape[0]
         out = torch.empty(M, self.H, dtype=x.dtype, device=DEV)
-        work = torch.empty(max(self.plan.workspace_bytes(M), 1), dtype=torch.uint8, device=DEV)
+        work = torch.full((max(self.plan.workspace_bytes(M), 1),), 0xFF, dtype=torch.uint8, device=DEV)
         self.plan.run_into(x, ids, w, out, work)
         torch.cuda.synchronize()
         return out, work
@@ -1089,19 +1089,14 @@ class MoeCase:
         """Ratios (each <= 1 to pass) of act, y and out against their bounds, and the cast class of out."""
         M, S = x.shape[0], x.shape[0] * self.topk
         mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Utq1MoePlan::moe_h16
-        is_hip = getattr(torch.version, "hip", None) is not None
-        direct_decode = (mode == "F32") and (M == 1 or (M <= 8 and (4 * S < self.E if is_hip else 4 * S <= self.E)))
-        fused_down = direct_decode and self.staged and self.k2_max <= 8 and (is_hip or M >= 2)
         xs, ids_np, ws = f64(x), ids.cpu().numpy().astype(np.int64).reshape(-1), f64(w).reshape(-1)
         a_off, y_off = moe_layout(self.E, S, self.Ia)
         act_f32 = work[a_off:a_off + S * self.Ia * 4].view(torch.float32).view(S, self.Ia).cpu().numpy()
-        ydev_f32 = None if fused_down else work[y_off:y_off + S * self.H * 4].view(torch.float32).view(S, self.H).cpu().numpy()
+        ydev_f32 = work[y_off:y_off + S * self.H * 4].view(torch.float32).view(S, self.H).cpu().numpy()
         gid = ids_np
         loc = np.where((gid >= 0) & (gid < self.Eg), self.g2l[np.clip(gid, 0, self.Eg - 1)], -1)
         active = (loc >= 0) & (ws != 0)
         r_act, r_y = [np.zeros(1)], [np.zeros(1)]
-        y_ref = np.zeros((S, self.H), dtype=np.float64) if fused_down else None
-        ey_ref = np.zeros((S, self.H), dtype=np.float64) if fused_down else None
         pad_ok, worst = True, {"r": -1.0}
         for l in np.unique(loc[active]):
             s = np.flatnonzero(active & (loc == l))
@@ -1124,22 +1119,13 @@ class MoeCase:
                                  silu_u_g=float(silu64(u[i, n]) * g[i, n]))
             pad_ok = pad_ok and bool((act_s[:, self.I:] == 0).all())
             y, ey = self.roles[l * self.R + self.R - 1].eval(act_s[:, :self.I], mode)
-            if fused_down:
-                y_ref[s] = y
-                ey_ref[s] = ey
-            else:
-                ydev_s = ydev_f32[s].astype(np.float64)
-                r_y.append(ratios(ydev_s, y, ey).reshape(-1) if classes_ok(ydev_s, y) else np.array([np.inf]))
+            ydev_s = ydev_f32[s].astype(np.float64)
+            r_y.append(ratios(ydev_s, y, ey).reshape(-1) if classes_ok(ydev_s, y) else np.array([np.inf]))
         wy = np.zeros((S, self.H), dtype=np.float64)
-        wy_src = y_ref if fused_down else ydev_f32.astype(np.float64)
-        wy[active] = ws[active, None] * wy_src[active]
+        wy[active] = ws[active, None] * ydev_f32.astype(np.float64)[active]
         wy = wy.reshape(M, self.topk, self.H)
         ref_out = wy.sum(1)
         b = gamma(2 * self.topk) * np.abs(wy).sum(1)
-        if fused_down:
-            wey = np.zeros((S, self.H), dtype=np.float64)
-            wey[active] = np.abs(ws[active, None]) * ey_ref[active]
-            b = b + wey.reshape(M, self.topk, self.H).sum(1)
         xdt = "bf16" if x.dtype == torch.bfloat16 else "f16"
         top = 65520.0 if xdt == "f16" else 3.3961e38
         o = f64(out)
@@ -1272,6 +1258,44 @@ def v6m(ref, fixtures):
         r = moe_run_check(sat, rng, M, "f16")
         ok = ok and r["pass"] and r["saturated"] > 0
         rows.append({"case": "saturation (f16 out)", "M": M, **r})
+    # Exact bitwise parity of active FP32 y slots and final out: fused direct-slot (M=2, 4*S=32 < E=64) vs routed unfused F32 (M=9, S=36 <= 4*E=256)
+    fused_case = MoeCase(ref, rng, E=64, Eg=68, H=256, I=256, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[2, 5, 8])
+    xf = rand_x(rng, 9, 256, "bf16")
+    ids_f_np = rng.integers(0, 64, (9, 4), dtype=np.int32)
+    ids_f_np[0] = np.array([7, 7, -1, 66], dtype=np.int32)                  # duplicate + invalid + remote
+    ids_f_np[1] = np.array([0, 63, 19, 19], dtype=np.int32)
+    wf_np = rng.uniform(0.1, 1.0, (9, 4)).astype(np.float32)
+    wf_np[1, 2] = 0.0                                                       # zero-weight inactive slot
+    ids_f = torch.from_numpy(ids_f_np).to(DEV)
+    wf = torch.from_numpy(wf_np).to(DEV)
+    out_r9, work_r9 = fused_case.run(xf, ids_f, wf)
+    chk_r9 = fused_case.check(xf, ids_f, wf, out_r9, work_r9)
+    out_f2, work_f2 = fused_case.run(xf[:2].contiguous(), ids_f[:2].contiguous(), wf[:2].contiguous())
+    chk_f2 = fused_case.check(xf[:2].contiguous(), ids_f[:2].contiguous(), wf[:2].contiguous(), out_f2, work_f2)
+    _, y_off_r9 = moe_layout(fused_case.E, 9 * fused_case.topk, fused_case.Ia)
+    _, y_off_f2 = moe_layout(fused_case.E, 2 * fused_case.topk, fused_case.Ia)
+    y_r9_i32 = work_r9[y_off_r9:y_off_r9 + 9 * fused_case.topk * fused_case.H * 4].view(torch.int32).view(9 * fused_case.topk, fused_case.H).cpu().numpy()
+    y_f2_i32 = work_f2[y_off_f2:y_off_f2 + 2 * fused_case.topk * fused_case.H * 4].view(torch.int32).view(2 * fused_case.topk, fused_case.H).cpu().numpy()
+    gid2 = ids_f_np[:2].astype(np.int64).reshape(-1)
+    loc2 = np.where((gid2 >= 0) & (gid2 < fused_case.Eg), fused_case.g2l[np.clip(gid2, 0, fused_case.Eg - 1)], -1)
+    act2 = (loc2 >= 0) & (wf_np[:2].reshape(-1) != 0.0)
+    y_bit_exact = bool(act2.any() and np.array_equal(y_f2_i32[act2], y_r9_i32[:2 * fused_case.topk][act2]))
+    out_bit_exact = bool(torch.equal(out_f2.view(torch.int16), out_r9[:2].view(torch.int16)))
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof_f2:
+        torch.cuda.synchronize()
+        fused_case.plan.run_into(xf[:2].contiguous(), ids_f[:2].contiguous(), wf[:2].contiguous(), out_f2, work_f2)
+        torch.cuda.synchronize()
+        if getattr(torch.version, "hip", None) is not None:
+            time.sleep(0.005)
+    f2_evts = [e.name for e in prof_f2.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    fused_launched = any("utq_moe_down_reduce_lo_r1" in n for n in f2_evts) and not any("utq_moe_reduce" in n for n in f2_evts)
+    fused_parity_ok = (chk_f2["act"] <= 1 and chk_f2["y"] <= 1 and chk_f2["out"] <= 1 and chk_f2["pad_zero"] and chk_f2["cast_class"]
+                       and chk_r9["act"] <= 1 and chk_r9["y"] <= 1 and chk_r9["out"] <= 1 and chk_r9["pad_zero"] and chk_r9["cast_class"]
+                       and y_bit_exact and out_bit_exact and fused_launched)
+    ok = ok and fused_parity_ok
+    rows.append({"case": "fused_direct_vs_routed_bitwise", "M": 2, "M_routed": 9, "y_bit_exact": y_bit_exact,
+                 "out_bit_exact": out_bit_exact, "fused_launched": fused_launched, "active_slots": int(act2.sum()),
+                 "y_ratio": chk_f2["y"], "out_ratio": chk_f2["out"], "pass": bool(fused_parity_ok)})
     table = MoeCase(ref, rng, E=32, Eg=32, H=128, I=128, topk=4, act="silu", limit=0.0, codecs=[1], rots=[0], k2s=[8]).exact_table_bytes()
     table2 = MoeCase(ref, rng, E=3, Eg=5, H=128, I=128, topk=1, act="relu2_no_mul", limit=0.0, codecs=[1], rots=[0], k2s=[6]).exact_table_bytes()
     bad = {"rotation on utq1": (lambda: pqx_ext.Utq1MoePlan(*([[t] * 3 for t in rand_leaf(rng, 128, 128, 8)]), [1] * 3, [8] * 3, [1] * 3,
@@ -1333,7 +1357,8 @@ def v6p(ref, fixtures):
 
 @test("V8m")
 def v8m(ref, fixtures):
-    """Graph capture and replay of both routes (F32 M = 4, H16 M = 40) with new ids, weights and x per replay."""
+    """Graph capture and replay of mixed routes (F32 M = 4, H16 M = 40) AND fused staged k2<=8 direct-slot decode (M = 2)
+    with new ids, weights and x per replay (verifying both out and active FP32 y slots)."""
     rng = np.random.default_rng(62)
     case = MoeCase(ref, rng, E=8, Eg=10, H=256, I=384, topk=4, act="silu", limit=7.0, codecs=[1, 0], rots=[0, 3], k2s=[6, 9])
     res = {}
@@ -1355,6 +1380,61 @@ def v8m(ref, fixtures):
         res[f"graph replay M={M}"] = graph_case(fn, mutate)
         outs = [bits16(fn().clone()) for _ in range(10)]
         res[f"ten runs M={M}"] = all(np.array_equal(o, outs[0]) for o in outs)
+    # Uniform staged k2 <= 8 fused direct-slot decode graph capture + replay (4*S=32 < E=64 -> fused on both CUDA & HIP)
+    fcase = MoeCase(ref, rng, E=64, Eg=68, H=256, I=256, topk=4, act="silu", limit=7.0, codecs=[1], rots=[0], k2s=[4, 6, 8])
+    Mf = 2
+    xf = rand_x(rng, Mf, 256, "bf16")
+    idsf = torch.zeros(Mf, 4, dtype=torch.int32, device=DEV)
+    wf = torch.ones(Mf, 4, dtype=torch.float32, device=DEV)
+    outf = torch.empty(Mf, 256, dtype=torch.bfloat16, device=DEV)
+    workf = torch.full((fcase.plan.workspace_bytes(Mf),), 0xFF, dtype=torch.uint8, device=DEV)
+    _, y_off_f = moe_layout(fcase.E, Mf * fcase.topk, fcase.Ia)
+    # Warmup and prove utq_moe_down_reduce_lo_r1 actually executes for this plan/shape
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof_g:
+        torch.cuda.synchronize()
+        fcase.plan.run_into(xf, idsf, wf, outf, workf)
+        torch.cuda.synchronize()
+        if getattr(torch.version, "hip", None) is not None:
+            time.sleep(0.005)
+    g_evts = [e.name for e in prof_g.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    res["fused M=2 kernel launched"] = any("utq_moe_down_reduce_lo_r1" in n for n in g_evts) and not any("utq_moe_reduce" in n for n in g_evts)
+    s_cap = torch.cuda.Stream()
+    s_cap.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_cap):
+        fcase.plan.run_into(xf, idsf, wf, outf, workf)
+    torch.cuda.current_stream().wait_stream(s_cap)
+    gf = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gf):
+        fcase.plan.run_into(xf, idsf, wf, outf, workf)
+    fused_graph_ok = True
+    for rep in range(5):
+        ids_np = rng.integers(-1, 69, (Mf, 4), dtype=np.int32)
+        if rep == 0:
+            ids_np[0] = np.array([5, 5, -1, 67], dtype=np.int32)
+        w_np = rng.uniform(0.0, 1.0, (Mf, 4)).astype(np.float32)
+        if rep == 1:
+            w_np[0, 1] = 0.0
+        idsf.copy_(torch.from_numpy(ids_np))
+        wf.copy_(torch.from_numpy(w_np))
+        xf.copy_(rand_x(rng, Mf, 256, "bf16"))
+        workf.fill_(0xFF)
+        gf.replay()
+        torch.cuda.synchronize()
+        a_out = outf.detach().clone()
+        a_y = workf[y_off_f:y_off_f + Mf * fcase.topk * fcase.H * 4].view(torch.int32).view(Mf * fcase.topk, fcase.H).detach().clone()
+        work_e = torch.full((fcase.plan.workspace_bytes(Mf),), 0xFF, dtype=torch.uint8, device=DEV)
+        out_e = torch.empty_like(outf)
+        fcase.plan.run_into(xf, idsf, wf, out_e, work_e)
+        torch.cuda.synchronize()
+        b_y = work_e[y_off_f:y_off_f + Mf * fcase.topk * fcase.H * 4].view(torch.int32).view(Mf * fcase.topk, fcase.H)
+        gid_r = ids_np.astype(np.int64).reshape(-1)
+        loc_r = np.where((gid_r >= 0) & (gid_r < fcase.Eg), fcase.g2l[np.clip(gid_r, 0, fcase.Eg - 1)], -1)
+        act_r = torch.from_numpy((loc_r >= 0) & (w_np.reshape(-1) != 0.0)).to(DEV)
+        y_ok = True if not bool(act_r.any()) else bool(torch.equal(a_y[act_r], b_y[act_r]))
+        chk_r = fcase.check(xf, idsf, wf, a_out, workf)
+        fused_graph_ok = fused_graph_ok and bool(torch.equal(a_out.view(torch.uint8), out_e.view(torch.uint8))) and y_ok and (
+            chk_r["act"] <= 1 and chk_r["y"] <= 1 and chk_r["out"] <= 1 and chk_r["pad_zero"] and chk_r["cast_class"])
+    res["fused graph replay M=2 (out+y+oracle)"] = fused_graph_ok
     x0 = torch.empty(0, 256, dtype=torch.bfloat16, device=DEV)
     res["M=0: no launch, no allocation"] = quiet_call(lambda: case.plan.run_into(
         x0, torch.empty(0, 4, dtype=torch.int32, device=DEV), torch.empty(0, 4, device=DEV), x0, torch.empty(0, dtype=torch.uint8, device=DEV)))["quiet"]

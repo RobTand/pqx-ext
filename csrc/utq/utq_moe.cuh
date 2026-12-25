@@ -7,7 +7,8 @@
 // launch in parts of at most 65535 (chunk_base), so routes and graphs never change the launch sequence of a shape.
 //   utq_moe_route   up to 32 blocks partition order[0..E-1]: each block builds a shared-memory histogram over all
 //                    active slots (valid local id, nonzero weight) in slot order, prefix-sums off[], and scatters its
-//                    assigned experts into sorted[] without atomics. Skipped on M==1 decode (direct_m1: chunk c = slot c).
+//                    assigned experts into sorted[] without atomics. Skipped on direct-slot decode (M == 1 or sparse
+//                    M <= 8 with 4*S < E on HIP / 4*S <= E on CUDA: chunk c = slot c).
 //   utq_moe_gu      one block: one 128-column group of I, up to 4 sorted slots of one expert; gate and up per role
 //                    codec, then the activation in FP32: silu with the pre-SiLU clamp (csrc/pqx_bf16_math.cuh),
 //                    gelu_tanh, or relu2_no_mul. act [S, Ia] FP32 (zeros from I to Ia).
@@ -700,12 +701,19 @@ __device__ __forceinline__ void utq_moe_lo_down_body(const UtqMoeParams& p, int 
 }
 
 // Dedicated direct-slot (M = 1..8 sparse decode) staged k2 <= 8 MoE decode kernels: single-row 5 KB smem and
-// 3 blocks/SM (80 regs) on sm_80/86/89/120/121a; relax to 2 blocks/SM on Hopper (sm_90 spills 4 B at 3 blocks/SM,
-// matching utq_tile_m) and on HIP — zero spills across all 6 CUDA and 2 ROCm architectures.
+// 3 blocks/SM (80 regs) on sm_80/86/89/100/120/121a; relax to 2 blocks/SM on Hopper (sm_90 spills 4 B at 3 blocks/SM,
+// matching utq_tile_m) and on HIP — zero spills across all 7 CUDA and 4 ROCm release architectures.
 #if PQX_HIP || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 900)
 #define UTQ_MOE_LO_R1_BOUNDS __launch_bounds__(kUtqThreads, 2)
 #else
 #define UTQ_MOE_LO_R1_BOUNDS __launch_bounds__(kUtqThreads, 3)
+#endif
+// Blackwell-DC (sm_100) spills 4 B in utq_moe_down_reduce_lo_r1 at 3 blocks/SM (80 regs) under CUDA 13.0.3;
+// relax to 2 blocks/SM on sm_90/sm_100 and HIP only, preserving 3 blocks/SM on sm_80/86/89/120/121a.
+#if PQX_HIP || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
+#define UTQ_MOE_DOWN_REDUCE_LO_R1_BOUNDS __launch_bounds__(kUtqThreads, 2)
+#else
+#define UTQ_MOE_DOWN_REDUCE_LO_R1_BOUNDS __launch_bounds__(kUtqThreads, 3)
 #endif
 
 __global__ UTQ_MOE_LO_R1_BOUNDS
@@ -824,7 +832,7 @@ __device__ __forceinline__ void utq_moe_down_reduce_slot(const UtqMoeEntry& E, c
     }
 }
 
-__global__ UTQ_MOE_LO_R1_BOUNDS
+__global__ UTQ_MOE_DOWN_REDUCE_LO_R1_BOUNDS
 void utq_moe_down_reduce_lo_r1(UtqMoeParams p)
 {
     __shared__ UtqMoeDownReduceSmem sm;

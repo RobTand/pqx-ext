@@ -475,8 +475,198 @@ def check_gelu_tanh_cross_silicon(dump_path: str | None = None):
     return summary
 
 
+def moe_y_offset(E: int, S: int, I: int) -> int:
+    Ia = ((I + 127) // 128) * 128
+    return align256((E + 1) * 4) + align256(S * 4) + align256(S * 8) + align256(S * Ia * 4)
+
+
+def run_plan_poisoned(plan, x, ids, w, E: int, H: int, I: int, topk: int):
+    """Run plan with a 0xFF-poisoned (NaN FP32) workspace and return (out, y_f32_view [S, H], ws_bytes)."""
+    M = x.shape[0]
+    S = M * topk
+    need = plan.workspace_bytes(M)
+    work = torch.full((max(need, 256),), 0xFF, dtype=torch.uint8, device="cuda")
+    out = torch.empty(M, H, dtype=x.dtype, device="cuda")
+    plan.run_into(x, ids, w, out, work)
+    torch.cuda.synchronize()
+    y_off = moe_y_offset(E, S, I)
+    y_f32 = work[y_off:y_off + S * H * 4].view(torch.float32).view(S, H)
+    return out, y_f32, need
+
+
+def active_slot_mask(ids: torch.Tensor, w: torch.Tensor, E: int) -> torch.Tensor:
+    g = ids.reshape(-1)
+    return (g >= 0) & (g < E) & (w.reshape(-1) != 0.0)
+
+
+def check_fused_down_reduce_contracts():
+    """Verify fused utq_moe_down_reduce_lo_r1 FP32 y (bitwise uint32 on active slots) + out parity across
+    k2 in 2..8, H=I=16 at M=1,2, topk=32, non-multiple-of-4 topk=5, fused graph capture/replay, and
+    concurrent two-stream execution of a single Utq1MoePlan with separate workspaces."""
+    gen = torch.Generator(device="cpu").manual_seed(601)
+    is_hip = bool(getattr(torch.version, "hip", None))
+    results = []
+
+    # 1. All k2 in {2, 3, 4, 5, 6, 7, 8}: fused M=2 (4*S=16 < E=32) vs routed unfused F32 M=9 (S=18 <= 4*E=128)
+    for k2 in (2, 3, 4, 5, 6, 7, 8):
+        E, H, I, topk = 32, 128, 128, 2
+        plan, _keep = make_plan(E, H, I, topk, k2=k2, seed=610 + k2)
+        x9 = (torch.randn((9, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16).cuda()
+        ids9 = torch.randint(0, E, (9, topk), generator=gen, dtype=torch.int32).cuda()
+        ids9[0] = torch.tensor([5, 5], dtype=torch.int32, device="cuda")        # duplicate expert
+        ids9[1] = torch.tensor([-1, 17], dtype=torch.int32, device="cuda")      # inactive + active
+        w9 = torch.rand((9, topk), generator=gen, dtype=torch.float32).cuda() + 0.05
+        out9, y9, ws9 = run_plan_poisoned(plan, x9, ids9, w9, E, H, I, topk)
+        out2, y2, ws2 = run_plan_poisoned(plan, x9[:2].contiguous(), ids9[:2].contiguous(), w9[:2].contiguous(), E, H, I, topk)
+        act2 = active_slot_mask(ids9[:2], w9[:2], E)
+        assert bool(act2.any()) and bool(torch.isfinite(y2[act2]).all().item()), f"k2={k2}: non-finite active y"
+        assert torch.equal(y2[act2].view(torch.int32), y9[:2 * topk][act2].view(torch.int32)), f"k2={k2}: active FP32 y bits differ"
+        assert bit_diff_count(out2, out9[:2]) == 0, f"k2={k2}: out bits differ"
+        obs2 = observe_moe_launches(plan, x9[:2].contiguous(), ids9[:2].contiguous(), w9[:2].contiguous(), ws2)["counts"]
+        obs9 = observe_moe_launches(plan, x9, ids9, w9, ws9)["counts"]
+        assert obs2.get("utq_moe_down_reduce_lo_r1", 0) == 1 and obs2.get("utq_moe_reduce", 0) == 0, f"k2={k2}: expected fused launch, got {obs2}"
+        assert obs9.get("utq_moe_route", 0) == 1 and obs9.get("utq_moe_reduce", 0) == 1, f"k2={k2}: expected routed F32 ref, got {obs9}"
+        results.append({"case": f"fused_k2_{k2}_M2_vs_M9", "active_slots": int(act2.sum().item()), "diff": 0})
+
+    # 2. Tiny H=16, I=16 at decode M=1 and M=2 vs routed F32 M=9
+    E, H, I, topk = 32, 16, 16, 2
+    p_tiny, _kt = make_plan(E, H, I, topk, k2=6, seed=620)
+    x9 = (torch.randn((9, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16).cuda()
+    ids9 = torch.randint(0, E, (9, topk), generator=gen, dtype=torch.int32).cuda()
+    ids9[0] = torch.tensor([3, 3], dtype=torch.int32, device="cuda")
+    ids9[1] = torch.tensor([11, -1], dtype=torch.int32, device="cuda")
+    w9 = torch.rand((9, topk), generator=gen, dtype=torch.float32).cuda() + 0.05
+    out9, y9, ws9 = run_plan_poisoned(p_tiny, x9, ids9, w9, E, H, I, topk)
+    obs9 = observe_moe_launches(p_tiny, x9, ids9, w9, ws9)["counts"]
+    assert obs9.get("utq_moe_route", 0) == 1 and obs9.get("utq_moe_reduce", 0) == 1
+    for m_dec in (1, 2):
+        xm, im, wm = x9[:m_dec].contiguous(), ids9[:m_dec].contiguous(), w9[:m_dec].contiguous()
+        outm, ym, wsm = run_plan_poisoned(p_tiny, xm, im, wm, E, H, I, topk)
+        actm = active_slot_mask(im, wm, E)
+        assert bool(actm.any()) and bool(torch.isfinite(ym[actm]).all().item())
+        assert torch.equal(ym[actm].view(torch.int32), y9[:m_dec * topk][actm].view(torch.int32)), f"H=I=16 M={m_dec}: y bits differ"
+        assert bit_diff_count(outm, out9[:m_dec]) == 0, f"H=I=16 M={m_dec}: out bits differ"
+        obsm = observe_moe_launches(p_tiny, xm, im, wm, wsm)["counts"]
+        if is_hip or m_dec >= 2:
+            assert obsm.get("utq_moe_down_reduce_lo_r1", 0) == 1 and obsm.get("utq_moe_reduce", 0) == 0, f"H=I=16 M={m_dec}: {obsm}"
+        else:
+            assert obsm.get("utq_moe_down_lo_r1", 0) == 1 and obsm.get("utq_moe_reduce", 0) == 1, f"H=I=16 M={m_dec}: {obsm}"
+        results.append({"case": f"tiny_H16_I16_M{m_dec}", "active_slots": int(actm.sum().item()), "diff": 0})
+
+    # 3. Max topk=32 (8 rounds of 4 slots) and non-multiple-of-4 topk=5 (1 full + 1 partial round)
+    for tag, E, H, I, topk, k2 in (
+        ("fused_topk32", 260, 64, 64, 32, 6),
+        ("fused_topk5", 48, 128, 128, 5, 5),
+    ):
+        p_tk, _ktk = make_plan(E, H, I, topk, k2=k2, seed=630 + topk)
+        x9 = (torch.randn((9, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16).cuda()
+        ids9 = torch.randint(0, E, (9, topk), generator=gen, dtype=torch.int32).cuda()
+        ids9[0, 0] = -1
+        ids9[0, 1] = E + 5
+        ids9[0, 2] = ids9[0, 3]
+        ids9[1, -1] = ids9[1, 0]
+        w9 = torch.rand((9, topk), generator=gen, dtype=torch.float32).cuda() + 0.05
+        w9[1, 1] = 0.0
+        out9, y9, ws9 = run_plan_poisoned(p_tk, x9, ids9, w9, E, H, I, topk)
+        x2, i2, w2 = x9[:2].contiguous(), ids9[:2].contiguous(), w9[:2].contiguous()
+        out2, y2, ws2 = run_plan_poisoned(p_tk, x2, i2, w2, E, H, I, topk)
+        act2 = active_slot_mask(i2, w2, E)
+        assert bool(act2.any()) and bool(torch.isfinite(y2[act2]).all().item())
+        assert torch.equal(y2[act2].view(torch.int32), y9[:2 * topk][act2].view(torch.int32)), f"{tag}: y bits differ"
+        assert bit_diff_count(out2, out9[:2]) == 0, f"{tag}: out bits differ"
+        obs2 = observe_moe_launches(p_tk, x2, i2, w2, ws2)["counts"]
+        obs9 = observe_moe_launches(p_tk, x9, ids9, w9, ws9)["counts"]
+        assert obs2.get("utq_moe_down_reduce_lo_r1", 0) == 1 and obs2.get("utq_moe_reduce", 0) == 0, f"{tag}: expected fused, got {obs2}"
+        assert obs9.get("utq_moe_route", 0) == 1 and obs9.get("utq_moe_reduce", 0) == 1, f"{tag}: expected routed ref, got {obs9}"
+        results.append({"case": tag, "topk": topk, "active_slots": int(act2.sum().item()), "diff": 0})
+
+    # 4. Fused CUDA/HIP graph capture + replay (uniform staged k2 <= 8, verifying both out and active FP32 y)
+    E, H, I, topk, M = 64, 256, 256, 4, 2
+    p_gr, _kgr = make_plan(E, H, I, topk, k2=6, seed=640)
+    xg = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16).cuda()
+    idsg = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32).cuda()
+    wg = torch.rand((M, topk), generator=gen, dtype=torch.float32).cuda() + 0.05
+    ws_g = p_gr.workspace_bytes(M)
+    obs_g = observe_moe_launches(p_gr, xg, idsg, wg, ws_g)["counts"]
+    assert obs_g.get("utq_moe_down_reduce_lo_r1", 0) == 1 and obs_g.get("utq_moe_reduce", 0) == 0, f"graph setup not fused: {obs_g}"
+    work_g = torch.full((max(ws_g, 256),), 0xFF, dtype=torch.uint8, device="cuda")
+    out_g = torch.empty(M, H, dtype=torch.bfloat16, device="cuda")
+    y_off_g = moe_y_offset(E, M * topk, I)
+    s_cap = torch.cuda.Stream()
+    s_cap.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s_cap):
+        p_gr.run_into(xg, idsg, wg, out_g, work_g)
+    torch.cuda.current_stream().wait_stream(s_cap)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        p_gr.run_into(xg, idsg, wg, out_g, work_g)
+    for rep in range(3):
+        ids_new = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32)
+        if rep == 0:
+            ids_new[0] = torch.tensor([9, 9, -1, E + 3], dtype=torch.int32)
+        elif rep == 1:
+            ids_new[0] = torch.tensor([-1, -1, -1, -1], dtype=torch.int32)
+        w_new = torch.rand((M, topk), generator=gen, dtype=torch.float32) + 0.05
+        if rep == 2:
+            w_new[1, 2] = 0.0
+        xg.copy_((torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16))
+        idsg.copy_(ids_new)
+        wg.copy_(w_new)
+        work_g.fill_(0xFF)
+        g.replay()
+        torch.cuda.synchronize()
+        yg_rep = work_g[y_off_g:y_off_g + M * topk * H * 4].view(torch.int32).view(M * topk, H).clone()
+        out_rep = out_g.clone()
+        out_ref, y_ref, _ = run_plan_poisoned(p_gr, xg, idsg, wg, E, H, I, topk)
+        act_g = active_slot_mask(idsg, wg, E)
+        assert bit_diff_count(out_rep, out_ref) == 0, f"fused graph replay rep={rep}: out differs"
+        if bool(act_g.any()):
+            assert torch.equal(yg_rep[act_g], y_ref[act_g].view(torch.int32)), f"fused graph replay rep={rep}: active y differs"
+    results.append({"case": "fused_graph_capture_replay_M2", "replays": 3, "diff": 0})
+
+    # 5. Concurrent execution of ONE Utq1MoePlan on two streams with separate poisoned workspaces (16 rounds)
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    e_start, e1, e2 = torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()
+    work1 = torch.empty(max(ws_g, 256), dtype=torch.uint8, device="cuda")
+    work2 = torch.empty(max(ws_g, 256), dtype=torch.uint8, device="cuda")
+    out1 = torch.empty(M, H, dtype=torch.bfloat16, device="cuda")
+    out2 = torch.empty(M, H, dtype=torch.bfloat16, device="cuda")
+    for rd in range(16):
+        x1 = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16).cuda()
+        x2 = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16).cuda()
+        i1 = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32).cuda()
+        i2 = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32).cuda()
+        i1[0, 1] = -1
+        i2[1, 2] = i2[1, 0]
+        w1 = torch.rand((M, topk), generator=gen, dtype=torch.float32).cuda() + 0.05
+        w2 = torch.rand((M, topk), generator=gen, dtype=torch.float32).cuda() + 0.05
+        ref_o1, ref_y1, _ = run_plan_poisoned(p_gr, x1, i1, w1, E, H, I, topk)
+        ref_o2, ref_y2, _ = run_plan_poisoned(p_gr, x2, i2, w2, E, H, I, topk)
+        work1.fill_(0xFF)
+        work2.fill_(0xFF)
+        e_start.record(torch.cuda.current_stream())
+        s1.wait_event(e_start)
+        s2.wait_event(e_start)
+        with torch.cuda.stream(s1):
+            p_gr.run_into(x1, i1, w1, out1, work1)
+            e1.record(s1)
+        with torch.cuda.stream(s2):
+            p_gr.run_into(x2, i2, w2, out2, work2)
+            e2.record(s2)
+        e1.synchronize()
+        e2.synchronize()
+        y1_c = work1[y_off_g:y_off_g + M * topk * H * 4].view(torch.int32).view(M * topk, H)
+        y2_c = work2[y_off_g:y_off_g + M * topk * H * 4].view(torch.int32).view(M * topk, H)
+        act1, act2 = active_slot_mask(i1, w1, E), active_slot_mask(i2, w2, E)
+        assert bit_diff_count(out1, ref_o1) == 0 and bit_diff_count(out2, ref_o2) == 0, f"2-stream round={rd}: out differs"
+        assert torch.equal(y1_c[act1], ref_y1[act1].view(torch.int32)), f"2-stream round={rd}: s1 y differs"
+        assert torch.equal(y2_c[act2], ref_y2[act2].view(torch.int32)), f"2-stream round={rd}: s2 y differs"
+    results.append({"case": "fused_concurrent_two_streams", "rounds": 16, "diff": 0})
+    return results
+
+
 CHECKS = {f.__name__: f for f in (check_dynamic_pass_rows, check_route_histogram_edge_cases, check_m1_direct_vs_m2_oracle,
-                                  check_shared_su_modes, check_gelu_tanh_cross_silicon)}
+                                  check_shared_su_modes, check_fused_down_reduce_contracts, check_gelu_tanh_cross_silicon)}
 
 
 def pytest_generate_tests(metafunc):
