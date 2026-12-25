@@ -1364,7 +1364,7 @@ def v6l(ref, fixtures):
     for k2 in (int(2 * k) for k in RATES):
         case = MoeCase(ref, rng, E=2, Eg=3, H=256, I=256, topk=2, act="silu", limit=0.0, codecs=[0, 1, 0], rots=[3, 0, 2], k2s=[k2, 8, k2])
         legacy = [r for r in case.roles if not r.codec]
-        square = lambda w: np.sign(w) * f64(f32(w) * f32(w))
+        square = lambda w: np.sign(w) * (f32(w) * f32(w)).astype(np.float64)
         row = {"wire_decoder_exact": all(np.array_equal(legacy_ring_decoder(r.tr.cpu().numpy(), k2), r.W()) for r in legacy),
                "device_f32_exact": all(np.array_equal(square_readout(r.tr, k2, 8), square(r.W())) for r in legacy[:2]),
                "device_rn16_exact": all(np.array_equal(square_readout(r.tr, k2, 256), square(r.W().astype(np.float16))) for r in legacy[:2])}

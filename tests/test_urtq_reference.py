@@ -111,7 +111,7 @@ class MoeCase:
         w = rng.uniform(0.1, 1.5, (M, self.topk)).astype(np.float32)
         ids[0, 0] = -1                                                     # invalid, zero weight, remote and repeated slots
         if M > 1:
-            w[0, 2], ids[M // 2, 1], ids[-1, -1] = 0, self.Eg + 3, ids[-1, 0]
+            w[0, -1], ids[M // 2, 1], ids[-1, -1] = 0, self.Eg + 3, ids[-1, 0]
         h16 = h16_rule(M, self.topk, self.E, self.Eg, reference)
         v = self.act(x, ids, w, h16)[0]
         w[rn_bf16(v * (1 - 2.0 ** -20)) != rn_bf16(v * (1 + 2.0 ** -20))] = 0
