@@ -34,8 +34,20 @@ static bool fits(const UrtqShape& s, int64_t M, const UrtqLayout& l)
            (l.rows ? M <= kUrtqMGemv : l.route >= kUrtqRouteDense || (l.row_blocks >= 1 && l.bm * l.row_blocks >= M));
 }
 
+static void moe_rules()
+{
+    struct { int64_t rows, local; bool legacy, reference; } t[] = {                      // 384 global experts, topk 6
+        {8, 384, false, false}, {8, 1, false, false}, {128, 384, false, false}, {129, 384, false, false}, {192, 384, false, false},
+        {193, 384, false, true}, {256, 384, false, true}, {257, 384, true, true}, {128, 192, false, false}, {129, 192, true, false},
+        {192, 192, true, false}, {193, 192, true, true}, {256, 192, true, true}, {257, 192, true, true}};
+    for (const auto& c : t)
+        expect(urtq_moe_h16(c.rows, 6, c.local, 384, false) == c.legacy && urtq_moe_h16(c.rows, 6, c.local, 384, true) == c.reference,
+               "H16: 4 slots per local expert without reference boundaries, 3 per global expert with them");
+}
+
 int main()
 {
+    moe_rules();
     UrtqLayout l;
     const char* why;
     const UrtqSlots s48 = urtq_slots_uniform(48, 2);   // 48 SMs, two blocks per SM

@@ -76,10 +76,7 @@ private:
     static constexpr int64_t kUrtqMoeMinPassRows = 512;   // run_into takes any buffer that holds a pass of min(rows, 512)
     static constexpr int64_t kUrtqMoePassRows = 2048;     // the pass that workspace_bytes(rows) asks for
     static constexpr int64_t kUrtqMoeMaxPassRows = 4096;  // the largest pass that run_into takes from a larger buffer
-    // Mode of M rows: F32 (decode kernels, 4 slots per chunk) up to 8 rows and while the slots are sparse, at most 3 per GLOBAL expert;
-    // H16 (32-slot MMA chunks) beyond. A rank with a part of the experts gets the same part of the slots, so its local count E_ does not
-    // set the density. Measured on sm_121a and gfx1201 at E = 384, topk = 6: equal times at M = 176 to 192 for whole, TP2 and EP2 ranks
-    bool moe_h16(int64_t rows) const { return rows > kUrtqMGemv && rows * topk_ > 3 * g2l_.numel(); }
+    bool moe_h16(int64_t rows) const { return urtq_moe_h16(rows, topk_, E_, g2l_.numel(), reference_); }
     struct Layout { int64_t pass = 0, S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, a16 = 0, total = 0; };
     const char* layout(int64_t rows, int64_t max_pass, Layout& l) const;
     std::vector<at::Tensor> trellises_, su_, sv_;

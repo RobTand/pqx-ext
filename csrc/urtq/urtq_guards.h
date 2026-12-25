@@ -213,6 +213,15 @@ static inline const char* urtq_check_shape(const UrtqShape& s)
     return groups > kUrtqGrid1D ? "the 64-column groups of N exceed one launch" : nullptr;
 }
 
+// Mode of a routed call: F32 (decode kernels, 4 slots per chunk) up to 8 rows and while the slots are sparse, H16 (32-slot MMA chunks)
+// beyond. The mode changes the values, so a plan without reference boundaries keeps the rule of 0.4.0: at most 4 slots per LOCAL expert.
+// With them: at most 3 per GLOBAL expert, because a rank with a part of the experts gets the same part of the slots. Measured on sm_121a
+// and gfx1201 at 384 experts, topk = 6 and uniform routes: equal times at 176 to 192 rows for whole, TP2 and EP2 ranks
+static inline bool urtq_moe_h16(int64_t rows, int64_t topk, int64_t local, int64_t global, bool reference)
+{
+    return rows > kUrtqMGemv && rows * topk > (reference ? 3 * global : 4 * local);
+}
+
 static inline int64_t urtq_groups(const UrtqShape& s)
 {
     int64_t g = 0;
