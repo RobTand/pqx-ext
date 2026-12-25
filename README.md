@@ -1,7 +1,7 @@
 # pqx-ext
 
 `pqx_ext` 0.4.0 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
-It provides the serving and encoding kernels for URTQ1 (`urtq1_cubic`, a cubic trellis codec with 14 rates
+It provides the serving and encoding kernels for **URTQ** (wire codec `urtq1` / `urtq1_cubic`, an unrotated cubic trellis codec with 14 rates
 from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring embedding sidecar kernels
 (n-gram hashing, coalesced POSIX `pread` gather, and GPU ring dequantization). At run time it requires only PyTorch.
 
@@ -20,22 +20,22 @@ from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring e
 
 | Module | Contents |
 |---|---|
-| `pqx_ext._urtq` | URTQ1 serving ABI v1: `URTQ1_ABI_VERSION`, `urtq1_target`, `Urtq1LinearPlan`, `Urtq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4 |
+| `pqx_ext._urtq` | URTQ (`urtq1`) serving ABI v1: `URTQ1_ABI_VERSION`, `urtq1_target`, `Urtq1LinearPlan`, `Urtq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4 |
 | `pqx_ext._native_fp` | Native FP8 E4M3 weights with channel or 128 x 128 block scales, used through `pqx_ext.native_fp`: `native_fp_linear`, `native_fp_dequant`, `NativeFpMoePlan`, `native_fp_capabilities` |
 | `pqx_ext._ring` | Clean-room ring embedding sidecars: `ngram_hash_cpu`, `ngram_gather_cpu`, `ngram_gather_start_cpu`, `ngram_gather_wait_cpu`, and GPU `ngram_dequant` |
-| `pqx_ext._urtq_encode` | URTQ1 trellis encoder, imported on demand through `pqx_ext.encode` (not loaded by default). CUDA: `sm_120` and `sm_121a` only; ROCm: wave32 RDNA 3 / 3.5 / 4 |
+| `pqx_ext._urtq_encode` | URTQ (`urtq1`) trellis encoder, imported on demand through `pqx_ext.encode` (not loaded by default). CUDA: `sm_120` and `sm_121a` only; ROCm: wave32 RDNA 3 / 3.5 / 4 |
 
 `import pqx_ext` re-exports the public names of `_urtq`, `_ring`, and `native_fp`, and provides `pqx_ext.info()`
 returning the build facts of each loaded module (`urtq`, `native_fp`, and `ring`).
 
-## URTQ1 (`urtq1_cubic`) kernels
+## URTQ (`urtq1` / `urtq1_cubic`) kernels
 
-All four compiled modules are built from clean-room sources under `csrc/` with `-DPQX_NO_VENDOR`. URTQ1 serves the 14
+All four compiled modules are built from clean-room sources under `csrc/` with `-DPQX_NO_VENDOR`. URTQ serves the 14
 rates `k2 = 2 * bits` in `2..14` and `16` (1 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
 `sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`). `urtq1_target(device)` returns the matched native target
 string or `""`; a plan refuses a device without matching native code.
 
-URTQ1 is a trellis-coded quantizer (Marcellin and Fischer, IEEE Trans. Commun. 38(1), 1990) on a bitshift trellis
+URTQ is a trellis-coded quantizer (Marcellin and Fischer, IEEE Trans. Commun. 38(1), 1990) on a bitshift trellis
 (Tseng et al., arXiv:2406.11235). The serving kernels compute each codeword from its 16-bit state with one integer hash
 and one cubic polynomial without reading any codebook table.
 
