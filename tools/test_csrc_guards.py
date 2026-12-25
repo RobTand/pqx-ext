@@ -236,6 +236,7 @@ int main()
 
 RING_CPU_HARNESS = r'''
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -304,12 +305,17 @@ static void inject(const char* point)
 {
     if (fault_point && std::strcmp(point, fault_point) == 0 && fault_after-- == 0) throw Injected{};
 }
-static long pool_threads()
+static long threads_before = 0;  // The main thread, and the thread of a sanitizer.
+// join() returns before the kernel removes the thread from /proc/self/task, so the count gets two seconds to become `want`.
+static bool pool_threads_are(long want)
 {
     namespace fs = std::filesystem;
-    const auto count = []() { return std::distance(fs::directory_iterator("/proc/self/task"), fs::directory_iterator{}); };
-    static const long before = count();  // The main thread, and the thread of a sanitizer.
-    return count() - before;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::distance(fs::directory_iterator("/proc/self/task"), fs::directory_iterator{}) - threads_before != want) {
+        if (std::chrono::steady_clock::now() > end) return false;
+        std::this_thread::yield();
+    }
+    return true;
 }
 
 static int run(int argc, char** argv)
@@ -441,11 +447,13 @@ static int run(int argc, char** argv)
             pqx_ring_gather_sync_core(fd, base_offset, row_bytes, apart.data(), static_cast<int64_t>(apart.size()), uid_base, four.data(), &fault_err);
         };
         pqx_ring_test_fault = inject;
-        std::thread([]() {}).join();  // A sanitizer starts its own thread with the first one.
-        pool_threads();
+        std::string first;  // A sanitizer starts its own thread with the first one.
+        std::thread([&]() { first = std::filesystem::read_symlink("/proc/thread-self").filename(); }).join();
+        while (std::filesystem::exists("/proc/self/task/" + first)) std::this_thread::yield();
+        threads_before = std::distance(std::filesystem::directory_iterator("/proc/self/task"), std::filesystem::directory_iterator{});
 
         int64_t inline_handle = start(4);
-        expect(pool_threads() == 0 && owner.use_count() == 2, "inline gather creates no pool thread and keeps its owner until wait");
+        expect(pool_threads_are(0) && owner.use_count() == 2, "inline gather creates no pool thread and keeps its owner until wait");
         check_rows(apart, four, "inline gather is complete when start returns");
         expect(pqx_ring_gather_wait_core(inline_handle, &fault_err) && owner.use_count() == 1, "inline gather wait");
         expect(!pqx_ring_gather_wait_core(inline_handle, &fault_err)
@@ -455,16 +463,16 @@ static int run(int argc, char** argv)
         std::fill(four.begin(), four.end(), uint8_t{0});
 
         refused("thread", 0, [&]() { start(3); }, "no pool thread starts: the gather is refused as a whole");
-        expect(pool_threads() == 0, "no thread is left after the first thread failed to start");
+        expect(pool_threads_are(0), "no thread is left after the first thread failed to start");
         const char* depth_text = std::getenv("PQX_RING_IO_DEPTH");
         const int depth = depth_text ? std::atoi(depth_text) : 64;
         refused("thread", depth - 1, [&]() { start(3); }, "the last pool thread fails to start: the gather is refused as a whole");
-        expect(pool_threads() == 0, "the started threads were stopped and joined");
+        expect(pool_threads_are(0), "the started threads were stopped and joined");
         refused("thread", depth - 1, sync, "sync gather: a failed thread start leaves the destination untouched");
         refused("submit", 0, [&]() { start(3); }, "a failed submission is refused as a whole");
         refused("submit", 0, sync, "sync gather: a failed submission leaves the destination untouched");
-        expect(pool_threads() == depth, "the pool has PQX_RING_IO_DEPTH threads");
-        std::printf("RING_IO_THREADS %ld\n", pool_threads());
+        expect(pool_threads_are(depth), "the pool has PQX_RING_IO_DEPTH threads");
+        std::printf("RING_IO_THREADS %d\n", depth);
         const int64_t pooled = start(3);
         expect(pqx_ring_gather_wait_core(pooled, &fault_err) && owner.use_count() == 1, "the pool works after every refused gather");
         check_rows(apart, four, "bytes after every refused gather");
