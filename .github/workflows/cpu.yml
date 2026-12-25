@@ -41,7 +41,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: python -m pip install --no-cache-dir "setuptools>=77" wheel ninja build pyyaml
+        run: python -m pip install --no-cache-dir "setuptools>=77" wheel ninja build pyyaml numpy
 
       # setup.py imports no torch and runs no nvcc for sdist, so no torch is installed here.
       - name: Build the sdist
@@ -90,3 +90,7 @@ jobs:
       # off and on, and clean-room csrc/ring CPU hashing and pread gather).
       - name: Host tests of the csrc guards
         run: python -I -B tools/test_csrc_guards.py
+
+      # The exact GPU tests of the grouped plan and the reference modes, on a NumPy model of the contract and on one model per fault.
+      - name: Self-test of the exact GPU tests
+        run: python -I -B tests/test_urtq_reference.py --self-test

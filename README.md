@@ -126,6 +126,8 @@ Compiled objects get `-ffile-prefix-map` for the source tree (`/pqx-src`) and Py
   (`urtq`, `urtq_encode`, `native_fp`, `ring`).
 - `tools/test_pqx_compat_ref.cpp` and `tools/test_csrc_guards.py`: host C++17 verification of `pqx_compat.cuh`,
   `pqx_bf16_math.cuh`, `trellis_ring.cuh`, `urtq` / `native_fp` host guards, and `csrc/ring/ring_cpu.cpp`.
+- `tests/urtq_oracle.py`, `tests/test_urtq_moe_ws21.py` and `tests/test_urtq_reference.py`: GPU tests. The last one has exact cases for
+  `grouped=True` and the reference modes; with `--self-test` it runs them on a NumPy model without a GPU and must find each fault.
 - `tools/test_packaging.py` and `tools/test_wheels_workflow.py`: torch-free tests of `setup.py` and CI workflows.
 
 ## License
