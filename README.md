@@ -1,6 +1,6 @@
 # pqx-ext
 
-`pqx_ext` 0.4.0 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
+`pqx_ext` 0.4.1 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
 It provides the serving and encoding kernels for **URTQ** (wire codec `urtq1` / `urtq1_cubic`, an unrotated cubic trellis codec with 14 rates
 from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring embedding sidecar kernels
 (n-gram hashing, coalesced POSIX `pread` gather, and GPU ring dequantization). At run time it requires only PyTorch.

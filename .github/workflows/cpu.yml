@@ -51,8 +51,8 @@ jobs:
           python -m build --sdist --no-isolation --outdir "$sdist_dir"
           shopt -s nullglob
           found=("$sdist_dir"/*)
-          if [[ ${#found[@]} -ne 1 || ${found[0]##*/} != pqx_ext-0.4.0.tar.gz ]]; then
-            echo "::error::expected one pqx_ext-0.4.0.tar.gz, found ${#found[@]} files"
+          if [[ ${#found[@]} -ne 1 || ${found[0]##*/} != pqx_ext-0.4.1.tar.gz ]]; then
+            echo "::error::expected one pqx_ext-0.4.1.tar.gz, found ${#found[@]} files"
             exit 1
           fi
 
@@ -66,17 +66,17 @@ jobs:
         run: |
           set -euo pipefail
           python -I -B tools/audit_repo.py --check-git --strict-clean --check-workflows \
-            --sdist "$RUNNER_TEMP/sdist/pqx_ext-0.4.0.tar.gz"
+            --sdist "$RUNNER_TEMP/sdist/pqx_ext-0.4.1.tar.gz"
 
       - name: Unpack the sdist
         run: |
           set -euo pipefail
           unpack="$(mktemp -d)"
-          tar -xzf "$RUNNER_TEMP/sdist/pqx_ext-0.4.0.tar.gz" -C "$unpack"
-          test -f "$unpack/pqx_ext-0.4.0/setup.py"
+          tar -xzf "$RUNNER_TEMP/sdist/pqx_ext-0.4.1.tar.gz" -C "$unpack"
+          test -f "$unpack/pqx_ext-0.4.1/setup.py"
           expected="$(python -I -c 'import json; m = json.load(open("manifest.json")); print(sum(1 for k in m["files"] if k.startswith("csrc/")))')"
           test "$expected" -gt 0
-          test "$(find "$unpack/pqx_ext-0.4.0/csrc" -type f | wc -l)" -eq "$expected"
+          test "$(find "$unpack/pqx_ext-0.4.1/csrc" -type f | wc -l)" -eq "$expected"
 
       - name: Host test of the pqx_compat.cuh reference forms
         run: |

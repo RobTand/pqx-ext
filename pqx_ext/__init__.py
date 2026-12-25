@@ -15,7 +15,7 @@ import torch  # noqa: F401 - loads libtorch before extension modules
 
 from . import _native_fp, _ring, _urtq, native_fp
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 for _m in (_urtq, _ring):
     globals().update({k: v for k, v in vars(_m).items() if not k.startswith("_") and k != "info"})
