@@ -233,6 +233,15 @@ __device__ __forceinline__ void pqx_syncwarp()
 __device__ __forceinline__ void pqx_reg_fence() {}
 __device__ __forceinline__ void pqx_reg_fence(uint32_t& a) { asm volatile("" : "+r"(a)); }
 __device__ __forceinline__ void pqx_reg_fence(uint32_t& a, uint32_t& b) { asm volatile("" : "+r"(a), "+r"(b)); }
+// Keep AMDGPU LLVM from fusing two full-rate 24-bit multiplies back into a quarter-rate v_mul_lo_u32.
+__device__ __forceinline__ void pqx_mul24_fence(uint32_t& a)
+{
+#if PQX_HIP
+    asm("" : "+v"(a));
+#else
+    asm("" : "+r"(a));
+#endif
+}
 template <typename... T>
 __device__ __forceinline__ void pqx_sched_fence(T&... v)
 {

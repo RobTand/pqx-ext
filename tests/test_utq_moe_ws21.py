@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""GPU test of the WS-21 branches of Utq1MoePlan that tests/utq_oracle.py does not reach: passes of 1,024 and 2,048 rows,
-the live-A mode (no_a16), shared_su_mode 1 and 2 with more than one expert, the route histogram and the M = 1 path.
+"""GPU test of the WS-21 branches of Utq1MoePlan that tests/utq_oracle.py does not reach: passes of 513 to 4,096 rows,
+uneven passes, shared_su_mode 1 and 2 with more than one expert, the route histogram and the M = 1 path.
 
 Usage: python tests/test_utq_moe_ws21.py [--out RESULT.json] [--gelu-dump FILE.pt], or pytest tests/test_utq_moe_ws21.py.
 """
@@ -26,28 +26,22 @@ def align256(n: int) -> int:
     return ((n + 255) // 256) * 256
 
 
-def exact_layout_bytes(E: int, H: int, I: int, topk: int, M: int, max_pass: int, *,
-                       R: int = 3, shared_su_mode: int = 0, no_a16: bool = False) -> int:
+def exact_layout_bytes(E: int, H: int, I: int, topk: int, M: int, max_pass: int, *, R: int = 3, shared_su_mode: int = 0) -> int:
+    """The bytes of one pass of min(M, max_pass) rows: the gate/up operands start at y, the down operands follow y."""
     pass_rows = min(M, max_pass)
-    S = pass_rows * topk
-    Ia = ((I + 127) // 128) * 128
-    hp = ((H + 127) // 128) * 128
-    h16 = (M * topk > 4 * E)
-    base = (align256((E + 1) * 4) + align256(S * 4) + align256(S * 8)
-            + align256(S * Ia * 4) + align256(S * H * 4))
-    if not h16 or no_a16:
-        return base
-    gu_a16 = (pass_rows * hp * 2 if shared_su_mode == 2
-              else S * hp * 2 if shared_su_mode == 1
-              else S * (R - 1) * hp * 2)
-    dn_a16 = S * Ia * 2
-    return base + align256(max(gu_a16, dn_a16))
+    S, Ia, hp = pass_rows * topk, (I + 127) // 128 * 128, (H + 127) // 128 * 128
+    y = align256((E + 1) * 4) + align256(S * 4) + align256(S * 8) + align256(S * Ia * 4)
+    a16 = y + align256(S * H * 4)
+    if M <= 8 or M * topk <= 4 * E:
+        return a16
+    gu_a16 = pass_rows * hp * 2 if shared_su_mode == 2 else S * hp * 2 if shared_su_mode == 1 else S * (R - 1) * hp * 2
+    return max(y + align256(gu_a16), a16 + align256(S * Ia * 2))
 
 
 def count_route_launches(plan, x, ids, w, ws_bytes: int) -> int:
     """Observable oracle: count utq_moe_route kernel launches for a single plan.run_into call."""
     M, H = x.shape
-    work = torch.empty(max(ws_bytes, plan.workspace_bytes(M), 256), dtype=torch.uint8, device="cuda")
+    work = torch.empty(ws_bytes, dtype=torch.uint8, device="cuda")
     out = torch.empty(M, H, dtype=x.dtype, device="cuda")
     plan.run_into(x, ids, w, out, work)
     torch.cuda.synchronize()
@@ -156,8 +150,7 @@ def make_plan(E: int, H: int, I: int, topk: int, *, act: str = "silu", limit: fl
 def run_plan(plan, x, ids, w, ws_bytes=None):
     M, H = x.shape
     need = plan.workspace_bytes(M)
-    nb = max(need, ws_bytes or need, 256)
-    work = torch.empty(nb, dtype=torch.uint8, device="cuda")
+    work = torch.empty(max(ws_bytes or need, 256), dtype=torch.uint8, device="cuda")
     out = torch.empty(M, H, dtype=x.dtype, device="cuda")
     plan.run_into(x, ids, w, out, work)
     torch.cuda.synchronize()
@@ -165,86 +158,43 @@ def run_plan(plan, x, ids, w, ws_bytes=None):
 
 
 def check_dynamic_pass_rows():
-    """Verify exact 0-bit parity across pass_rows=512, 1024, 2048, tight-pool dynamic no_a16, and guards,
-    with profiler-observed utq_moe_route pass-count verification."""
-    E, H, I, topk = 64, 512, 256, 4
-    plan, _keep = make_plan(E, H, I, topk, seed=101)
+    """The output does not depend on the pass size, and a buffer gives the number of passes that its bytes allow (one utq_moe_route
+    launch per pass). One byte less than a pass of min(M, 512) rows is refused."""
     gen = torch.Generator(device="cpu").manual_seed(102)
     results = []
-    for M in (513, 1024, 1025, 2048):
-        x = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.5).to(torch.bfloat16).cuda()
-        ids = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32).cuda()
-        w = torch.softmax(torch.randn((M, topk), generator=gen, dtype=torch.float32), dim=-1).cuda()
-        ws512 = plan.workspace_bytes(M)
-        need_1024_noa16 = exact_layout_bytes(E, H, I, topk, M, 1024, shared_su_mode=0, no_a16=True)
-        need_1024_buf = exact_layout_bytes(E, H, I, topk, M, 1024, shared_su_mode=0, no_a16=False)
-        ws_tight = align256((need_1024_noa16 + need_1024_buf) // 2) if M >= 1024 else ws512
-        if M >= 1024:
-            assert need_1024_noa16 <= ws_tight < need_1024_buf, f"bad tight window for M={M}"
-        out_512, _ = run_plan(plan, x, ids, w, ws_bytes=ws512)
-        out_tight, _ = run_plan(plan, x, ids, w, ws_bytes=ws_tight)
-        out_1024, _ = run_plan(plan, x, ids, w, ws_bytes=need_1024_buf)
-        out_2048, _ = run_plan(plan, x, ids, w, ws_bytes=exact_layout_bytes(E, H, I, topk, M, 2048, shared_su_mode=0, no_a16=False))
-        d0 = bit_diff_count(out_512, out_tight)
-        d1 = bit_diff_count(out_512, out_1024)
-        d2 = bit_diff_count(out_512, out_2048)
-        assert d0 == 0 and d1 == 0 and d2 == 0, f"M={M} pass parity failed: tight={d0}, d1024={d1}, d2048={d2}"
-        route_rec = {}
-        if M == 1024:
-            r512 = count_route_launches(plan, x, ids, w, ws512)
-            rtight = count_route_launches(plan, x, ids, w, ws_tight)
-            assert r512 == 2 and rtight == 1, f"BF16 M=1024 expected route launches 2->1 (no_a16), got {r512}->{rtight}"
-            route_rec = {"route_launches_512": r512, "route_launches_tight_noa16": rtight}
-        if M == 2048:
-            need_2048_noa16 = exact_layout_bytes(E, H, I, topk, M, 2048, no_a16=True)
-            need_2048_buf = exact_layout_bytes(E, H, I, topk, M, 2048)
-            assert need_1024_buf < need_2048_noa16 < need_2048_buf
-            out_live, _ = run_plan(plan, x, ids, w, ws_bytes=need_2048_noa16)
-            d3 = bit_diff_count(out_512, out_live)
-            assert d3 == 0, f"M=2048 live-A 2,048-row pass: {d3} bytes differ"
-            launches = [count_route_launches(plan, x, ids, w, b) for b in (ws512, need_1024_buf, need_2048_noa16, need_2048_buf)]
-            assert launches == [4, 2, 1, 1], f"M=2048 route launches (512, 1024, 2048 live-A, 2048): {launches}"
-            route_rec = {"route_launches_512_1024_2048live_2048": launches, "diff_2048_noa16": d3}
-        results.append({"M": M, "ws512": ws512, "ws_tight": ws_tight, "diff_tight_noa16": d0,
-                        "diff_1024": d1, "diff_2048": d2, **route_rec})
-
-    # Explicitly test tight-pool dynamic no_a16 on F16 shared_layer (between live-A and buffered 1024-row bytes!)
-    # AND negative guards (non-128 H/I, rot=1 legacy) confirming route launch counts independently!
-    for tag, su_expected, expect_noa16, kw in (
-        ("f16_shared_layer_noa16", 2, True, dict(E=32, H=512, I=256, topk=4, su_mode="shared_layer", dtype=torch.float16)),
-        ("unaligned_HI_guard", 0, False, dict(E=32, H=192, I=192, topk=4, dtype=torch.bfloat16)),
-        ("rotated_legacy_guard", 0, False, dict(E=16, H=256, I=256, topk=4, codecs=[0, 1, 1], rots=[1, 0, 0], dtype=torch.bfloat16)),
-    ):
-        p_g, _kg = make_plan(seed=109, **kw)
-        M = 1024
-        x = (torch.randn((M, kw["H"]), generator=gen, dtype=torch.float32) * 0.4).to(kw["dtype"]).cuda()
-        ids = torch.randint(0, kw["E"], (M, kw["topk"]), generator=gen, dtype=torch.int32).cuda()
-        w = torch.softmax(torch.randn((M, kw["topk"]), generator=gen, dtype=torch.float32), dim=-1).cuda()
-        ws512 = p_g.workspace_bytes(M)
-        exp512 = exact_layout_bytes(kw["E"], kw["H"], kw["I"], kw["topk"], M, 512, shared_su_mode=su_expected, no_a16=False)
-        assert ws512 == exp512, f"{tag}: ws512={ws512} != expected {exp512}"
-        need_1024_noa16 = exact_layout_bytes(kw["E"], kw["H"], kw["I"], kw["topk"], M, 1024, shared_su_mode=su_expected, no_a16=True)
-        need_1024_buf = exact_layout_bytes(kw["E"], kw["H"], kw["I"], kw["topk"], M, 1024, shared_su_mode=su_expected, no_a16=False)
-        ws_tight = align256((need_1024_noa16 + need_1024_buf) // 2)
-        assert need_1024_noa16 <= ws_tight < need_1024_buf, f"{tag}: invalid tight window {ws_tight}"
-        o_512, _ = run_plan(p_g, x, ids, w, ws_bytes=ws512)
-        o_tight, _ = run_plan(p_g, x, ids, w, ws_bytes=ws_tight)
-        o_full, _ = run_plan(p_g, x, ids, w, ws_bytes=need_1024_buf)
-        dt1, dt2 = bit_diff_count(o_512, o_tight), bit_diff_count(o_512, o_full)
-        assert dt1 == 0 and dt2 == 0, f"{tag} failed: tight={dt1}, full={dt2}"
-        r_512 = count_route_launches(p_g, x, ids, w, ws512)
-        r_tight = count_route_launches(p_g, x, ids, w, ws_tight)
-        r_full = count_route_launches(p_g, x, ids, w, need_1024_buf)
-        exp_tight = 1 if expect_noa16 else 2
-        assert r_512 == 2 and r_tight == exp_tight and r_full == 1, (
-            f"{tag} route launches mismatch: 512={r_512} (exp 2), tight={r_tight} (exp {exp_tight}), full={r_full} (exp 1)"
-        )
-        results.append({
-            "case": tag, "M": M, "ws512": ws512, "ws_tight": ws_tight,
-            "need_1024_noa16": need_1024_noa16, "need_1024_buf": need_1024_buf,
-            "route_launches_512": r_512, "route_launches_tight": r_tight, "route_launches_full": r_full,
-            "no_a16_engaged": expect_noa16, "diff_tight": dt1, "diff_full": dt2,
-        })
+    shapes = dict(distinct=(0, dict(E=64, H=512, I=256, topk=4)),
+                  f16_shared_layer=(2, dict(E=32, H=512, I=256, topk=4, su_mode="shared_layer", dtype=torch.float16)),
+                  shared_gu=(1, dict(E=32, H=512, I=256, topk=4, su_mode="shared_gu")),
+                  relu2=(0, dict(E=32, H=256, I=512, topk=4, act="relu2_no_mul")),
+                  unaligned_HI=(0, dict(E=32, H=192, I=192, topk=4)),
+                  rotated_legacy=(0, dict(E=16, H=256, I=256, topk=4, codecs=[0, 1, 1], rots=[1, 0, 0])),
+                  one_hot_expert=(0, dict(E=16, H=256, I=256, topk=4)))
+    for tag, (mode, kw) in shapes.items():
+        plan, _keep = make_plan(seed=101, **kw)
+        E, H, I, topk, dt = kw["E"], kw["H"], kw["I"], kw["topk"], kw.get("dtype", torch.bfloat16)
+        nbytes = lambda M, p: exact_layout_bytes(E, H, I, topk, M, p, R=2 if tag == "relu2" else 3, shared_su_mode=mode)
+        for M in (512, 513, 1025, 2048, 5000) if tag == "distinct" else (1025,):
+            x = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.5).to(dt).cuda()
+            ids = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32).cuda()
+            if tag == "one_hot_expert":
+                ids[:, 0] = 3                                   # many chunks of one expert, the last one with few slots
+            w = torch.softmax(torch.randn((M, topk), generator=gen, dtype=torch.float32), dim=-1).cuda()
+            assert plan.workspace_bytes(M) == nbytes(M, 2048), f"{tag} M={M}: {plan.workspace_bytes(M)} != {nbytes(M, 2048)}"
+            ref, _ = run_plan(plan, x, ids, w, ws_bytes=nbytes(M, 512))
+            launches = {}
+            for p in (512, 700, 1024, 2048, 4096):
+                out, _ = run_plan(plan, x, ids, w, ws_bytes=nbytes(M, p))
+                d = bit_diff_count(ref, out)
+                assert d == 0, f"{tag} M={M} pass {p}: {d} bytes differ"
+                launches[p] = count_route_launches(plan, x, ids, w, nbytes(M, p))
+                assert launches[p] == -(-M // min(M, p)), f"{tag} M={M} pass {p}: {launches[p]} passes"
+            try:
+                run_plan(plan, x, ids, w, ws_bytes=nbytes(M, 512) - 256)
+            except RuntimeError as exc:
+                assert "the call needs" in str(exc)
+            else:
+                raise AssertionError(f"{tag} M={M}: a buffer below the smallest pass was accepted")
+            results.append({"case": tag, "M": M, "workspace": plan.workspace_bytes(M), "launches": launches, "diff": 0})
     return results
 
 
@@ -275,14 +225,14 @@ def check_route_histogram_edge_cases():
     out2, _ = run_plan(plan1024, x, ids, w)
     assert bit_diff_count(out1, out2) == 0, "E=1024 nondeterministic"
     assert (out1[2] == 0).all().item(), "E=1024 zero-weight token not zero"
-    # Verify F32 mode M=513 (since 513*4 = 2052 <= 4*1024 = 4096 -> F32 mode with 1-row remainder pass!)
-    out_513, _ = run_plan(plan1024, x[:513], ids[:513], w[:513])
+    # F32 mode at M=513 (513*4 = 2052 <= 4*1024): two passes from the smallest buffer
+    out_513, _ = run_plan(plan1024, x[:513], ids[:513], w[:513], ws_bytes=exact_layout_bytes(E, H, I, topk, 513, 512))
     out_513_b, _ = run_plan(plan1024, x[:513], ids[:513], w[:513])
     assert bit_diff_count(out_513, out_513_b) == 0
-    # Row 512 of M=513 (remainder pass rows=1, direct_m1!) must bit-match standalone M=1 on row 512!
+    # Row 512 of M=513 must bit-match standalone M=1 on row 512
     out_row512, _ = run_plan(plan1024, x[512:513], ids[512:513], w[512:513])
     d_rem = bit_diff_count(out_513[512:513], out_row512)
-    assert d_rem == 0, f"M=513 F32 remainder pass != M=1: {d_rem}"
+    assert d_rem == 0, f"M=513 F32 row 512 != M=1: {d_rem}"
     results.append({"case": "E1024_M600_M513_f32_rem", "diff": d_rem, "ok": True})
 
     # 2. E=1, E=33, E=65 (edge block partitioning for 32-block parallel route histogram)
@@ -361,8 +311,8 @@ def check_shared_su_modes():
                 out_sh, ws_sh = run_plan(plan, x, ids, w)
                 d = bit_diff_count(out_ref, out_sh)
                 assert d == 0, f"shared_su parity fail act={act} mode={su_mode} alias={alias_su}: {d} bytes"
-                want = exact_layout_bytes(E, H, I, topk, M, 512, R=R, shared_su_mode=1 if su_mode == "shared_gu" else 2)
-                assert ws_sh == want < ws_ref, f"act={act} {su_mode}: workspace {ws_sh}, the shared mode needs {want}, mode 0 {ws_ref}"
+                want = exact_layout_bytes(E, H, I, topk, M, 2048, R=R, shared_su_mode=1 if su_mode == "shared_gu" else 2)
+                assert ws_sh == want <= ws_ref, f"act={act} {su_mode}: workspace {ws_sh}, the shared mode needs {want}, mode 0 {ws_ref}"
                 results.append({"act": act, "su_mode": su_mode, "alias_su": alias_su, "ws_ref": ws_ref, "ws_sh": ws_sh, "diff": d})
 
     # Negative guards: identical su values with mismatched scale dtype OR mismatched input rotation (rot&1)
@@ -371,7 +321,7 @@ def check_shared_su_modes():
     x = (torch.randn((M, H), generator=gen, dtype=torch.float32) * 0.4).to(torch.bfloat16).cuda()
     ids = torch.randint(0, E, (M, topk), generator=gen, dtype=torch.int32).cuda()
     w = torch.rand((M, topk), generator=gen, dtype=torch.float32).cuda()
-    exp_distinct_ws = exact_layout_bytes(E, H, I, topk, M, 512, shared_su_mode=0, no_a16=False)
+    exp_distinct_ws = exact_layout_bytes(E, H, I, topk, M, 2048)
     for tag, extra_kw in (
         ("mixed_sdt_guard", dict(sdts=[torch.bfloat16, torch.float16, torch.bfloat16])),
         ("mixed_rot_guard", dict(codecs=[0, 0, 1], rots=[1, 0, 0])),

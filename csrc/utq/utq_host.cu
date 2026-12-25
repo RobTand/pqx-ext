@@ -438,13 +438,6 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
     UTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     slots_.sms = num_sms_;
     slots_.target = target_;
-    const UtqKernel kernels[5] = {utq_gemv_r1, utq_gemv_r2, utq_gemv_r4, utq_gemv_r8, utq_mma_small};
-    for (int i = 0; i < 5; ++i)                                       // the split-K choice fills these slots
-    {
-        int occ = 0;
-        UTQ_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernels[i], kUtqThreads, 0));
-        (i < 4 ? slots_.gemv[i] : slots_.small) = static_cast<int64_t>(num_sms_) * (occ > 0 ? occ : 1);
-    }
     shape_.num_leaves = static_cast<int>(J);
     shape_.K = su[0].defined() ? su[0].numel() : 0;
     for (size_t i = 0; i < J; ++i)
@@ -454,6 +447,22 @@ Utq1LinearPlan::Utq1LinearPlan(const std::vector<at::Tensor>& trellises, const s
     }
     const char* why = utq_check_shape(shape_);
     TORCH_CHECK(why == nullptr, who, ": ", why);
+    for (size_t i = 0; i < J; ++i)
+        k2_max_ = k2[i] > k2_max_ ? static_cast<int>(k2[i]) : k2_max_;
+    const bool lo_gemv = k2_max_ <= 8;
+    const UtqKernel kernels[5] = {
+        lo_gemv ? utq_gemv_lo_r1 : utq_gemv_r1,
+        lo_gemv ? utq_gemv_lo_r2 : utq_gemv_r2,
+        lo_gemv ? utq_gemv_lo_r4 : utq_gemv_r4,
+        lo_gemv ? utq_gemv_lo_r8 : utq_gemv_r8,
+        utq_mma_small,
+    };
+    for (int i = 0; i < 5; ++i)                                       // the split-K choice fills these slots
+    {
+        int occ = 0;
+        UTQ_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernels[i], kUtqThreads, 0));
+        (i < 4 ? slots_.gemv[i] : slots_.small) = static_cast<int64_t>(num_sms_) * (occ > 0 ? occ : 1);
+    }
     int rep[kUtqMaxLeaves] = {}, row[kUtqMaxLeaves] = {}, distinct = 0, group = 0, tile = 0, col = 0;
     for (size_t i = 0; i < J; ++i)
     {
@@ -660,7 +669,9 @@ void Utq1LinearPlan::run_a16(Call& c, uint8_t* wb, const UtqLayout& l) const
     if (l.route == kUtqRouteGemv)
     {
         const dim3 grid(static_cast<unsigned>(p.total_groups), 1, static_cast<unsigned>(p.ksplit));
-        const UtqKernel gemv = l.rows == 1 ? utq_gemv_r1 : l.rows == 2 ? utq_gemv_r2 : l.rows == 4 ? utq_gemv_r4 : utq_gemv_r8;
+        const bool lo = k2_max_ <= 8;
+        const UtqKernel gemv = lo ? (l.rows == 1 ? utq_gemv_lo_r1 : l.rows == 2 ? utq_gemv_lo_r2 : l.rows == 4 ? utq_gemv_lo_r4 : utq_gemv_lo_r8)
+                                  : (l.rows == 1 ? utq_gemv_r1 : l.rows == 2 ? utq_gemv_r2 : l.rows == 4 ? utq_gemv_r4 : utq_gemv_r8);
         gemv<<<grid, kUtqThreads, 0, st>>>(p);
         utq_launched(who);
     }
@@ -1091,6 +1102,7 @@ Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::ve
         const bool down = role == R_ - 1, utq = codec[i] == 1;
         TORCH_CHECK(codec[i] == 0 || codec[i] == 1, who, ": codec must be 1 (utq1) or 0 (legacy mul1 / rtq1)");
         staged_ = staged_ && utq;
+        k2_max_ = k2[i] > k2_max_ ? static_cast<int>(k2[i]) : k2_max_;
         TORCH_CHECK(utq_valid_k2(k2[i]) && rotation[i] >= 0 && rotation[i] <= (utq ? 0 : 3), who,
                     ": entry ", i, ": k2 must be in 2..14 or 16, rotation 0 for utq1 and 0..3 for legacy");
         const int64_t K = down ? I : H, N = down ? H : I;
@@ -1110,10 +1122,6 @@ Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::ve
         std::copy(f, f + 6, keys[e].begin() + 6 * role);
         for (const at::Tensor* t : {&trellises[i], &su[i], &sv[i]}) planes_.push_back(span_of(*t, "plane"));
     }
-    bool any_input_rot = false;
-    for (int64_t i = 0; i < E_ * R_; ++i)
-        if (entries[i].rot & 1) { any_input_rot = true; break; }
-    can_no_a16_ = staged_ && !any_input_rot && (H_ % 128 == 0) && (I_ % 128 == 0);
     const auto same_su = [&] (int64_t a, int64_t b)
     {
         return entries[a].kp == entries[b].kp && (entries[a].rot & 1) == (entries[b].rot & 1) &&
@@ -1161,8 +1169,9 @@ Utq1MoePlan::Utq1MoePlan(const std::vector<at::Tensor>& trellises, const std::ve
 
 // The checked layout of M rows with pass cap max_pass. The pipeline runs in passes of at most pass token rows (the
 // route, the projections and the reduce of each pass in turn; the mode, F32 or H16, follows M); the workspace holds one
-// pass: S = pass * topk slots; off, sorted, ex [S, 2], act [S, Ia] and y [S, H] in 256 B parts, followed by a16 unless no_a16.
-const char* Utq1MoePlan::layout_for_pass(int64_t rows, int64_t max_pass, bool no_a16, Layout& l) const
+// pass: S = pass * topk slots; off, sorted, ex [S, 2], act [S, Ia] and y [S, H] in 256 B parts, then the H16 operands of the down
+// role. Those of gate and up start at y: the down role writes y after their last read.
+const char* Utq1MoePlan::layout(int64_t rows, int64_t max_pass, Layout& l) const
 {
     l = Layout{};
     if (rows < 0 || rows > kUtqI32Max / topk_) return "M * topk must fit int32";
@@ -1174,21 +1183,20 @@ const char* Utq1MoePlan::layout_for_pass(int64_t rows, int64_t max_pass, bool no
     l.ex = l.sorted + utq_align(l.S * 4);
     l.act = l.ex + utq_align(l.S * 8);
     l.y = l.act + utq_align(l.S * Ia_ * 4);
-    l.a16 = l.y + utq_align(l.S * H_ * 4);                            // H16 operands: gate/up rows, then down rows
+    l.a16 = l.y + utq_align(l.S * H_ * 4);
     const int64_t hp = ceil_to(H_, 128);
     const int64_t gu_a16 = shared_su_mode_ == 2 ? pass * hp * 2
                          : shared_su_mode_ == 1 ? l.S * hp * 2
                          : l.S * (R_ - 1) * hp * 2;
-    const int64_t dn_a16 = l.S * Ia_ * 2;
-    const int64_t a16_bytes = no_a16 ? 0 : (gu_a16 > dn_a16 ? gu_a16 : dn_a16);
-    l.total = rows > 0 ? l.a16 + (moe_h16(rows) ? utq_align(a16_bytes) : 0) : 0;
+    const int64_t gu_end = l.y + utq_align(gu_a16), dn_end = l.a16 + utq_align(l.S * Ia_ * 2);
+    l.total = rows == 0 ? 0 : !moe_h16(rows) ? l.a16 : gu_end > dn_end ? gu_end : dn_end;
     return nullptr;
 }
 
 int64_t Utq1MoePlan::workspace_bytes(int64_t rows) const
 {
     Layout l;
-    const char* why = layout(rows, l);                                 // monotone in rows, constant beyond one pass
+    const char* why = layout(rows, kUtqMoePassRows, l);                // monotone in rows, constant beyond one pass
     TORCH_CHECK(why == nullptr, "Utq1MoePlan.workspace_bytes: ", why);
     return l.total;
 }
@@ -1205,38 +1213,20 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
     check_tensor(work, "work", {at::kByte}, {-1}, device_, kUtqWorkAlign);
     if (M == 0) return;
     Layout l;
-    const char* why = layout(M, l);                                    // minimum 512-row buffered pass checked first
+    const char* why = layout(M, kUtqMoeMinPassRows, l);
     TORCH_CHECK(why == nullptr, who, ": ", why);
     TORCH_CHECK(work.numel() >= l.total, who, ": work has ", work.numel(), " bytes, the call needs ", l.total);
     const bool h16 = moe_h16(M);
-    bool use_no_a16 = false;
-    if (M > kUtqMoePassRows)
+    if (M > kUtqMoeMinPassRows)                                        // the largest pass that work holds, then equal passes
     {
-        for (const int64_t cand : {kUtqMoeMaxPassRows, int64_t{1024}})
+        int64_t lo = kUtqMoeMinPassRows, hi = M < kUtqMoeMaxPassRows ? M : kUtqMoeMaxPassRows;
+        while (lo < hi)
         {
-            Layout cl;
-            if (layout_for_pass(M, cand, false, cl) == nullptr && work.numel() >= cl.total)
-            {
-                l = cl;
-                break;
-            }
+            const int64_t mid = (lo + hi + 1) / 2;
+            layout(M, mid, l);
+            if (l.total <= work.numel()) lo = mid; else hi = mid - 1;
         }
-        // Under tighter pools where buffered a16 caps pass_rows below min(M, 2048), drop a16 only if it
-        // unlocks >= 1.5x larger pass_rows (strict Pareto win on both GB10 and RDNA4).
-        const int64_t target_pass = M < kUtqMoeMaxPassRows ? M : kUtqMoeMaxPassRows;
-        if (h16 && can_no_a16_ && l.pass < target_pass)
-        {
-            for (const int64_t cand : {kUtqMoeMaxPassRows, int64_t{1024}})
-            {
-                Layout cl;
-                if (layout_for_pass(M, cand, true, cl) == nullptr && cl.pass >= (3 * l.pass) / 2 && work.numel() >= cl.total)
-                {
-                    l = cl;
-                    use_no_a16 = true;
-                    break;
-                }
-            }
-        }
+        layout(M, utq_cdiv(M, utq_cdiv(M, lo)), l);
     }
     const int64_t pass_rows = l.pass;
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
@@ -1249,11 +1239,11 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                     g2l_.data_ptr<int64_t>(), x.data_ptr(), ids.data_ptr(), weights.data_ptr(), out.data_ptr(),
                     reinterpret_cast<int32_t*>(wb + l.off), reinterpret_cast<int32_t*>(wb + l.sorted), reinterpret_cast<float*>(wb + l.act),
                     reinterpret_cast<float*>(wb + l.y), reinterpret_cast<int32_t*>(wb + l.ex),
-                    (h16 && !use_no_a16) ? reinterpret_cast<uint16_t*>(wb + l.a16) : nullptr, g2l_.numel(), 0,
+                    nullptr, g2l_.numel(), 0,
                     static_cast<int>(M), static_cast<int>(H_), static_cast<int>(I_), static_cast<int>(Ia_), static_cast<int>(topk_),
                     static_cast<int>(E_), static_cast<int>(R_), x.scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
                     weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16 ? 1 : 0, act_, 0,
-                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, use_no_a16, shared_su_mode_};
+                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, shared_su_mode_};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = utq_stream(device_);
     const int64_t cols = staged_ ? 64 : kUtqMoeCols;                  // decode column group (the H16 MMA: 128)
@@ -1265,6 +1255,7 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
     const char* i0 = static_cast<const char*>(ids.data_ptr());
     const char* w0 = static_cast<const char*>(weights.data_ptr());
     char* o0 = static_cast<char*>(out.data_ptr());
+    const bool staged_lo = staged_ && k2_max_ <= 8;
     using MoeKernel = void (*)(UtqMoeParams);
     for (int64_t m0 = 0; m0 < M; m0 += pass_rows)                      // passes of at most pass_rows rows
     {
@@ -1287,12 +1278,15 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
             if (h16)
             {
                 p.stage = stage;
+                p.a16 = reinterpret_cast<uint16_t*>(wb + (stage ? l.a16 : l.y));
                 const unsigned rx = static_cast<unsigned>(stage == 0 && shared_su_mode_ == 2 ? rows : S);
                 const unsigned ry = stage ? 1u : (shared_su_mode_ == 0 ? static_cast<unsigned>(R_ - 1) : 1u);
                 utq_moe_rowexp<<<dim3(rx, ry), kUtqThreads, 0, st>>>(p);
                 utq_launched(who);
             }
-            const MoeKernel role = stage ? (h16 ? utq_moe_down_mma : utq_moe_down) : (h16 ? utq_moe_gu_mma : utq_moe_gu);
+            const MoeKernel dec_gu = staged_lo ? (direct_m1 ? utq_moe_gu_lo_r1 : utq_moe_gu_lo) : utq_moe_gu;
+            const MoeKernel dec_dn = staged_lo ? (direct_m1 ? utq_moe_down_lo_r1 : utq_moe_down_lo) : utq_moe_down;
+            const MoeKernel role = stage ? (h16 ? utq_moe_down_mma : dec_dn) : (h16 ? utq_moe_gu_mma : dec_gu);
             for (p.chunk_base = 0; p.chunk_base < chunks; p.chunk_base += kUtqGridY)   // grid.y parts (static count)
             {
                 const dim3 grid(h16 ? (stage ? m_dn : m_gu) : (stage ? g_dn : g_gu),
@@ -1301,7 +1295,7 @@ void Utq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at:
                 utq_launched(who);
             }
         }
-        const dim3 rgrid(static_cast<unsigned>(utq_grid1d(utq_cdiv(H_, kUtqMoeReduceThreads))), static_cast<unsigned>(rows));   // rows <= 2048
+        const dim3 rgrid(static_cast<unsigned>(utq_grid1d(utq_cdiv(H_, kUtqMoeReduceThreads))), static_cast<unsigned>(rows));   // rows <= 4096
         utq_moe_reduce<<<rgrid, kUtqMoeReduceThreads, 0, st>>>(p);
         utq_launched(who);
     }

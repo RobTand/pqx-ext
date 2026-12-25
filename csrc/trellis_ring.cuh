@@ -174,7 +174,13 @@ PQX_RING_FN uint32_t pqx_span_win(const uint32_t (&v)[pqx_span_len<K2>()])
     constexpr int rshift = (-end_bit) & 31;
     static_assert(word_idx < pqx_span_len<K2>() && (rshift <= 16 || word_idx >= 1), "window out of span");
     if constexpr (rshift <= 16)
+    {
+#if !defined(PQX_COMPAT_HOST_TEST) && !PQX_HIP
+        if constexpr (rshift == 8)
+            return __byte_perm(v[word_idx], 0u, 0x4421u);
+#endif
         return (v[word_idx] >> rshift) & 0xFFFFu;
+    }
     else
         return pqx_ring_fshr(v[word_idx], v[word_idx - 1], rshift) & 0xFFFFu;
 }

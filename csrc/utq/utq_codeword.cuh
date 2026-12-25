@@ -13,11 +13,13 @@
 constexpr uint32_t kUtqHashM = 0x83DCD12Du;
 
 // (s * 0x83DCD12D) mod 2^32 for s < 2^16. gfx1201: two full-rate 24-bit multiplies in place of the quarter-rate
-// v_mul_lo_u32, exact because s * 0x83DC and s * 0xD12D are below 2^32.
+// v_mul_lo_u32, exact because s * 0x83DC and s * 0xD12D are below 2^32. Without the fence LLVM re-combines them.
 __device__ __forceinline__ uint32_t utq_hash(uint32_t s)
 {
 #if PQX_HIP
-    return (__umul24(s, 0x83DCu) << 16) + __umul24(s, 0xD12Du);
+    uint32_t hi = __umul24(s, 0x83DCu);
+    pqx_mul24_fence(hi);
+    return (hi << 16) + __umul24(s, 0xD12Du);
 #else
     return s * kUtqHashM;
 #endif
@@ -63,6 +65,14 @@ __device__ __forceinline__ void utq_lane_cw(const uint32_t* tile, int lane, __ha
 
 // BODY once per rate, with constexpr int K2 bound; block-uniform k2 (7.5 is not a rate)
 #define UTQ_K2_CASE(N, ...) case N: { constexpr int K2 = N; __VA_ARGS__; } break;
+#define UTQ_K2_SWITCH_LO(k2, ...)                                                                          \
+    switch (k2)                                                                                            \
+    {                                                                                                      \
+        UTQ_K2_CASE(2, __VA_ARGS__) UTQ_K2_CASE(3, __VA_ARGS__) UTQ_K2_CASE(4, __VA_ARGS__)               \
+        UTQ_K2_CASE(5, __VA_ARGS__) UTQ_K2_CASE(6, __VA_ARGS__)                                            \
+        UTQ_K2_CASE(7, __VA_ARGS__) UTQ_K2_CASE(8, __VA_ARGS__)                                            \
+        default: break;                                                                                    \
+    }
 #define UTQ_K2_SWITCH(k2, ...)                                                                              \
     switch (k2)                                                                                            \
     {                                                                                                      \
