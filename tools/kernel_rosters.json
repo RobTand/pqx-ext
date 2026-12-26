@@ -83,5 +83,12 @@
  ],
  "ring": [
   "_Z23pqx_ring_dequant_kernelPKsPKiPKtPviiibb"
+ ],
+ "uva_gather": [
+  "_Z21uva_gather_raw16_vec814UvaRaw16Params",
+  "_Z23uva_gather_raw16_scalar14UvaRaw16Params",
+  "_Z25uva_gather_fp8_e8m0_vec1616UvaFp8E8M0Params",
+  "_Z29uva_gather_fp8_e8m0_subwarp1616UvaFp8E8M0Params",
+  "_Z29uva_gather_fp8_rowscale_vec1620UvaFp8RowScaleParams"
  ]
 }

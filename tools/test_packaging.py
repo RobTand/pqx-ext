@@ -157,7 +157,7 @@ def sdist_egg_info_and_version_never_import_torch():
             assert tf.extractfile("pqx_ext-0.4.1/csrc/ring/ring_gpu.cu").read() == (ROOT / "csrc/ring/ring_gpu.cu").read_bytes()
         csrc = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "csrc").rglob("*") if p.is_file())
         assert sorted(n for n in names if n.startswith("csrc/")) == csrc, "sdist csrc/ differs from the tree"
-        assert {"setup.py", "manifest.json", "pqx_ext/__init__.py", "LICENSE"} <= set(names)
+        assert {"setup.py", "manifest.json", "pqx_ext/__init__.py", "pqx_ext/uva_gather.py", "LICENSE"} <= set(names)
         assert not any(n.startswith(("tools/", ".github/")) for n in names)
 
 
@@ -225,12 +225,14 @@ def rocm_extensions_depend_on_headers_and_recompile_includers():
         T = load_setup(tree)
         with env(ROCM_HOME=td, PQX_EXT_COMPRESS=None), fake_torch(hip=True):
             exts = {e.name: e for e in T.extensions(list(T.MODULES))[0]}
-        assert sorted(exts) == ["pqx_ext._native_fp", "pqx_ext._ring", "pqx_ext._urtq", "pqx_ext._urtq_encode"]
+        assert sorted(exts) == ["pqx_ext._native_fp", "pqx_ext._ring", "pqx_ext._urtq", "pqx_ext._urtq_encode", "pqx_ext._uva_gather"]
         for e in exts.values():
             assert not any(("/ven" + "dor/") in d for d in e.depends), e.name
             assert "setup.py" in e.depends, e.name
             assert "build/hip_src/csrc/pqx_compat.cuh" in e.depends, e.name
             assert not (set(e.depends) & set(e.sources)), e.name
+        uva = exts["pqx_ext._uva_gather"]
+        assert not uva.libraries and "build/hip_src/csrc/uva_gather/uva_gather_kernels.cuh" in uva.depends
         assert "build/hip_src/csrc/ring/ring_plan.h" in exts["pqx_ext._ring"].depends
         assert "build/hip_src/csrc/urtq/urtq_guards.h" in exts["pqx_ext._urtq"].depends
         ea, eb = exts["pqx_ext._urtq"].extra_compile_args, exts["pqx_ext._ring"].extra_compile_args
@@ -357,6 +359,8 @@ def cuda_extensions_get_prefix_maps():
         with env(TORCH_CUDA_ARCH_LIST="8.0;8.9"), fake_torch(hip=False, cuda_home=str(cuda_dir), arch_fn=real_arch_fn):
             assert refused(S.extensions, ["urtq_encode"], need="no URTQ encoder target")
             assert len(S.extensions(["urtq"])[0]) == 1
+            uva, = S.extensions(["uva_gather"])[0]
+            assert uva.name == "pqx_ext._uva_gather" and not uva.libraries
 
 
 @test
@@ -379,18 +383,18 @@ def rocm_extensions_get_prefix_maps():
         assert any("offload-arch" in f for f in cxx_r) and any("gpu-rdc" in f for f in cxx_r), cxx_r
         assert "--offload-arch=gfx1201" in nv_r and "-fno-gpu-rdc" in nv_r, nv_r
         # URTQ modules honor PYTORCH_ROCM_ARCH (default gfx1201;gfx1151), filtering out non-WMMA gfx10xx,
-        # while native_fp and ring compile for every target in PYTORCH_ROCM_ARCH.
+        # while native_fp, ring and uva_gather compile for every target in PYTORCH_ROCM_ARCH.
         with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH=None), fake_torch(hip=True):
             exts_d = {e.name: e for e in T.extensions(["urtq", "urtq_encode", "ring"])[0]}
         for name, ext_obj in exts_d.items():
             nv_u = ext_obj.extra_compile_args["nvcc"]
             assert "--offload-arch=gfx1201" in nv_u and "--offload-arch=gfx1151" in nv_u, (name, nv_u)
         with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1030;gfx1100;gfx1151;gfx1201;gfx1151"), fake_torch(hip=True):
-            exts_f = {e.name: e for e in T.extensions(["ring", "native_fp", "urtq"])[0]}
+            exts_f = {e.name: e for e in T.extensions(["ring", "native_fp", "urtq", "uva_gather"])[0]}
         nv_u = exts_f["pqx_ext._urtq"].extra_compile_args["nvcc"]
         assert [f for f in nv_u if f.startswith("--offload-arch=")] == [
             "--offload-arch=gfx1100", "--offload-arch=gfx1151", "--offload-arch=gfx1201"], nv_u
-        for full_name in ("pqx_ext._ring", "pqx_ext._native_fp"):
+        for full_name in ("pqx_ext._ring", "pqx_ext._native_fp", "pqx_ext._uva_gather"):
             nv_full = exts_f[full_name].extra_compile_args["nvcc"]
             assert "--offload-arch=gfx1030" in nv_full and "--offload-arch=gfx1201" in nv_full, (full_name, nv_full)
         with env(ROCM_HOME=td, PYTORCH_ROCM_ARCH="gfx1030"), fake_torch(hip=True):

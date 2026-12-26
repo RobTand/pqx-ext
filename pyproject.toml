@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pqx_ext"
 version = "0.4.1"
-description = "Clean-room PQX v1.0 kernels for CUDA and ROCm: URTQ1 cubic trellis serving and encoding, native FP8 E4M3, and ring embedding sidecars"
+description = "Clean-room PQX v1.0 kernels for CUDA and ROCm: URTQ1 cubic trellis serving and encoding, native FP8 E4M3, ring embedding sidecars and pinned host row gather"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
