@@ -21,12 +21,12 @@ import numpy as np
 
 try:
     import torch
-except ImportError:
+except ModuleNotFoundError:
     torch = None
 
 try:
     import pqx_ext
-except ImportError:
+except ModuleNotFoundError:
     pqx_ext = None
 
 RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
