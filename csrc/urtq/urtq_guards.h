@@ -680,8 +680,6 @@ static inline const char* urtq_act_layout(const UrtqShape& s, const UrtqLeaf* le
     return nullptr;
 }
 
-static inline bool urtq_can_select_columns(const UrtqShape& s, bool grouped) { return !grouped && s.num_leaves == 1; }
-
 // The runs reuse one buffer. Every short call runs the whole A16 plan. Longer calls use
 // A16 spans with the original split width and low-bit layouts that grow monotonically.
 static inline const char* urtq_linear_workspace_bytes(const UrtqShape& s, const UrtqSlots& slots, const UrtqLeaf* leaf,
@@ -692,7 +690,11 @@ static inline const char* urtq_linear_workspace_bytes(const UrtqShape& s, const 
     if (rows < 0 || rows > kUrtqI32Max) return "rows must be in [0, 2^31)";
     if (selected < -1) return "selected must be -1 (full plan) or >= 0";
     if (selected > kUrtqI32Max) return "S must fit int32";
-    if (selected >= 0) return urtq_can_select_columns(s, grouped) ? nullptr : "selected columns need a single-leaf plan";
+    if (selected >= 0)
+    {
+        if (grouped) return "selected columns are not supported on a grouped plan";
+        return s.num_leaves == 1 ? nullptr : "selected columns need a single-leaf plan";
+    }
     if (count < 0 || count > s.num_leaves || (count && !runs)) return "invalid linear runs";
     const char* why;
     const bool mixed = count && rows > kUrtqMBlas;

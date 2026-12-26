@@ -58,7 +58,16 @@ static void moe_rules()
     // g 20 has silu 20 without a clamp. The clamp acts above on the gate and on both sides of up
     const float g = 20.0f + 0x1p-6f, u = 1.0f + 0x1p-9f;
     expect(pqx_moe_slot_act(0, g, u, 0.0f, w) == g * u && pqx_moe_slot_act(1, g, u, 0.0f, w) == 15.0f && pqx_moe_slot_act(2, g, u, 0.0f, w) == 15.0f,
-           "modes 1 and 2 round gate, up and w act to BF16; mode 0 leaves w to the term");
+           "modes 1 and 2 round gate and up to BF16; mode 0 leaves w to the term");
+    // SiLU(20) = 20. Adjacent BF16 values here differ by 1/8.
+    const auto rounded = [](float weight, float want) {
+        return want != weight * 20.0f && pqx_moe_slot_act(0, 20.0f, 1.0f, 0.0f, weight) == 20.0f &&
+               pqx_moe_slot_act(1, 20.0f, 1.0f, 0.0f, weight) == want && pqx_moe_slot_act(2, 20.0f, 1.0f, 0.0f, weight) == want;
+    };
+    expect(rounded(1.0f + 0x1p-9f, 20.0f), "weighted activation 20.0390625 rounds down to BF16");
+    expect(rounded(1.0f + 0x1p-8f, 20.125f), "weighted activation 20.078125 rounds up to BF16");
+    expect(rounded(1.0f + 0x1p-6f, 20.25f), "weighted activation 20.3125 rounds down to even");
+    expect(rounded(1.0f - 0x1p-6f, 19.75f), "weighted activation 19.6875 rounds up to even");
     expect(pqx_moe_slot_act(1, -20.0f, 1.0f, 10.0f, 1.0f) == pqx_moe_slot_act(1, -20.0f, 1.0f, 0.0f, 1.0f) &&
            pqx_moe_slot_act(1, 20.0f, 1.0f, 10.0f, 1.0f) == pqx_moe_slot_act(1, 10.0f, 1.0f, 0.0f, 1.0f) &&
            pqx_moe_slot_act(1, 20.0f, -30.0f, 10.0f, 1.0f) == -pqx_moe_slot_act(1, 20.0f, 10.0f, 10.0f, 1.0f), "the gate clamp is one-sided");
@@ -236,9 +245,10 @@ static void activation_workspace()
            !urtq_act_layout(wide, leaf, r, slots.target, 8388480, l) &&
            refuses(urtq_act_layout(wide, leaf, r, slots.target, 8388481, l), "grid"), "low-bit row and grid limits");
     expect(!urtq_linear_workspace_bytes(wide, slots, leaf, nullptr, 0, 9, 1, bytes) && !bytes &&
-           urtq_linear_workspace_bytes(wide, slots, leaf, nullptr, 0, 9, 1, bytes, true) &&
+           refuses(urtq_linear_workspace_bytes(wide, slots, leaf, nullptr, 0, 9, 1, bytes, true), "not supported on a grouped plan") &&
+           refuses(urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, 9, 1, bytes, true), "not supported on a grouped plan") &&
            urtq_linear_workspace_bytes(wide, slots, leaf, nullptr, 0, 9, kUrtqI32Max + 1, bytes) &&
-           urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, 9, 1, bytes) &&
+           refuses(urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, 9, 1, bytes), "single-leaf plan") &&
            urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, -1, -1, bytes) &&
            urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, 9, -2, bytes), "selected columns use registers and require one leaf and int32 width");
 }

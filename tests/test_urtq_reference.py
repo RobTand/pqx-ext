@@ -372,6 +372,10 @@ def check_refusals(gpu):
     gpu.grouped([rand_trellis(rng, 256, 64, 4) for _ in range(4)], [4] * 4, 64)
     g, z = gpu.last, lambda *s, dt=torch.bfloat16: torch.zeros(*s, dtype=dt, device=gpu.dev)
     tr, one = gpu.t(rand_trellis(rng, 256, 256, 4)), torch.ones(256, dtype=torch.bfloat16, device=gpu.dev)
+    plan = gpu.pqx.Urtq1LinearPlan
+    grouped = plan([tr], [one], [one], [4], grouped=True)
+    multi = plan([tr, tr], [one, one], [one, one], [4, 4])
+    columns = lambda p: p.columns_into(z(1, 256), z(4, dt=torch.int32), z(1, 4), gpu.work(256), None)
     case = MoeCase(rng, 2, 2, 128, 128, 2, (4, 4, 4))
     x, ids, w, _ = case.draw(rng, 4)
     gpu.moe(case, False)
@@ -380,9 +384,11 @@ def check_refusals(gpu):
     call(torch.float32)
     return {"partial sums into BF16": refused(lambda: call(torch.bfloat16), "out has dtype"),
             "grouped: x of one leaf": refused(lambda: g.run_into(z(2, 256), z(2, 256), gpu.work(1 << 16), None), "x dim 1 is 256, want 1024"),
-            "grouped: low-bit activation": refused(lambda: gpu.pqx.Urtq1LinearPlan([tr], [one], [one], [4], act=["fp8_e4m3"], grouped=True), "runs A16"),
-            "grouped: selected columns": refused(lambda: gpu.pqx.Urtq1LinearPlan([tr], [one], [one], [4], grouped=True).columns_into(
-                z(1, 256), z(4, dt=torch.int32), z(1, 4), gpu.work(256), None), "single-leaf plan")}
+            "grouped: low-bit activation": refused(lambda: plan([tr], [one], [one], [4], act=["fp8_e4m3"], grouped=True), "runs A16"),
+            "grouped: selected columns": refused(lambda: columns(grouped), "not supported on a grouped plan"),
+            "grouped: column workspace": refused(lambda: grouped.workspace_bytes(1, 4), "not supported on a grouped plan"),
+            "multi-leaf: selected columns": refused(lambda: columns(multi), "single-leaf plan"),
+            "multi-leaf: column workspace": refused(lambda: multi.workspace_bytes(1, 4), "single-leaf plan")}
 
 
 def self_test():

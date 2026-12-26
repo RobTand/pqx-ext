@@ -962,7 +962,8 @@ void Urtq1LinearPlan::columns_into(const at::Tensor& x, const at::Tensor& ids, c
                                    const c10::optional<at::Tensor>& bias) const
 {
     const char* who = "Urtq1LinearPlan.columns_into";
-    TORCH_CHECK(urtq_can_select_columns(shape_, grouped_), who, ": needs a single-leaf plan");
+    TORCH_CHECK(!grouped_, who, ": not supported on a grouped plan");
+    TORCH_CHECK(shape_.num_leaves == 1, who, ": needs a single-leaf plan");
     TORCH_CHECK(ids.defined() && (ids.dim() == 1 || ids.dim() == 2), who, ": ids must be I32 [S] or [M, S]");
     const int64_t S = ids.size(-1);
     TORCH_CHECK(S <= kUrtqI32Max, who, ": S must fit int32");
