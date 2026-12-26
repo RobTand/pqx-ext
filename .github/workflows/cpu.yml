@@ -59,6 +59,9 @@ jobs:
       - name: Rules of the workflows
         run: python -I -B tools/test_wheels_workflow.py
 
+      - name: Tests of the HIP resource gate
+        run: python -I -B tools/test_hip_resource_gate.py
+
       - name: Packaging tests of setup.py
         run: python -I -B tools/test_packaging.py
 

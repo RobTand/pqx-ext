@@ -578,6 +578,11 @@ def test_cpu_csrc_count_from_manifest():
     assert any("tools/test_wheels_workflow.py" in r for _, _, r in runs("cpu.yml")), "cpu.yml does not run this test"
 
 
+def test_cpu_hip_resource_gate():
+    command = "python -I -B tools/test_hip_resource_gate.py"
+    assert command in [r for j, _, r in runs("cpu.yml") if j == "cpu"], f"cpu.yml does not run {command}"
+
+
 def main() -> int:
     global ROOT
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])

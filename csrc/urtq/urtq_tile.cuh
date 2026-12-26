@@ -470,7 +470,8 @@ __device__ __forceinline__ pqx_v16h urtq_tile_b_gfx11(int lane, const pqx_v8h& g
 // 16 B chunk slot of chunk ch in operand row r: the 32 fragments of one WMMA cover the LDS banks evenly
 __device__ __forceinline__ int urtq_tile_slot(int r, int ch) { return ch ^ ((r >> 1) & 3); }
 
-// Native vectors keep 16 B copies from global memory to LDS in registers. Clang 24 puts uint4 arrays in scratch.
+// With a shared offset, Clang 23 (ROCm 7.14.1) and Clang 24 (ROCm 10.2.0) put uint4 arrays in scratch.
+// Keep urtq_v4u on both compilers so 16 B copies from global memory to LDS stay in registers.
 typedef uint32_t urtq_v4u __attribute__((ext_vector_type(4)));
 template <int NA> struct UrtqTileRows { urtq_v4u v[NA]; uint4 su; };
 
