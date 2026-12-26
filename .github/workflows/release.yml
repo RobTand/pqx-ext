@@ -167,11 +167,11 @@ jobs:
           python -c 'import torch; print("torch", torch.__version__)'
           nvcc --version
           export TORCH_CUDA_ARCH_LIST="$ARCH_LIST" MAX_JOBS="$(nproc)"
-          for m in urtq urtq_encode native_fp ring; do
+          for m in urtq urtq_encode native_fp ring uva_gather; do
             PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
             rm -rf build/temp*
           done
-          for m in urtq urtq_encode native_fp ring; do
+          for m in urtq urtq_encode native_fp ring uva_gather; do
             grep -E "ptxas|bytes stack frame|Compiling entry function|Function properties|Used [0-9]+ registers" \
               "/out/${m}_build.log" > "/out/${m}_ptxas.log"
           done
@@ -179,7 +179,7 @@ jobs:
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
           : > /out/gated_so.sha256
           ENC_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.urtq_encode_cuda_arches(os.environ["ARCH_LIST"])))')
-          for m in urtq urtq_encode native_fp ring; do
+          for m in urtq urtq_encode native_fp ring uva_gather; do
             so=$(one build/lib*/pqx_ext/_${m}.*so)
             arch="$ARCH_LIST"; [[ "$m" == "urtq_encode" ]] && arch="$ENC_ARCH_LIST"
             python -I -B tools/ptxas_gate.py --ptxas-log "/out/${m}_ptxas.log" --so "$so" --roster "$m" \
@@ -199,7 +199,7 @@ jobs:
           shopt -s nullglob
           wheels=("$DIST_DIR"/pqx_ext-*.whl)
           (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
-          for f in urtq_gate.json urtq_encode_gate.json native_fp_gate.json ring_gate.json gated_so.sha256; do
+          for f in urtq_gate.json urtq_encode_gate.json native_fp_gate.json ring_gate.json uva_gather_gate.json gated_so.sha256; do
             test -s "$DIST_DIR/$f"
           done
           (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
@@ -272,7 +272,7 @@ jobs:
           python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
           python -c 'import torch; print("torch", torch.__version__)'
           export MAX_JOBS="$(nproc)"
-          for m in urtq urtq_encode native_fp ring; do
+          for m in urtq urtq_encode native_fp ring uva_gather; do
             PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
             rm -rf build/temp*
           done
@@ -280,9 +280,9 @@ jobs:
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
           : > /out/gated_so.sha256
           URTQ_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.urtq_rocm_arches(os.environ["PYTORCH_ROCM_ARCH"])))')
-          for m in urtq urtq_encode native_fp ring; do
+          for m in urtq urtq_encode native_fp ring uva_gather; do
             so=$(one build/lib*/pqx_ext/_${m}.*so)
-            arch="$URTQ_ARCH_LIST"; [[ "$m" == "native_fp" || "$m" == "ring" ]] && arch="$PYTORCH_ROCM_ARCH"
+            arch="$URTQ_ARCH_LIST"; [[ "$m" == "native_fp" || "$m" == "ring" || "$m" == "uva_gather" ]] && arch="$PYTORCH_ROCM_ARCH"
             python -I -B tools/hip_resource_gate.py --so "$so" --build-log "/out/${m}_build.log" --roster "$m" \
               --expected-arch "$arch" --out "/out/dist/${m}_hip_gate.json"
             sha256sum "$so" >> /out/gated_so.sha256
@@ -300,7 +300,7 @@ jobs:
           shopt -s nullglob
           wheels=("$DIST_DIR"/pqx_ext-*.whl)
           (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
-          for f in urtq_hip_gate.json urtq_encode_hip_gate.json native_fp_hip_gate.json ring_hip_gate.json gated_so.sha256; do
+          for f in urtq_hip_gate.json urtq_encode_hip_gate.json native_fp_hip_gate.json ring_hip_gate.json uva_gather_hip_gate.json gated_so.sha256; do
             test -s "$DIST_DIR/$f"
           done
           (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
@@ -374,7 +374,7 @@ jobs:
           python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
           python -c 'import torch; print("torch", torch.__version__)'
           export MAX_JOBS="$(nproc)"
-          for m in urtq urtq_encode native_fp ring; do
+          for m in urtq urtq_encode native_fp ring uva_gather; do
             PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
             rm -rf build/temp*
           done
@@ -382,9 +382,9 @@ jobs:
           one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
           : > /out/gated_so.sha256
           URTQ_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.urtq_rocm_arches(os.environ["PYTORCH_ROCM_ARCH"])))')
-          for m in urtq urtq_encode native_fp ring; do
+          for m in urtq urtq_encode native_fp ring uva_gather; do
             so=$(one build/lib*/pqx_ext/_${m}.*so)
-            arch="$URTQ_ARCH_LIST"; [[ "$m" == "native_fp" || "$m" == "ring" ]] && arch="$PYTORCH_ROCM_ARCH"
+            arch="$URTQ_ARCH_LIST"; [[ "$m" == "native_fp" || "$m" == "ring" || "$m" == "uva_gather" ]] && arch="$PYTORCH_ROCM_ARCH"
             python -I -B tools/hip_resource_gate.py --so "$so" --build-log "/out/${m}_build.log" --roster "$m" \
               --expected-arch "$arch" --out "/out/dist/${m}_hip_gate.json"
             sha256sum "$so" >> /out/gated_so.sha256
@@ -402,7 +402,7 @@ jobs:
           shopt -s nullglob
           wheels=("$DIST_DIR"/pqx_ext-*.whl)
           (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
-          for f in urtq_hip_gate.json urtq_encode_hip_gate.json native_fp_hip_gate.json ring_hip_gate.json gated_so.sha256; do
+          for f in urtq_hip_gate.json urtq_encode_hip_gate.json native_fp_hip_gate.json ring_hip_gate.json uva_gather_hip_gate.json gated_so.sha256; do
             test -s "$DIST_DIR/$f"
           done
           (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)

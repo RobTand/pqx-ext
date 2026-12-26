@@ -2,7 +2,7 @@
 
 `pqx_ext` 0.4.1 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
 It provides the serving and encoding kernels for **URTQ** (wire codec `urtq1` / `urtq1_cubic`, an unrotated cubic trellis codec with 14 rates
-from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring embedding sidecar kernels
+from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, pinned host row gather and ring embedding sidecar kernels
 (n-gram hashing, coalesced POSIX `pread` gather, and GPU ring dequantization). At run time it requires only PyTorch.
 
 ## Install
@@ -27,14 +27,15 @@ from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring e
 | `pqx_ext._urtq` | URTQ (`urtq1`) serving ABI v1: `URTQ1_ABI_VERSION`, `urtq1_target`, `Urtq1LinearPlan`, `Urtq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4 |
 | `pqx_ext._native_fp` | Native FP8 E4M3 weights with channel or 128 x 128 block scales, used through `pqx_ext.native_fp`: `native_fp_linear`, `native_fp_dequant`, `NativeFpMoePlan`, `native_fp_capabilities` |
 | `pqx_ext._ring` | Clean-room ring embedding sidecars: `ngram_hash_cpu`, `ngram_gather_cpu`, `ngram_gather_start_cpu`, `ngram_gather_wait_cpu`, and GPU `ngram_dequant` |
+| `pqx_ext._uva_gather` | CUDA and HIP zero-copy row gather on discrete GPUs through `pqx_ext.uva_gather` |
 | `pqx_ext._urtq_encode` | URTQ (`urtq1`) trellis encoder, imported on demand through `pqx_ext.encode` (not loaded by default). CUDA: `sm_120` and `sm_121a` only; ROCm: wave32 RDNA 3 / 3.5 / 4 |
 
-`import pqx_ext` re-exports the public names of `_urtq`, `_ring`, and `native_fp`, and provides `pqx_ext.info()`
-returning the build facts of each loaded module (`urtq`, `native_fp`, and `ring`).
+`import pqx_ext` re-exports the public names of `_urtq`, `_ring`, `native_fp` and `uva_gather`, and provides `pqx_ext.info()`
+returning the build facts of each loaded module (`urtq`, `native_fp`, `ring` and `uva_gather`).
 
 ## URTQ (`urtq1` / `urtq1_cubic`) kernels
 
-All four compiled modules are built from clean-room sources under `csrc/` with `-DPQX_NO_VENDOR`. URTQ serves the 14
+All five compiled modules are built from clean-room sources under `csrc/` with `-DPQX_NO_VENDOR`. URTQ serves the 14
 rates `k2 = 2 * bits` in `2..14` and `16` (1 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
 `sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`). `urtq1_target(device)` returns the matched native target
 string or `""`; a plan refuses a device without matching native code.
@@ -105,6 +106,27 @@ In that case, the gather raises an error and leaves no workers running.
 
 Run pooled gathers only after `fork()`. A child refuses pooled gathers if it inherits a pool because the worker threads stay in the parent.
 
+## Pinned host row tables
+
+Bind each immutable CPU table before graph capture. The plan checks both ends of each mapping and runs a canary by default.
+A discrete GPU must support host memory mapping (and unified addressing on CUDA).
+
+| Factory on `UvaRowTablePlan` | Pinned inputs | Output |
+|---|---|---|
+| `from_raw16` | BF16, FP16 or int16 weights of shape `[V,D]` | Same dtype |
+| `from_fp8_e8m0` | E4M3fn or byte weights and byte scales of shape `[V,D/32]` | BF16 |
+| `from_fp8_rowscale` | E4M3fn or byte weights and FP32 scales of shape `[V]` | BF16 |
+
+Pass the device index after the input tensors. Use `row_offset` for the first global ID of a shard.
+Call `plan.gather_into(row_ids, out, oob_policy=0, oob_count=None)` on the current device stream.
+Use contiguous device tensors with stable addresses. Supply int32 or int64 IDs and an output of shape `[*row_ids.shape,D]`.
+Each invalid ID gives a zero row and adds one to the optional int32 counter.
+With `OOB_SENTINEL_MINUS1`, ID `-1` gives a zero row without an increment.
+
+Keep the plan and buffer addresses valid through the last replay. You can change ID values between replays.
+Stop all replays before `plan.close()`. The default close waits for device readers before it releases the pinned owners.
+Use `close(False)` only after you have fenced all readers.
+
 ## Install from source
 
 Use Python >= 3.10, `setuptools>=77`, `wheel`, `ninja`, and an installed PyTorch build for your CUDA or ROCm version:
@@ -125,7 +147,7 @@ Compiled objects get `-ffile-prefix-map` for the source tree (`/pqx-src`) and Py
 
 | Variable | Effect |
 |---|---|
-| `PQX_EXT_MODULES` | Comma-separated subset of `urtq,urtq_encode,native_fp,ring` (default: all four). Allowed only with `build_ext`. |
+| `PQX_EXT_MODULES` | Comma-separated subset of `urtq,urtq_encode,native_fp,ring,uva_gather` (default: all five). Allowed only with `build_ext`. |
 | `TORCH_CUDA_ARCH_LIST` | CUDA targets. Default is `8.0;8.6;8.9;9.0`, plus `10.0;12.0` (nvcc >= 12.8) and `12.1a` (nvcc >= 12.9). `_urtq_encode` builds for `12.0` and `12.1a` only. |
 | `PYTORCH_ROCM_ARCH` | ROCm targets (default `gfx1201;gfx1151`). Only wave32 RDNA targets `gfx10xx` to `gfx12xx` are accepted. |
 | `PQX_FORCE_PORTABLE_BITOPS` | `1` (ROCm) selects the exact integer forms in `csrc/pqx_compat.cuh` instead of AMD builtins. |
@@ -139,12 +161,15 @@ Compiled objects get `-ffile-prefix-map` for the source tree (`/pqx-src`) and Py
 - `tools/audit_repo.py`: verifies `manifest.json`, include closures, single-asm header rule, license/hygiene rules,
   workflows, sdist, and wheels.
 - `tools/ptxas_gate.py` (CUDA) and `tools/hip_resource_gate.py` (ROCm): enforce zero register spills, zero stack
-  frames / private scratch, and exact kernel rosters from `tools/kernel_rosters.json` for all four modules
-  (`urtq`, `urtq_encode`, `native_fp`, `ring`).
+  frames / private scratch, and exact kernel rosters from `tools/kernel_rosters.json` for all five modules
+  (`urtq`, `urtq_encode`, `native_fp`, `ring`, `uva_gather`).
 - `tools/test_pqx_compat_ref.cpp` and `tools/test_csrc_guards.py`: host C++17 verification of `pqx_compat.cuh`,
-  `pqx_bf16_math.cuh`, `trellis_ring.cuh`, `urtq` / `native_fp` host guards, and `csrc/ring/ring_cpu.cpp`.
+  `pqx_bf16_math.cuh`, `trellis_ring.cuh`, `urtq` / `native_fp` / `uva_gather` host guards, and `csrc/ring/ring_cpu.cpp`.
 - `tests/urtq_oracle.py`, `tests/test_urtq_moe_ws21.py` and `tests/test_urtq_reference.py`: GPU tests. The last one has exact cases for
   `grouped=True` and the reference modes; with `--self-test` it runs them on a NumPy model without a GPU and must find each fault.
+- `tests/test_uva_gather_gpu.py --out FILE` checks raw bits, invalid inputs and graph replays.
+- `tests/bench_uva_gather_crossover.py --out FILE --power-window-s 1.5` compares UVA with CPU gather and asynchronous H2D.
+  Use `--input FILE --power-samples JSONL --out ANNOTATED` to integrate trailing power samples over each measurement window.
 - `tools/test_packaging.py` and `tools/test_wheels_workflow.py`: torch-free tests of `setup.py` and CI workflows.
 
 ## License

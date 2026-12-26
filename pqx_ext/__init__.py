@@ -7,13 +7,14 @@ Compiled extension modules:
                        (CUDA sm_80..sm_121a; ROCm gfx1100/1151/1200/1201)
   pqx_ext._ring        clean-room ring embedding sidecars: n-gram hash, coalesced POSIX pread gather,
                        and GPU ring dequantization with optional Walsh-Hadamard rotation
+  pqx_ext._uva_gather   pinned host row tables with optional FP8 dequantization
   pqx_ext._urtq_encode  URTQ1 trellis encoder, imported on demand by pqx_ext.encode
 
-The public names of _urtq, _ring, and the native_fp facade are re-exported at top level.
+The public names of _urtq, _ring, and the native_fp and uva_gather facades are re-exported at top level.
 """
 import torch  # noqa: F401 - loads libtorch before extension modules
 
-from . import _native_fp, _ring, _urtq, native_fp
+from . import _native_fp, _ring, _urtq, _uva_gather, native_fp, uva_gather
 
 __version__ = "0.4.1"
 
@@ -32,6 +33,7 @@ for _k in (
 ):
     if hasattr(native_fp, _k):
         globals()[_k] = getattr(native_fp, _k)
+globals().update({k: getattr(uva_gather, k) for k in uva_gather.__all__})
 del _m, _k
 
 
@@ -42,4 +44,5 @@ def info() -> dict:
         "urtq": _urtq.info(),
         "native_fp": _native_fp.info(),
         "ring": _ring.info(),
+        "uva_gather": _uva_gather.info(),
     }

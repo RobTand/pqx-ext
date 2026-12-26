@@ -341,7 +341,7 @@ def check_container_build(key, run):
     inner = HEREDOC.search(run)[2]
     version = '''test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"'''
     assert version in inner.splitlines(), key
-    assert re.search(r"^for m in urtq urtq_encode native_fp ring; do\n\s+PQX_EXT_MODULES=\$m python setup\.py build_ext\b",
+    assert re.search(r"^for m in urtq urtq_encode native_fp ring uva_gather; do\n\s+PQX_EXT_MODULES=\$m python setup\.py build_ext\b",
                      inner, re.M), key
 
 
@@ -350,7 +350,7 @@ def test_reject_incomplete_container_build():
         run = next(s["run"] for s in steps(job) if "docker run" in s.get("run", ""))
         arch = ["PYTORCH_ROCM_ARCH", "ROCM_HOME"] if key in ROCM else ["ARCH_LIST"]
         flags = ["-e " + var for var in ["PY_VERSION", "TORCH_INDEX", "TORCH_SPEC", *arch]]
-        for token in [*flags, " ring", ' = "$PY_VERSION"']:
+        for token in [*flags, " ring", " uva_gather", ' = "$PY_VERSION"']:
             with TestCase().assertRaises(AssertionError, msg=(name, key, token)):
                 check_container_build(key, run.replace(token, "", 1))
 
@@ -520,12 +520,12 @@ def test_sha256sums_locale():
 
 def test_gates_and_audits():
     """The tree audit runs before each build or in release preflight. Each job gates
-    all four clean-room modules by the exact rosters of tools/kernel_rosters.json, hashes every gated .so into
-    gated_so.sha256 for the wheel audit and requires every gate report: CUDA ptxas gates of all four modules, ROCm HIP
-    gates of the two URTQ modules across every compiled URTQ RDNA3/3.5/4 arch and of native_fp and ring on PYTORCH_ROCM_ARCH."""
+    all five clean-room modules by the exact rosters of tools/kernel_rosters.json, hashes every gated .so into
+    gated_so.sha256 for the wheel audit and requires every gate report: CUDA ptxas gates of all five modules, ROCm HIP
+    gates of the two URTQ modules across every compiled URTQ RDNA3/3.5/4 arch and of native_fp, ring and uva_gather on PYTORCH_ROCM_ARCH."""
     rosters = json.loads((ROOT / "tools/kernel_rosters.json").read_text(encoding="utf-8"))
-    want = {"cuda": ("ptxas_gate.py", ["urtq", "urtq_encode", "native_fp", "ring"], "_gate.json"),
-            "rocm": ("hip_resource_gate.py", ["urtq", "urtq_encode", "native_fp", "ring"], "_hip_gate.json")}
+    want = {"cuda": ("ptxas_gate.py", ["urtq", "urtq_encode", "native_fp", "ring", "uva_gather"], "_gate.json"),
+            "rocm": ("hip_resource_gate.py", ["urtq", "urtq_encode", "native_fp", "ring", "uva_gather"], "_hip_gate.json")}
     bad = []
     for name, key, job in build_jobs():
         j = f"{name}/{key}"
@@ -543,6 +543,9 @@ def test_gates_and_audits():
         assert re.search(r"LC_ALL=C (?:&& )?sha256sum -- \* > SHA256SUMS", post), j
         kind = "rocm" if key in ROCM else "cuda"
         tool, mods, suffix = want[kind]
+        loops = re.findall(r"for m in ([a-z_ ]+); do", post)
+        if len(loops) != (3 if kind == "cuda" else 2) or any(loop.split() != mods for loop in loops):
+            bad.append(f"{j}: build, log and gate loops must cover {mods}")
         loop = re.search(r"for m in ([a-z_ ]+); do[^\n]*\n\s*so=\$\(one build/lib\*/pqx_ext/_\$\{m\}\.\*so\)\n"
                          r"(?:\s*arch=[^\n]*\n)?\s*python -I -B "
                          rf"tools/{re.escape(tool)} [^\n]*--roster \"\$m\"[^\n]*--out \"/out/dist/\$\{{m\}}{re.escape(suffix)}\"\n"
@@ -556,9 +559,9 @@ def test_gates_and_audits():
             if "setup.urtq_rocm_arches" not in post:
                 bad.append(f"{j}: URTQ_ARCH_LIST is not derived from setup.urtq_rocm_arches")
             if not ('arch="$URTQ_ARCH_LIST"' in post
-                    and '[[ "$m" == "native_fp" || "$m" == "ring" ]] && arch="$PYTORCH_ROCM_ARCH"' in post
+                    and '[[ "$m" == "native_fp" || "$m" == "ring" || "$m" == "uva_gather" ]] && arch="$PYTORCH_ROCM_ARCH"' in post
                     and re.search(r'hip_resource_gate\.py [^\n]*--expected-arch "\$arch" ', post)):
-                bad.append(f"{j}: the HIP gate does not cover every compiled URTQ arch and PYTORCH_ROCM_ARCH (native_fp, ring)")
+                bad.append(f"{j}: the HIP gate does not cover every compiled URTQ arch and PYTORCH_ROCM_ARCH (native_fp, ring, uva_gather)")
         if not re.search(r"tools/audit_repo\.py --wheel \"\$wheel\" --gated-so /out/gated_so\.sha256", post):
             bad.append(f"{j}: the wheel is not audited against the gated .so digests")
         need = re.search(r"for f in ([^;\n]+); do\s+test -s \"\$DIST_DIR/\$f\"", post)

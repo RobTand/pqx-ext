@@ -5,8 +5,8 @@ Run from anywhere with `python -I -B tools/audit_repo.py [options]`:
   --check-git [--strict-clean]  audit the files `git ls-files` lists (strict: no untracked file either)
   --check-workflows             pinned actions, minimal permissions, no expression inside a run: script
   --sdist PATH                  audit the sdist members against the tree
-  --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the four gated .so files:
-                                _urtq, _urtq_encode, _native_fp, _ring)
+  --wheel PATH [--gated-so F]   audit one wheel (F: sha256sum lines of the five gated .so files:
+                                _urtq, _urtq_encode, _native_fp, _ring, _uva_gather)
 Exit 0 when every check passes, 1 when one fails."""
 import argparse
 import ast
@@ -29,7 +29,7 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = "0.4.1"
 DIST = f"pqx_ext-{VERSION}"
-MODULES = ("urtq", "urtq_encode", "native_fp", "ring")
+MODULES = ("urtq", "urtq_encode", "native_fp", "ring", "uva_gather")
 results = {}
 
 
@@ -55,7 +55,8 @@ M = json.loads(read("manifest.json"))
 CSRC = {rel: sha((ROOT / rel).read_bytes()) for rel in sorted(
     str(PurePosixPath(Path(dp).relative_to(ROOT), f)) for dp, _, fs in os.walk(ROOT / "csrc") for f in fs)}
 LICENSE_FILES = tuple(re.findall(r'"([^"]+)"', re.search(r"^license-files = \[(.*)\]$", read("pyproject.toml"), re.M).group(1)))
-PACKAGE_FILES = ("pqx_ext/__init__.py", "pqx_ext/encode.py", "pqx_ext/native_fp.py", "setup.py", "pyproject.toml", "manifest.json", "MANIFEST.in", "README.md")
+PY_FILES = ("pqx_ext/__init__.py", "pqx_ext/encode.py", "pqx_ext/native_fp.py", "pqx_ext/uva_gather.py")
+PACKAGE_FILES = (*PY_FILES, "setup.py", "pyproject.toml", "manifest.json", "MANIFEST.in", "README.md")
 SDIST_GENERATED = {"PKG-INFO", "setup.cfg"} | {f"pqx_ext.egg-info/{n}" for n in (
     "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "requires.txt", "top_level.txt")}
 PRIVATE = re.compile(r"(^|/)(runs|scripts|build|dist|\.git|__pycache__)/|(^|/)(REPORT\.md|SHA256SUMS)$|(^|/)(submit_build_|driver_build_|"
@@ -190,7 +191,7 @@ def _():
     present_bad = sorted(forbidden_keys & set(M))
     assert not present_bad, f"legacy manifest keys present: {present_bad}"
     counts = {k: len(v) for k, v in M["sources"].items()}
-    assert counts == {"urtq": 2, "urtq_encode": 2, "native_fp": 2, "ring": 3}, counts
+    assert counts == {"urtq": 2, "urtq_encode": 2, "native_fp": 2, "ring": 3, "uva_gather": 2}, counts
     all_srcs = sorted(set(sum(M["sources"].values(), [])))
     missing = [s for s in all_srcs if s not in CSRC]
     assert not missing, missing
@@ -352,16 +353,46 @@ def _():
         t = read(rel)
         assert "pqx_mma_m16n8k16_f32(" in t, f"{rel} missing pqx_mma_m16n8k16_f32"
         assert "ext_rates" not in t and "xr_mma16816" not in t, f"{rel} still references legacy MMA helper"
-    return "urtq, urtq_encode, native_fp, ring bindings and shared math/ring/guard headers verified"
+    return "urtq, urtq_encode, native_fp, ring, uva_gather bindings and shared math/ring/guard headers verified"
+
+
+@check("05b_uva_gather")
+def _():
+    bind = read("csrc/uva_gather/uva_gather_bind.cpp")
+    for need in ('"UvaRowTablePlan"', '"from_raw16"', '"from_fp8_e8m0"', '"from_fp8_rowscale"',
+                 '"gather_into"', '"close"', '"uva_device_capabilities"', 'd["module"] = "_uva_gather"'):
+        assert need in bind, need
+    host = read("csrc/uva_gather/uva_gather_host.cu")
+    kernels = read("csrc/uva_gather/uva_gather_kernels.cuh")
+    hot = host[host.index("static void uva_disjoint"):] + kernels + bind
+    hot += host[:host.index("bool uva_is_hip")] + read("csrc/uva_gather/uva_gather_guards.h")
+    hot += read("csrc/uva_gather/uva_gather_plan.h")
+    hot += host[host.index("static uint64_t uva_extent"):host.index("struct UvaPlane")]
+    hot += host[host.index("void check() const"):host.index("struct UvaRowTablePlan::Owners")]
+    for need in ("UvaRowTablePlan::gather_into", "getCurrentCUDAStream", "cudaPeekAtLastError()", "uva_index_in_bounds"):
+        assert need in hot, need
+    bad = re.findall(r"(?:cuda|hip)(?:Malloc|StreamSynchronize|DeviceSynchronize|PointerGetAttributes|HostGetDevicePointer)"
+                     r"|\.item\b|at::(?:empty|zeros|ones)\b|\.cpu\(", hot)
+    assert not bad, f"UVA hot path has forbidden operations: {bad}"
+    names = re.findall(r"__launch_bounds__\(\d+\) (\w+)\((\w+) p\)", kernels)
+    roster = sorted(f"_Z{len(f)}{f}{len(t)}{t}" for f, t in names)
+    assert len(names) == 5 and roster == sorted(json.loads(read("tools/kernel_rosters.json"))["uva_gather"])
+    return roster
 
 
 FAKE_TORCH = r'''
 import sys, types, importlib.util, json
 pkg = sys.argv[1]; hip = sys.argv[2] == "1"
 torch = types.ModuleType("torch"); torch.version = types.SimpleNamespace(hip="7.1" if hip else None); sys.modules["torch"] = torch
-for m in ("_urtq", "_native_fp", "_ring"):
+for m in ("_urtq", "_native_fp", "_ring", "_uva_gather"):
     mod = types.ModuleType("pqx_ext." + m); mod.info = (lambda m=m: {"module": m})
     setattr(mod, m.lstrip("_") + "_sym", m)
+    if m == "_uva_gather":
+        mod.UVA_GATHER_ABI_VERSION = 1
+        mod.OOB_ZERO_MASK, mod.OOB_SENTINEL_MINUS1 = 0, 1
+        mod.CODEC_RAW16, mod.CODEC_FP8_E8M0, mod.CODEC_FP8_ROWSCALE = 0, 1, 2
+        mod.UvaRowTablePlan = type("UvaRowTablePlan", (), {})
+        mod.uva_device_capabilities = lambda device: {"device_index": device}
     if m == "_native_fp":
         mod.NATIVE_FP_ABI_VERSION = 1
         for k, v in (("FMT_FP8_CHANNEL", 3), ("FMT_FP8_BLOCK", 4), ("FMT_BF16", 6), ("FMT_FP16", 7), ("ACT_SILU", 0), ("ACT_GELU", 1), ("ACT_RELU2", 2), ("ACT_SWIGLU_OAI", 3), ("BACKEND_AUTO", 0), ("BACKEND_GEMV", 1), ("BACKEND_DEQUANT_BLAS", 2), ("BACKEND_HW_FP8", 3)):
@@ -369,6 +400,22 @@ for m in ("_urtq", "_native_fp", "_ring"):
     sys.modules["pqx_ext." + m] = mod
 spec = importlib.util.spec_from_file_location("pqx_ext", pkg + "/pqx_ext/__init__.py", submodule_search_locations=[pkg + "/pqx_ext"])
 p = importlib.util.module_from_spec(spec); sys.modules["pqx_ext"] = p; spec.loader.exec_module(p)
+caps = dict(integrated=0, unified_addressing=1, can_map_host_memory=1)
+p.validate_discrete_uva_topology(caps)
+hip_caps = dict(is_hip=True, integrated=0, unified_addressing=0, can_map_host_memory=1)
+p.validate_discrete_uva_topology(hip_caps)
+assert p.uva_device_capabilities(3) == {"device_index": 3}
+assert p.UvaRowTablePlan is p._uva_gather.UvaRowTablePlan
+for bad in [dict(caps, integrated=1), dict(caps, is_uma=True), dict(caps, discrete_uva_eligible=False),
+            dict(caps, unified_addressing="yes"), dict(caps, can_map_host_memory=0), dict(caps, is_hip="yes"),
+            dict(hip_caps, integrated=1), dict(hip_caps, is_uma=True), dict(hip_caps, can_map_host_memory=0),
+            dict(hip_caps, unified_addressing="yes"), dict(hip_caps, discrete_uva_eligible=False),
+            *({k:v for k,v in caps.items() if k != key} for key in caps)]:
+    try:
+        p.validate_discrete_uva_topology(bad)
+        raise AssertionError(bad)
+    except ValueError:
+        pass
 out = {
     "info": p.info(),
     "v": p.__version__,
@@ -394,6 +441,7 @@ def _():
             "urtq": {"module": "_urtq"},
             "native_fp": {"module": "_native_fp"},
             "ring": {"module": "_ring"},
+            "uva_gather": {"module": "_uva_gather"},
         }, r["info"]
     init = read("pqx_ext/__init__.py")
     for bad in ("exlla" + "mav3", "HAS_OPTIONB_MOE", "recommend_moe_backend", "_optionb", "_ext_rates"):
@@ -465,7 +513,7 @@ def _():
         (isinstance(n, ast.Import) and any(a.name == "torch" or a.name.startswith("torch.") for a in n.names))
         or (isinstance(n, ast.ImportFrom) and (n.module == "torch" or (n.module or "").startswith("torch.")))
         for n in top_imports), "setup.py imports torch at module level"
-    return "setup.py builds only the 4 clean-room modules; PQX_EXT_MODULES and PYTORCH_ROCM_ARCH refuse bad values"
+    return "setup.py builds only the 5 clean-room modules; PQX_EXT_MODULES and PYTORCH_ROCM_ARCH refuse bad values"
 
 
 @check("09_license_files")
@@ -719,11 +767,11 @@ def check_wheel(path: str, gated_so: str | None, local_version: str | None = Non
         info = f"{dist}.dist-info"
         so = {m: [n for n in data if re.fullmatch(rf"pqx_ext/_{m}\.[^/]*\.so", n)] for m in MODULES}
         assert all(len(v) == 1 for v in so.values()), so
-        want = {"pqx_ext/__init__.py", "pqx_ext/encode.py", "pqx_ext/native_fp.py", *(v[0] for v in so.values())} | {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD", "top_level.txt")}
+        want = {*PY_FILES, *(v[0] for v in so.values())} | {f"{info}/{n}" for n in ("METADATA", "WHEEL", "RECORD", "top_level.txt")}
         want |= {f"{info}/licenses/{n}" for n in LICENSE_FILES}
         missing, extra = sorted(want - set(data)), sorted(set(data) - want)
         assert not missing and not extra, f"missing={missing} stray={extra}"
-        for py in ("pqx_ext/__init__.py", "pqx_ext/encode.py", "pqx_ext/native_fp.py"):
+        for py in PY_FILES:
             assert data[py] == (ROOT / py).read_bytes(), f"{py} differs from the tree"
         differ = [n for n in LICENSE_FILES if data[f"{info}/licenses/{n}"] != (ROOT / n).read_bytes()]
         assert not differ, f"license files differ: {differ}"

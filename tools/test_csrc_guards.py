@@ -5,6 +5,7 @@ Compiles and runs real sources under csrc/ and tests/:
   urtq_ring          tests/urtq_ring_host.cpp (csrc/trellis_ring.cuh bit-window extraction across all URTQ rates)
   urtq_gfx11_wmma    tests/urtq_gfx11_wmma_host.cpp (RDNA 3 / 3.5 wave32 WMMA lane layout across all 12 rates)
   native_fp_guards  tests/native_fp_guards_host.cpp (bit-exact FP8 E4M3fn, BF16 RNE, workspace invariants)
+  uva_gather_guards tests/uva_gather_guards_host.cpp (row bounds, canaries and both FP8 codecs)
   bf16_math         csrc/pqx_bf16_math.cuh compiled whole with x86 FTZ/DAZ off and on (plus positive FTZ control)
   urtq_epi_spans     PqxEpiSpan / pqx_epi_span / pqx_epi_check_spans from csrc/urtq/urtq_guards.h at 64-bit addresses
   ring_cpu          real csrc/ring/ring_cpu.cpp compiled with -DPQX_RING_HOST_TEST:
@@ -857,6 +858,8 @@ def main() -> int:
              ["-O3", "-std=c++20", "-DPQX_COMPAT_HOST_TEST", "-DPQX_BF16_HOST_TEST", "-I", csrc_inc], []),
             ("native_fp_guards", [root / "tests/native_fp_guards_host.cpp"],
              ["-O3", "-std=c++17", "-I", csrc_inc], []),
+            ("uva_gather_guards", [root / "tests/uva_gather_guards_host.cpp"],
+             ["-O3", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", csrc_inc], []),
             ("bf16_math", [bf16_src],
              ["-O3", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-DPQX_BF16_HOST_TEST", "-DPQX_COMPAT_HOST_TEST", "-I", csrc_inc], []),
             ("urtq_epi_spans", [epi_src],

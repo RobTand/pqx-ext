@@ -33,7 +33,12 @@
   "csrc/urtq_encode/urtq_encode_bind.cpp": "cd1b8adfbc0af832f9cbabb3e360d0f02961dfba96bff20a4139b4749ee89e1f",
   "csrc/urtq_encode/urtq_encode_host.cu": "6bb7413007fa4f8a7e5b61c23d8eafbe4136a311cc78c086855239c6785085aa",
   "csrc/urtq_encode/urtq_encode_plan.h": "e9e6eb091dcb8b5bd74c4be11a320aee6992a6a8110ee2a44c8725b16eaae3b6",
-  "csrc/urtq_encode/urtq_viterbi.cuh": "90943119f1b2a468b04784772903fe582bed1277664a68a903f6adefd1ae6580"
+  "csrc/urtq_encode/urtq_viterbi.cuh": "90943119f1b2a468b04784772903fe582bed1277664a68a903f6adefd1ae6580",
+  "csrc/uva_gather/uva_gather_bind.cpp": "f1b2b6a61630dadee476468e49360cc124508eaa68a0d5aa7d2483282e1fc9bd",
+  "csrc/uva_gather/uva_gather_guards.h": "c297438854d0aeb471c052029c0309955bc2b59cb527bbc19002208d2cd2ee2c",
+  "csrc/uva_gather/uva_gather_host.cu": "fbeabb15a613c9d45afbb283da905fa6bfcaaaad7af9c4756deee0e269025e86",
+  "csrc/uva_gather/uva_gather_kernels.cuh": "62a34c4db76cd18c004f735e8c8a6399c31cefb1a307ec41f2a20fb960aa5c91",
+  "csrc/uva_gather/uva_gather_plan.h": "bb8595f4137ba8b6c5847d426b990d251befb86b52495d026c018262f1815433"
  },
  "include_dirs": [
   "csrc"
@@ -47,7 +52,9 @@
   "csrc/urtq/urtq_bind.cpp": "e252774c82e82afb8b1c877b26191e9055a04a473cad155e84cc6a289425332c",
   "csrc/urtq/urtq_host.cu": "13c89e2db75b1a080b2dcbb08f915a329e1bab977566b76f9eb3373b740a381a",
   "csrc/urtq_encode/urtq_encode_bind.cpp": "cd1b8adfbc0af832f9cbabb3e360d0f02961dfba96bff20a4139b4749ee89e1f",
-  "csrc/urtq_encode/urtq_encode_host.cu": "6bb7413007fa4f8a7e5b61c23d8eafbe4136a311cc78c086855239c6785085aa"
+  "csrc/urtq_encode/urtq_encode_host.cu": "6bb7413007fa4f8a7e5b61c23d8eafbe4136a311cc78c086855239c6785085aa",
+  "csrc/uva_gather/uva_gather_bind.cpp": "f1b2b6a61630dadee476468e49360cc124508eaa68a0d5aa7d2483282e1fc9bd",
+  "csrc/uva_gather/uva_gather_host.cu": "fbeabb15a613c9d45afbb283da905fa6bfcaaaad7af9c4756deee0e269025e86"
  },
  "sources": {
   "native_fp": [
@@ -66,6 +73,10 @@
   "urtq_encode": [
    "csrc/urtq_encode/urtq_encode_bind.cpp",
    "csrc/urtq_encode/urtq_encode_host.cu"
+  ],
+  "uva_gather": [
+   "csrc/uva_gather/uva_gather_bind.cpp",
+   "csrc/uva_gather/uva_gather_host.cu"
   ]
  },
  "version": "0.4.1"
