@@ -9,7 +9,6 @@
 #include <ATen/Tensor.h>
 #include <c10/util/Optional.h>
 #include "urtq/urtq_guards.h"
-#include "urtq/urtq_leaf.h"
 
 std::string urtq1_target(int64_t device);
 void urtq_codeword_into(const at::Tensor& out);    // test hook: out F16 [65536] = C(s) of the device ALU-h2 path
@@ -41,11 +40,11 @@ private:
     struct Run { std::vector<int> leaves; int mode; std::vector<Urtq1LinearPlan> a16; };
     Urtq1LinearPlan(const Urtq1LinearPlan& whole, int first, int count);
     void set_modes(const std::vector<std::string>& act);
-    int64_t low_bytes(const Run& r, int64_t rows) const;
-    void run_low(const Run& r, const Call& c, uint8_t* wb) const;
+    UrtqLinearRun workspace_run(const Run& r) const;
+    void run_low(const Run& r, const Call& c, uint8_t* wb, const UrtqActLayout& l) const;
     void run_a16(Call& c, uint8_t* wb, const UrtqLayout& l) const;
     std::vector<Run> runs_;                         // empty: every leaf is A16
-    int act_[kUrtqMaxLeaves] = {};                   // UrtqActMode (urtq_act.cuh)
+    int act_[kUrtqMaxLeaves] = {};                   // UrtqActMode
     int32_t leaf_exp_[kUrtqMaxLeaves] = {};           // el of the FP8 and NVFP4 leaves
     int64_t stride_ = 0;                            // columns of an output row
     bool grouped_ = false;                          // x is [M, num_leaves K] and leaf i reads columns [i K, (i + 1) K)
@@ -73,12 +72,7 @@ public:
     std::vector<at::Tensor> resident_tensors() const;
 
 private:
-    static constexpr int64_t kUrtqMoeMinPassRows = 512;   // run_into takes any buffer that holds a pass of min(rows, 512)
-    static constexpr int64_t kUrtqMoePassRows = 2048;     // the pass that workspace_bytes(rows) asks for
-    static constexpr int64_t kUrtqMoeMaxPassRows = 4096;  // the largest pass that run_into takes from a larger buffer
-    bool moe_h16(int64_t rows) const { return urtq_moe_h16(rows, topk_, E_, g2l_.numel(), reference_); }
-    struct Layout { int64_t pass = 0, S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, a16 = 0, total = 0; };
-    const char* layout(int64_t rows, int64_t max_pass, Layout& l) const;
+    UrtqMoeShape moe_shape() const { return {H_, I_, topk_, E_, g2l_.numel(), R_, shared_su_mode_, reference_ != 0}; }
     std::vector<at::Tensor> trellises_, su_, sv_;
     at::Tensor g2l_, table_;                         // table_: exactly 48 E R + 4 E bytes: the entries, then the order
     std::vector<PqxEpiSpan> planes_;                 // every nonempty plane span, checked once, sorted by start

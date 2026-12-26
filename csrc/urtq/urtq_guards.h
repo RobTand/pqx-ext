@@ -10,6 +10,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include "urtq/urtq_leaf.h"
 
 struct PqxEpiSpan { uintptr_t lo, hi; uintptr_t align; const char* name; };
 
@@ -231,7 +232,9 @@ static inline const char* urtq_moe_reference(bool reference, bool round_expert_b
 // and gfx1201 at 384 experts, topk = 6 and uniform routes: equal times at 176 to 192 rows for whole, TP2 and EP2 ranks
 static inline bool urtq_moe_h16(int64_t rows, int64_t topk, int64_t local, int64_t global, bool reference)
 {
-    return rows > kUrtqMGemv && rows * topk > (reference ? 3 * global : 4 * local);
+    // A checked call has at most INT32_MAX slots. Compare by division to avoid multiplying a large global count.
+    const int64_t slots = rows * topk;
+    return rows > kUrtqMGemv && (reference ? global <= (slots - 1) / 3 : slots > 4 * local);
 }
 
 static inline int64_t urtq_groups(const UrtqShape& s)
@@ -501,4 +504,217 @@ static inline int64_t urtq_workspace_bytes(const UrtqShape& s, int64_t rows, con
     for (const int64_t edge : {last, rows})
         if (edge > stop && edge <= rows) grow(edge);
     return *why ? -1 : best;
+}
+
+constexpr int64_t kUrtqMoeMinPassRows = 512;   // smallest buffer run_into accepts for a long call
+constexpr int64_t kUrtqMoePassRows = 2048;     // capacity that workspace_bytes requests
+constexpr int64_t kUrtqMoeMaxPassRows = 4096;  // largest pass in a larger buffer
+
+struct UrtqMoeShape
+{
+    int64_t H, I, topk, E, global_E, R;
+    int shared_su_mode;
+    bool reference;
+};
+
+struct UrtqMoeLayout
+{
+    int64_t pass = 0, S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, a16 = 0, total = 0;
+    bool h16 = false;
+};
+
+static inline int64_t urtq_moe_pad(int64_t n) { return urtq_cdiv(n, 128) * 128; }
+
+static inline const char* urtq_moe_dimensions(const UrtqMoeShape& s)
+{
+    if (s.E < 1 || s.E > 1024) return "need at least 1 and at most 1024 local experts";
+    if (s.topk < 1 || s.topk > 32) return "topk must be in [1, 32]";
+    if (s.H <= 0 || s.I <= 0 || s.H > kUrtqI32Max - 255 || s.I > kUrtqI32Max - 255)
+        return "H and I must be positive and fit int32 after 128 padding";
+    if (s.global_E < 0 || (s.R != 2 && s.R != 3) || s.shared_su_mode < 0 || s.shared_su_mode > 2)
+        return "invalid expert count, role count or su sharing mode";
+    return nullptr;
+}
+
+// The call selects F32 or H16. Only the pass determines the slot count. The bounds below give at most
+// 2^17 slots and padded widths below 2^31, so even the sum of all byte counts fits int64.
+static inline const char* urtq_moe_layout(const UrtqMoeShape& s, int64_t rows, int64_t max_pass, UrtqMoeLayout& l)
+{
+    l = {};
+    if (const char* why = urtq_moe_dimensions(s)) return why;
+    if (rows < 0 || rows > kUrtqI32Max / s.topk) return "M * topk must fit int32";
+    if (max_pass < 1 || max_pass > kUrtqMoeMaxPassRows) return "invalid MoE pass capacity";
+    if (!rows) return nullptr;
+    l.pass = rows < max_pass ? rows : max_pass;
+    l.S = l.pass * s.topk;
+    l.h16 = urtq_moe_h16(rows, s.topk, s.E, s.global_E, s.reference);
+    const int64_t ia = urtq_moe_pad(s.I);
+    l.sorted = urtq_align((s.E + 1) * 4);
+    l.ex = l.sorted + urtq_align(l.S * 4);
+    l.act = l.ex + urtq_align(l.S * 8);
+    l.y = l.act + urtq_align(l.S * ia * 4);
+    l.a16 = l.y + urtq_align(l.S * s.H * 4);
+    l.total = l.a16;
+    if (l.h16)
+    {
+        // Gate and up use y until down writes it. Down needs a separate operand after y.
+        const int64_t gu_rows = s.shared_su_mode == 2 ? l.pass : s.shared_su_mode == 1 ? l.S : l.S * (s.R - 1);
+        const int64_t gu_end = l.y + urtq_align(gu_rows * urtq_moe_pad(s.H) * 2);
+        const int64_t dn_end = l.a16 + urtq_align(l.S * ia * 2);
+        l.total = gu_end > dn_end ? gu_end : dn_end;
+    }
+    return nullptr;
+}
+
+// Monotone in rows. After the pass fills, a switch to H16 can still increase the size.
+static inline int64_t urtq_moe_workspace_bytes(const UrtqMoeShape& s, int64_t rows, const char** why)
+{
+    UrtqMoeLayout l;
+    *why = urtq_moe_layout(s, rows, kUrtqMoePassRows, l);
+    return *why ? -1 : l.total;
+}
+
+// Require the minimum capacity, find the largest pass that fits, then balance the passes.
+static inline const char* urtq_moe_choose_pass(const UrtqMoeShape& s, int64_t rows, int64_t bytes, UrtqMoeLayout& l)
+{
+    if (const char* why = urtq_moe_layout(s, rows, kUrtqMoeMinPassRows, l)) return why;
+    if (bytes < l.total) return "work is too small";
+    if (rows <= kUrtqMoeMinPassRows) return nullptr;
+    int64_t lo = l.pass, hi = rows < kUrtqMoeMaxPassRows ? rows : kUrtqMoeMaxPassRows;
+    while (lo < hi)
+    {
+        const int64_t mid = (lo + hi + 1) / 2;
+        if (const char* why = urtq_moe_layout(s, rows, mid, l)) return why;
+        if (l.total <= bytes) lo = mid; else hi = mid - 1;
+    }
+    return urtq_moe_layout(s, rows, urtq_cdiv(rows, urtq_cdiv(rows, lo)), l);
+}
+
+// Both kernel rosters use slot 3 for the platform's 4-bit mode.
+enum UrtqActMode : int { kActA16, kActFp8, kActInt8, kActNvfp4, kActInt4, kActModes };
+static_assert(kActFp8 == 1 && kActInt8 == 2 && kActNvfp4 == 3 && kActInt4 == 4, "URTQ activation mode numbers changed");
+constexpr int urtq_act_kernel_mode(int slot, bool hip) { return slot == 3 && hip ? kActInt4 : slot; }
+constexpr const char* kActNames[kActModes] = {"bf16", "fp8_e4m3", "int8", "nvfp4", "iu4"};
+constexpr int kUrtqActTile = 128, kUrtqActGroup = 128;
+constexpr bool urtq_act_is4(int mode) { return mode == kActNvfp4 || mode == kActInt4; }
+constexpr bool urtq_act_is_int(int mode) { return mode == kActInt8 || mode == kActInt4; }
+constexpr bool urtq_has_act(int target, int mode)
+{
+    return mode == kActA16 || ((target == kUrtqTargetSm121a || target == kUrtqTargetGfx1201) &&
+        (mode == kActFp8 || mode == kActInt8 || mode == urtq_act_kernel_mode(3, target == kUrtqTargetGfx1201)));
+}
+
+#ifndef URTQ_ACT_INT8_BN
+#define URTQ_ACT_INT8_BN 64
+#endif
+constexpr int urtq_act_bn(int mode, bool hip)
+{
+    return hip ? (urtq_act_is_int(mode) ? 128 : 256) : mode == kActInt8 ? URTQ_ACT_INT8_BN : kUrtqActTile;
+}
+
+#if defined(__CUDACC__) || defined(__HIP__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr int urtq_act_groups(int ld) { return (ld + kUrtqActGroup - 1) / kUrtqActGroup; }
+
+#if defined(__CUDACC__) || defined(__HIP__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr int64_t urtq_act_rows_pad(int64_t m) { return (m + kUrtqActTile - 1) / kUrtqActTile * kUrtqActTile; }
+
+// A view of one prepared run. A16 spans have their own shape and occupancy. A low-bit run lists
+// the leaves of one format in the whole plan, in output order.
+struct UrtqLinearRun
+{
+    int mode;
+    const int* leaves;
+    int count;
+    const UrtqShape* a16 = nullptr;
+    const UrtqSlots* slots = nullptr;
+};
+
+struct UrtqActLayout
+{
+    int64_t a = 0, w = 0, sa = 0, sw = 0, sa_exp = 0, wide_flag = 0, total = 0, grid = 0;
+    int ld = 0, tiles_n = 0, num_a = 0, tile[kUrtqMaxLeaves] = {}, su[kUrtqMaxLeaves] = {};
+};
+
+// The plan has passed urtq_check_shape. K <= 2^18, M < 2^24, at most four operands and
+// fewer than 2^31 padded columns keep every byte product and the aligned sum in int64.
+static inline const char* urtq_act_layout(const UrtqShape& s, const UrtqLeaf* leaf, const UrtqLinearRun& r,
+                                         int target, int64_t M, UrtqActLayout& l)
+{
+    l = {};
+    if (M < 0 || M > kUrtqI32Max / kUrtqActTile) return "too many rows for one low-bit launch";
+    if (s.K <= 0 || s.K > kUrtqDenseMaxK || r.mode == kActA16 || !urtq_has_act(target, r.mode)) return "invalid low-bit run";
+    if (!leaf || !r.leaves || r.count < 1 || r.count > s.num_leaves || s.num_leaves > kUrtqMaxLeaves) return "invalid low-bit leaves";
+    if (!M) return nullptr;
+    const bool hip = urtq_target_is_hip(target), nv = r.mode == kActNvfp4, is_int = urtq_act_is_int(r.mode);
+    const int step = hip ? 2 : 1;  // gfx1201 pairs 128-column tiles within each leaf
+    int row[kUrtqMaxLeaves] = {-1, -1, -1, -1};
+    for (int j = 0; j < r.count; ++j)
+    {
+        const int i = r.leaves[j];
+        if (i < 0 || i >= s.num_leaves || s.n[i] <= 0 || s.n[i] > kUrtqI32Max) return "invalid low-bit leaf";
+        const int su = leaf[i].su_idx;
+        if (su < 0 || su >= kUrtqMaxLeaves) return "invalid low-bit su";
+        if (row[su] < 0) row[su] = l.num_a++;
+        l.su[j] = nv ? 0 : row[su];
+        l.tile[j] = l.tiles_n;
+        l.tiles_n += static_cast<int>(step * urtq_cdiv(s.n[i], step * kUrtqActTile));
+    }
+    if (nv) l.num_a = 1;
+    const int64_t cols = static_cast<int64_t>(l.tiles_n) * kUrtqActTile;
+    l.grid = urtq_cdiv(M, kUrtqActTile) * (cols / urtq_act_bn(r.mode, hip));
+    if (cols > kUrtqI32Max || l.grid > kUrtqGrid1D) return "the low-bit grid does not fit one launch";
+    l.ld = static_cast<int>(urtq_act_rows_pad(s.K));
+    const int64_t div = urtq_act_is4(r.mode) ? 2 : 1, padded = urtq_act_rows_pad(M);
+    const int64_t scales = l.num_a * padded * urtq_act_groups(l.ld);
+    l.a = urtq_align(r.count * M * 4);
+    l.w = l.a + urtq_align(l.num_a * M * l.ld / div);
+    l.sa = l.w + urtq_align(cols * l.ld / div);
+    l.sw = l.sa + (nv ? urtq_align(padded * l.ld / 16) : is_int ? urtq_align(scales * 4) : 0);
+    l.sa_exp = l.sw + (nv ? urtq_align(cols * l.ld / 16) : 0);
+    l.wide_flag = l.sa_exp + (is_int ? urtq_align(scales * 2) : 0);
+    l.total = l.wide_flag + (is_int ? urtq_align(sizeof(uint32_t)) : 0);
+    return nullptr;
+}
+
+static inline bool urtq_can_select_columns(const UrtqShape& s, bool grouped) { return !grouped && s.num_leaves == 1; }
+
+// The runs reuse one buffer. Every short call runs the whole A16 plan. Longer calls use
+// A16 spans with the original split width and low-bit layouts that grow monotonically.
+static inline const char* urtq_linear_workspace_bytes(const UrtqShape& s, const UrtqSlots& slots, const UrtqLeaf* leaf,
+                                                     const UrtqLinearRun* runs, int count, int64_t rows, int64_t selected, int64_t& bytes,
+                                                     bool grouped = false, int64_t split_cols = 0)
+{
+    bytes = 0;
+    if (rows < 0 || rows > kUrtqI32Max) return "rows must be in [0, 2^31)";
+    if (selected < -1) return "selected must be -1 (full plan) or >= 0";
+    if (selected > kUrtqI32Max) return "S must fit int32";
+    if (selected >= 0) return urtq_can_select_columns(s, grouped) ? nullptr : "selected columns need a single-leaf plan";
+    if (count < 0 || count > s.num_leaves || (count && !runs)) return "invalid linear runs";
+    const char* why;
+    const bool mixed = count && rows > kUrtqMBlas;
+    bytes = urtq_workspace_bytes(s, mixed ? kUrtqMBlas : rows, slots, &why, split_cols);
+    if (why || !mixed) return why;
+    for (int i = 0; i < count; ++i)
+    {
+        const UrtqLinearRun& r = runs[i];
+        int64_t need;
+        if (r.mode == kActA16)
+        {
+            if (!r.a16 || !r.slots) return "missing A16 span";
+            need = urtq_workspace_bytes(*r.a16, rows, *r.slots, &why, urtq_tile_cols(s));
+        }
+        else
+        {
+            UrtqActLayout l;
+            why = urtq_act_layout(s, leaf, r, slots.target, rows, l);
+            need = l.total;
+        }
+        if (why) return why;
+        if (need > bytes) bytes = need;
+    }
+    return nullptr;
 }

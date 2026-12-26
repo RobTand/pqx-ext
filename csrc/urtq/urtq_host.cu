@@ -540,25 +540,22 @@ Urtq1LinearPlan::Urtq1LinearPlan(const std::vector<at::Tensor>& trellises, const
 #endif
 }
 
+UrtqLinearRun Urtq1LinearPlan::workspace_run(const Run& r) const
+{
+    UrtqLinearRun run{r.mode, r.leaves.data(), static_cast<int>(r.leaves.size())};
+    if (r.mode == kActA16) { run.a16 = &r.a16[0].shape_; run.slots = &r.a16[0].slots_; }
+    return run;
+}
+
 int64_t Urtq1LinearPlan::workspace_bytes(int64_t rows, int64_t selected) const
 {
-    TORCH_CHECK(rows >= 0 && rows <= kUrtqI32Max, "Urtq1LinearPlan.workspace_bytes: rows must be in [0, 2^31)");
-    TORCH_CHECK(selected >= -1, "Urtq1LinearPlan.workspace_bytes: selected must be -1 (full plan) or >= 0");
-    if (selected >= 0)
-    {
-        TORCH_CHECK(shape_.num_leaves == 1, "Urtq1LinearPlan.workspace_bytes: selected columns need a single-leaf plan");
-        return 0;                                   // the column route keeps every partial sum in registers
-    }
-    const char* why = nullptr;
-    int64_t b = urtq_workspace_bytes(shape_, runs_.empty() || rows <= kUrtqMBlas ? rows : kUrtqMBlas, slots_, &why, split_tile_cols_);
+    UrtqLinearRun runs[kUrtqMaxLeaves];
+    int count = 0;
+    for (const Run& r : runs_) runs[count++] = workspace_run(r);
+    int64_t bytes;
+    const char* why = urtq_linear_workspace_bytes(shape_, slots_, leaf_, runs, count, rows, selected, bytes, grouped_, split_tile_cols_);
     TORCH_CHECK(why == nullptr, "Urtq1LinearPlan.workspace_bytes: ", why);
-    if (rows > kUrtqMBlas)
-        for (const Run& r : runs_)
-        {
-            const int64_t n = r.mode == kActA16 ? r.a16[0].workspace_bytes(rows, -1) : low_bytes(r, rows);
-            b = n > b ? n : b;
-        }
-    return b;
+    return bytes;
 }
 
 void Urtq1LinearPlan::decode_tiles_into(const at::Tensor& tile_ids, const at::Tensor& out) const
@@ -652,12 +649,14 @@ void Urtq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const
     // Every size is checked before the first launch. Few rows stay at A16: it is the fastest route there, and the finest
     const bool mixed = !runs_.empty() && c.M > kUrtqMBlas;
     UrtqLayout l[kUrtqMaxLeaves];
+    UrtqActLayout low[kUrtqMaxLeaves];
     for (size_t i = 0; i < (mixed ? runs_.size() : 1); ++i)
     {
         const Urtq1LinearPlan* a16 = !mixed ? this : runs_[i].mode == kActA16 ? &runs_[i].a16[0] : nullptr;
-        const char* why = a16 ? urtq_layout(a16->shape_, c.M, a16->slots_, l[i], a16->split_tile_cols_) : nullptr;
+        const char* why = a16 ? urtq_layout(a16->shape_, c.M, a16->slots_, l[i], a16->split_tile_cols_)
+                              : urtq_act_layout(shape_, leaf_, workspace_run(runs_[i]), target_, c.M, low[i]);
         TORCH_CHECK(why == nullptr, who, ": ", why);
-        const int64_t need = a16 ? l[i].total : low_bytes(runs_[i], c.M);
+        const int64_t need = a16 ? l[i].total : low[i].total;
         TORCH_CHECK(work.numel() >= need, who, ": work has ", work.numel(), " bytes, the call needs ", need);
     }
     if (!mixed) return run_a16(c, wb, l[0]);
@@ -670,7 +669,7 @@ void Urtq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const
             sc.p.num_leaves = s.shape_.num_leaves; sc.p.num_su = s.shape_.num_su; sc.p.total_groups = s.total_groups_;
             s.run_a16(sc, wb, l[i]);
         }
-        else run_low(runs_[i], c, wb);
+        else run_low(runs_[i], c, wb, low[i]);
 }
 
 void Urtq1LinearPlan::run_a16(Call& c, uint8_t* wb, const UrtqLayout& l) const
@@ -822,11 +821,6 @@ void Urtq1LinearPlan::run_a16(Call& c, uint8_t* wb, const UrtqLayout& l) const
 }
 
 // ---------------------------------------------------------------- 8-bit and 4-bit prefill activations (urtq_act.cuh)
-static bool urtq_has_act(int target, int mode)                         // add a target here together with its tile
-{
-    return mode == kActA16 || (mode <= 3 && target == (PQX_HIP ? kUrtqTargetGfx1201 : kUrtqTargetSm121a));
-}
-
 std::vector<std::string> Urtq1LinearPlan::activation_formats(int64_t rows) const
 {
     TORCH_CHECK(rows >= -1, "Urtq1LinearPlan.activation_formats: rows must be -1 (a long call) or >= 0");
@@ -871,8 +865,8 @@ void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
         const int mode = static_cast<int>(std::find(kActNames, kActNames + kActModes, act[i]) - kActNames);
         TORCH_CHECK(mode < kActModes, "Urtq1LinearPlan: unknown activation format ", act[i]);
         act_[i] = urtq_has_act(target_, mode) && shape_.K <= kUrtqDenseMaxK ? mode : kActA16;
-        low = low || act_[i] != kActA16;
         if (act_[i] == kActA16) continue;
+        low = true;
         int e = 0;
         const double top = su_[i].to(at::kFloat).abs().max().item<double>();
         const double m = std::frexp(top * 1.5068359375, &e);
@@ -880,6 +874,7 @@ void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
         leaf_exp_[i] = act_[i] == kActFp8 ? -6 : act_[i] == kActNvfp4 && top > 0.0 ? (m == 0.5 ? e - 1 : e) - 8 : 0;
         TORCH_CHECK(std::isfinite(top) && leaf_exp_[i] > -150 && leaf_exp_[i] < 127, "Urtq1LinearPlan: su of leaf ", i, " is not finite or out of range");
     }
+    if (!low) return;
     bool a16[kUrtqMaxLeaves] = {};                                     // leaves of a shared-su span that holds an A16 leaf
     for (int i = 0; i < J; ++i)
     {
@@ -888,13 +883,13 @@ void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
         for (int j = i; j > 0 && leaf_[j - 1].su_idx == leaf_[i].su_idx; --j) a16[j - 1] = true;
         for (int j = i; j + 1 < J && leaf_[j + 1].su_idx == leaf_[i].su_idx; ++j) a16[j + 1] = true;
     }
-    for (int i = 0; low && i < J; ++i)
+    for (int i = 0; i < J; ++i)
         if (a16[i])
         {
             if (i == 0 || !a16[i - 1]) runs_.push_back(Run{{}, kActA16, {}});
             runs_.back().leaves.push_back(i);
         }
-    for (int i = 0; low && i < J; ++i)                                // one activation pass, weight pass and GEMM per low-bit format
+    for (int i = 0; i < J; ++i)                                // one activation pass, weight pass and GEMM per low-bit format
     {
         if (act_[i] == kActA16) continue;
         Run* r = nullptr;
@@ -905,82 +900,35 @@ void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
     for (Run& r : runs_)
         if (r.mode == kActA16) r.a16.push_back(Urtq1LinearPlan(*this, r.leaves.front(), static_cast<int>(r.leaves.size())));
 #if !PQX_HIP
-    if (low)
-    {
-        URTQ_CUDA(cudaFuncSetAttribute(urtq_act_gemm<kActFp8>, cudaFuncAttributeMaxDynamicSharedMemorySize, UrtqActTile<kActFp8>::SMEM));
-        URTQ_CUDA(cudaFuncSetAttribute(urtq_act_gemm<kActInt8>, cudaFuncAttributeMaxDynamicSharedMemorySize, UrtqActTile<kActInt8>::SMEM));
-        URTQ_CUDA(cudaFuncSetAttribute(urtq_act_gemm<kActNvfp4>, cudaFuncAttributeMaxDynamicSharedMemorySize, UrtqActTile<kActNvfp4>::SMEM));
-    }
+    URTQ_CUDA(cudaFuncSetAttribute(urtq_act_gemm<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, UrtqActTile<1>::SMEM));
+    URTQ_CUDA(cudaFuncSetAttribute(urtq_act_gemm<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, UrtqActTile<2>::SMEM));
+    URTQ_CUDA(cudaFuncSetAttribute(urtq_act_gemm<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, UrtqActTile<3>::SMEM));
 #endif
 }
 
-// 128-column tiles of a leaf. The gfx1201 FP8 tile is 256 columns of one leaf, so every leaf there gets an even number
-static int urtq_act_tiles(int64_t n) { return static_cast<int>(PQX_HIP ? 2 * urtq_cdiv(n, 2 * kActTile) : urtq_cdiv(n, kActTile)); }
-
-// Workspace of a low-bit run: row exponents, activation operands, weight operands and their scales
-struct UrtqActLayout { int64_t a = 0, w = 0, sa = 0, sw = 0, sa_exp = 0, wide_flag = 0, total = 0; int ld = 0, tiles_n = 0, num_a = 0; };
-static UrtqActLayout urtq_act_layout(const UrtqShape& s, const UrtqLeaf* leaf, const std::vector<int>& leaves, int mode, int64_t M)
-{
-    UrtqActLayout l;
-    const bool nv = mode == kActNvfp4;                                  // block scales on both operands
-    const bool is_int = urtq_act_is_int(mode);
-    l.ld = static_cast<int>(urtq_cdiv(s.K, kActTile) * kActTile);
-    int seen = 0;
-    for (int i : leaves) { l.tiles_n += urtq_act_tiles(s.n[i]); seen |= 1 << leaf[i].su_idx; }
-    for (; seen; seen &= seen - 1) ++l.num_a;
-    if (nv) l.num_a = 1;
-    const int64_t div = urtq_act_is4(mode) ? 2 : 1, cols = static_cast<int64_t>(l.tiles_n) * kActTile;
-    l.a = urtq_align(static_cast<int64_t>(leaves.size()) * M * 4);
-    l.w = l.a + urtq_align(l.num_a * M * l.ld / div);
-    l.sa = l.w + urtq_align(cols * l.ld / div);
-    l.sw = l.sa + (nv ? urtq_align(urtq_cdiv(M, kActTile) * kActTile * l.ld / 16)
-                      : is_int ? urtq_align(l.num_a * urtq_act_rows_pad(M) * urtq_act_groups(l.ld) * 4) : 0);
-    l.sa_exp = l.sw + (nv ? urtq_align(cols * l.ld / 16) : 0);
-    l.wide_flag = l.sa_exp + (is_int ? urtq_align(l.num_a * urtq_act_rows_pad(M) * urtq_act_groups(l.ld) * 2) : 0);
-    l.total = l.wide_flag + (is_int ? urtq_align(sizeof(uint32_t)) : 0);
-    return l;
-}
-
-static int64_t urtq_act_grid(int mode, int64_t M, int64_t tiles_n)     // blocks of the GEMM launch
-{
-    const int bn = mode == kActFp8 ? UrtqActTile<kActFp8>::BN : mode == kActInt8 ? UrtqActTile<kActInt8>::BN : UrtqActTile<3>::BN;
-    return urtq_cdiv(M, UrtqActTile<kActFp8>::BM) * (tiles_n * kActTile / bn);
-}
-
-int64_t Urtq1LinearPlan::low_bytes(const Run& r, int64_t rows) const    // also the check of every size before the first launch
-{
-    TORCH_CHECK(rows <= kUrtqI32Max / kActTile, "Urtq1LinearPlan: too many rows for one low-bit launch");
-    const UrtqActLayout l = urtq_act_layout(shape_, leaf_, r.leaves, r.mode, rows);
-    TORCH_CHECK(urtq_act_grid(r.mode, rows, l.tiles_n) <= kUrtqGrid1D, "Urtq1LinearPlan: the low-bit grid does not fit one launch");
-    return l.total;
-}
-
-void Urtq1LinearPlan::run_low(const Run& r, const Call& c, uint8_t* wb) const
+void Urtq1LinearPlan::run_low(const Run& r, const Call& c, uint8_t* wb, const UrtqActLayout& l) const
 {
     const char* who = "Urtq1LinearPlan.run_into";
-    const UrtqActLayout l = urtq_act_layout(shape_, leaf_, r.leaves, r.mode, c.M);
     UrtqActParams p{};
-    int row[kUrtqMaxLeaves] = {-1, -1, -1, -1};
     p.num_leaves = static_cast<int>(r.leaves.size());
     for (int i = 0; i < p.num_leaves; ++i)
     {
         UrtqLeaf& L = p.leaf[i] = leaf_[r.leaves[i]];
         p.leaf_exp[i] = leaf_exp_[r.leaves[i]];
-        if (row[L.su_idx] < 0) row[L.su_idx] = p.num_a++;
-        L.su_idx = r.mode == kActNvfp4 ? 0 : row[L.su_idx];
-        L.group_begin = p.tiles_n;
-        p.tiles_n += urtq_act_tiles(L.n);
+        L.su_idx = l.su[i];
+        L.group_begin = l.tile[i];
     }
+    p.tiles_n = l.tiles_n;
     p.num_a = l.num_a;
     p.x = c.p.x; p.x_bf16 = c.p.x_bf16; p.bias = c.p.bias; p.out = c.p.out; p.out_fmt = c.p.out_fmt; p.n_total = c.p.n_total;
     p.m = c.p.m; p.k = c.p.k; p.ld = l.ld;
     p.row_exp = reinterpret_cast<int32_t*>(wb); p.a = wb + l.a; p.w = wb + l.w; p.sa = wb + l.sa; p.sw = wb + l.sw;
-    p.sa_exp = urtq_act_is_int(r.mode) ? reinterpret_cast<int16_t*>(wb + l.sa_exp) : nullptr;
-    p.wide_flag = urtq_act_is_int(r.mode) ? reinterpret_cast<uint32_t*>(wb + l.wide_flag) : nullptr;
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = urtq_stream(device_);
-    if (p.wide_flag)
+    if (urtq_act_is_int(r.mode))
     {
+        p.sa_exp = reinterpret_cast<int16_t*>(wb + l.sa_exp);
+        p.wide_flag = reinterpret_cast<uint32_t*>(wb + l.wide_flag);
 #if PQX_HIP
         URTQ_CUDA(hipMemsetAsync(p.wide_flag, 0, sizeof(uint32_t), st));
 #else
@@ -992,21 +940,20 @@ void Urtq1LinearPlan::run_low(const Run& r, const Call& c, uint8_t* wb) const
     const unsigned fixups = static_cast<unsigned>(urtq_grid1d(static_cast<int64_t>(p.num_leaves) * p.m));
     const auto launch = [&](auto m)
     {
-        constexpr int MODE = decltype(m)::value;
-        using G = UrtqActTile<MODE>;
-        const int64_t tiles = urtq_act_grid(MODE, p.m, p.tiles_n);
-        const auto weights_fn = urtq_act_weights<MODE>, rows_fn = urtq_act_rows<MODE>, gemm_fn = urtq_act_gemm<MODE>;
+        constexpr int SLOT = decltype(m)::value, MODE = urtq_act_kernel_mode(SLOT, PQX_HIP != 0);
+        using G = UrtqActTile<SLOT>;
+        const auto weights_fn = urtq_act_weights<SLOT>, rows_fn = urtq_act_rows<SLOT>, gemm_fn = urtq_act_gemm<SLOT>;
         weights_fn<<<decodes, kUrtqThreads, 0, st>>>(p); urtq_launched(who);
         rows_fn<<<rows, kUrtqThreads, 0, st>>>(p); urtq_launched(who);
-        gemm_fn<<<static_cast<unsigned>(tiles), G::THR, G::SMEM, st>>>(p);
+        gemm_fn<<<static_cast<unsigned>(l.grid), G::THR, G::SMEM, st>>>(p);
         if constexpr (urtq_act_is_int(MODE))
         {
             urtq_launched(who);
             urtq_act_wide_fixup<<<fixups, kUrtqThreads, 0, st>>>(p, MODE == kActInt4 ? 1 : 0);
         }
     };
-    if (r.mode == kActFp8) launch(std::integral_constant<int, kActFp8>{});
-    else if (r.mode == kActInt8) launch(std::integral_constant<int, kActInt8>{});
+    if (r.mode == kActFp8) launch(std::integral_constant<int, 1>{});
+    else if (r.mode == kActInt8) launch(std::integral_constant<int, 2>{});
     else launch(std::integral_constant<int, 3>{});
     urtq_launched(who);
 }
@@ -1015,7 +962,7 @@ void Urtq1LinearPlan::columns_into(const at::Tensor& x, const at::Tensor& ids, c
                                    const c10::optional<at::Tensor>& bias) const
 {
     const char* who = "Urtq1LinearPlan.columns_into";
-    TORCH_CHECK(shape_.num_leaves == 1 && !grouped_, who, ": needs a single-leaf plan");
+    TORCH_CHECK(urtq_can_select_columns(shape_, grouped_), who, ": needs a single-leaf plan");
     TORCH_CHECK(ids.defined() && (ids.dim() == 1 || ids.dim() == 2), who, ": ids must be I32 [S] or [M, S]");
     const int64_t S = ids.size(-1);
     TORCH_CHECK(S <= kUrtqI32Max, who, ": S must fit int32");
@@ -1069,8 +1016,6 @@ std::map<std::string, int64_t> Urtq1LinearPlan::info() const
 }
 
 // ---------------------------------------------------------------- Urtq1MoePlan
-static int64_t ceil_to(int64_t v, int64_t m) { return (v + m - 1) / m * m; }
-
 Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
                            const std::vector<int64_t>& codec, const std::vector<int64_t>& k2, const std::vector<int64_t>& rotation,
                            const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
@@ -1091,10 +1036,9 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
     TORCH_CHECK(n > 0 && n % R_ == 0 && su.size() == n && sv.size() == n && codec.size() == n && k2.size() == n &&
                 rotation.size() == n, who, ": give E * R (trellis, su, sv, codec, k2, rotation) entries, R = ", R_);
     E_ = static_cast<int64_t>(n) / R_;
-    TORCH_CHECK(E_ <= 1024, who, ": at most 1024 local experts");
-    TORCH_CHECK(topk >= 1 && topk <= 32, who, ": topk must be in [1, 32]");
-    TORCH_CHECK(H > 0 && I > 0 && H <= kUrtqI32Max - 255 && I <= kUrtqI32Max - 255, who, ": H and I must be positive and fit int32 after 128 padding");
-    H_ = H; I_ = I; topk_ = topk; Ia_ = ceil_to(I, 128);
+    bad = urtq_moe_dimensions({H, I, topk, E_, 0, R_, 0, reference});
+    TORCH_CHECK(bad == nullptr, who, ": ", bad);
+    H_ = H; I_ = I; topk_ = topk; Ia_ = urtq_moe_pad(I);
     TORCH_CHECK(trellises[0].defined() && trellises[0].is_cuda(), who, ": trellises must be device tensors");
     device_ = trellises[0].device().index();
     const at::cuda::CUDAGuard guard(trellises[0].device());
@@ -1128,7 +1072,7 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
         TORCH_CHECK(urtq_valid_k2(k2[i]) && rotation[i] >= 0 && rotation[i] <= (urtq ? 0 : 3), who,
                     ": entry ", i, ": k2 must be in 2..14 or 16, rotation 0 for urtq1 and 0..3 for legacy");
         const int64_t K = down ? I : H, N = down ? H : I;
-        const int64_t Kp = urtq ? K : ceil_to(K, 128), Np = urtq ? N : ceil_to(N, 128);
+        const int64_t Kp = urtq ? K : urtq_moe_pad(K), Np = urtq ? N : urtq_moe_pad(N);
         TORCH_CHECK(!urtq || (K % 16 == 0 && N % 16 == 0), who, ": urtq1 experts need H and I to be multiples of 16");
         TORCH_CHECK(Kp / 16 <= kUrtqI32Max / (Np / 16) / (4 * k2[i]), who, ": a trellis word count must fit int32");
         const auto sdt = su[i].defined() ? su[i].scalar_type() : at::kHalf;
@@ -1189,38 +1133,12 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
     g2l_ = g2l;
 }
 
-// The checked layout of M rows with pass cap max_pass. The pipeline runs in passes of at most pass token rows (the
-// route, the projections and the reduce of each pass in turn; the mode, F32 or H16, follows M); the workspace holds one
-// pass: S = pass * topk slots; off, sorted, ex [S, 2], act [S, Ia] and y [S, H] in 256 B parts, then the H16 operands of the down
-// role. Those of gate and up start at y: the down role writes y after their last read.
-const char* Urtq1MoePlan::layout(int64_t rows, int64_t max_pass, Layout& l) const
-{
-    l = Layout{};
-    if (rows < 0 || rows > kUrtqI32Max / topk_) return "M * topk must fit int32";
-    const int64_t pass = rows < max_pass ? rows : max_pass;
-    l.pass = pass;
-    l.S = pass * topk_;
-    l.off = 0;
-    l.sorted = urtq_align((E_ + 1) * 4);
-    l.ex = l.sorted + urtq_align(l.S * 4);
-    l.act = l.ex + urtq_align(l.S * 8);
-    l.y = l.act + urtq_align(l.S * Ia_ * 4);
-    l.a16 = l.y + urtq_align(l.S * H_ * 4);
-    const int64_t hp = ceil_to(H_, 128);
-    const int64_t gu_a16 = shared_su_mode_ == 2 ? pass * hp * 2
-                         : shared_su_mode_ == 1 ? l.S * hp * 2
-                         : l.S * (R_ - 1) * hp * 2;
-    const int64_t gu_end = l.y + urtq_align(gu_a16), dn_end = l.a16 + urtq_align(l.S * Ia_ * 2);
-    l.total = rows == 0 ? 0 : !moe_h16(rows) ? l.a16 : gu_end > dn_end ? gu_end : dn_end;
-    return nullptr;
-}
-
 int64_t Urtq1MoePlan::workspace_bytes(int64_t rows) const
 {
-    Layout l;
-    const char* why = layout(rows, kUrtqMoePassRows, l);                // monotone in rows, constant beyond one pass
+    const char* why;
+    const int64_t bytes = urtq_moe_workspace_bytes(moe_shape(), rows, &why);
     TORCH_CHECK(why == nullptr, "Urtq1MoePlan.workspace_bytes: ", why);
-    return l.total;
+    return bytes;
 }
 
 void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& out,
@@ -1234,22 +1152,10 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     check_tensor(out, "out", {reference_ == kUrtqMoePartialF32 ? at::kFloat : x.scalar_type(), at::kFloat}, {M, H_}, device_);
     check_tensor(work, "work", {at::kByte}, {-1}, device_, kUrtqWorkAlign);
     if (M == 0) return;
-    Layout l;
-    const char* why = layout(M, kUrtqMoeMinPassRows, l);
-    TORCH_CHECK(why == nullptr, who, ": ", why);
-    TORCH_CHECK(work.numel() >= l.total, who, ": work has ", work.numel(), " bytes, the call needs ", l.total);
-    const bool h16 = moe_h16(M);
-    if (M > kUrtqMoeMinPassRows)                                        // the largest pass that work holds, then equal passes
-    {
-        int64_t lo = kUrtqMoeMinPassRows, hi = M < kUrtqMoeMaxPassRows ? M : kUrtqMoeMaxPassRows;
-        while (lo < hi)
-        {
-            const int64_t mid = (lo + hi + 1) / 2;
-            layout(M, mid, l);
-            if (l.total <= work.numel()) lo = mid; else hi = mid - 1;
-        }
-        layout(M, urtq_cdiv(M, urtq_cdiv(M, lo)), l);
-    }
+    UrtqMoeLayout l;
+    const char* why = urtq_moe_choose_pass(moe_shape(), M, work.numel(), l);
+    TORCH_CHECK(why == nullptr, who, ": ", why, " (work has ", work.numel(), " bytes, the call needs ", l.total, ")");
+    const bool h16 = l.h16;
     const int64_t pass_rows = l.pass;
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
     const PqxEpiSpan r[3] = {span_of(x, "x"), span_of(ids, "ids"), span_of(weights, "weights")};
@@ -1265,7 +1171,7 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
                     static_cast<int>(M), static_cast<int>(H_), static_cast<int>(I_), static_cast<int>(Ia_), static_cast<int>(topk_),
                     static_cast<int>(E_), static_cast<int>(R_), x.scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
                     weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16 ? 1 : 0, act_, 0,
-                    static_cast<int>(ceil_to(H_, 128)), limit_, staged_, shared_su_mode_, 0, reference_,
+                    static_cast<int>(urtq_moe_pad(H_)), limit_, staged_, shared_su_mode_, 0, reference_,
                     out.scalar_type() == at::kFloat ? kUrtqOutF32 : x.scalar_type() == at::kBFloat16 ? kUrtqOutBF16 : kUrtqOutF16};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = urtq_stream(device_);

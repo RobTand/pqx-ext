@@ -1214,7 +1214,7 @@ def routes(rng, case, M, kind="uniform", ids_i64=False, wdt=torch.float32, inact
     return (torch.from_numpy(ids if ids_i64 else ids.astype(np.int32)).to(DEV), torch.from_numpy(w).to(DEV, wdt))
 
 
-PASS_ROWS = 2048                                                      # default pass capacity (Urtq1MoePlan::kUrtqMoePassRows)
+PASS_ROWS = 2048                                                      # default pass capacity (kUrtqMoePassRows in urtq_guards.h)
 
 
 def moe_run_check(case, rng, M, xdt, kind="uniform", x_scale=1.0, **kw):
