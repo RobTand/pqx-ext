@@ -19,6 +19,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -88,14 +89,26 @@ unsigned int io_depth()
 }
 
 struct GatherBatchState {
+    const pid_t owner_pid = ::getpid();
     int fd = -1;
     std::vector<GatherRun> runs;
     std::shared_ptr<void> keepalive;
     std::atomic<size_t> next_run{0};
     std::atomic<int> error{0};
-    std::mutex mu;
-    std::condition_variable cv;
-    size_t active_tasks = 0;
+    std::atomic<size_t> active_tasks{0};
+    struct Completion {
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+    union { Completion done; };
+
+    GatherBatchState() : done{} {}
+    ~GatherBatchState()
+    {
+        // Only the parent can destroy a mutex that a worker held at fork.
+        if (::getpid() == owner_pid)
+            done.~Completion();
+    }
 
     void run_worker_slice() noexcept
     {
@@ -113,17 +126,28 @@ struct GatherBatchState {
 
     void finish_task() noexcept
     {
-        std::lock_guard<std::mutex> lk(mu);
-        if (--active_tasks == 0)
-            cv.notify_all();
+        std::lock_guard<std::mutex> lk(done.mu);
+        PQX_RING_FAULT("finish");
+        if (active_tasks.fetch_sub(1, std::memory_order_release) == 1)
+            done.cv.notify_all();
     }
 
     // No worker touches the destination or this object after drain returns.
     bool drain(std::string* err_out)
     {
+        if (::getpid() != owner_pid)
         {
-            std::unique_lock<std::mutex> lk(mu);
-            cv.wait(lk, [this]() { return active_tasks == 0; });
+            if (active_tasks.load(std::memory_order_acquire) != 0)
+            {
+                if (err_out)
+                    *err_out = "the ring I/O threads do not exist in a forked process; cannot wait on a parent gather handle";
+                return false;
+            }
+        }
+        else
+        {
+            std::unique_lock<std::mutex> lk(done.mu);
+            done.cv.wait(lk, [this]() { return active_tasks.load(std::memory_order_relaxed) == 0; });
         }
         const int code = error.load(std::memory_order_acquire);
         if (code != 0 && err_out)
@@ -146,15 +170,17 @@ public:
     size_t num_threads() const { return workers_.size(); }
 
     // The queue takes the whole batch or throws before a worker can see it, so a batch is never partly submitted.
-    void submit(GatherBatchState* batch, size_t tasks)
+    void enqueue(GatherBatchState* batch, size_t tasks)
     {
         if (::getpid() != pid_)
             throw std::runtime_error("the ring I/O threads do not exist in a forked process; gather only after the fork");
         PQX_RING_FAULT("submit");
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            queue_.push_back(Entry{batch, tasks});
-        }
+        std::lock_guard<std::mutex> lk(mu_);
+        queue_.push_back(Entry{batch, tasks});
+    }
+
+    void wake(size_t tasks) noexcept
+    {
         for (size_t t = 0; t < tasks; ++t)
             cv_.notify_one();
     }
@@ -233,15 +259,45 @@ struct GatherRegistry {
 
     static GatherRegistry& instance()
     {
-        static GatherRegistry& registry = *new GatherRegistry;  // Never destroyed: a read can still run at exit.
-        return registry;
+        static GatherRegistry* const registry = [] {
+            auto owner = std::make_unique<GatherRegistry>();
+            // A child must inherit a consistent map and a mutex it can acquire.
+            static GatherRegistry* target;
+            target = owner.get();
+            auto unlock = [] { target->mu.unlock(); };
+            if (::pthread_atfork([] { target->mu.lock(); }, unlock, unlock) != 0)
+            {
+                target = nullptr;
+                throw std::runtime_error("could not register ring gather fork handlers");
+            }
+            return owner.release();  // A read can still run at exit.
+        }();
+        return *registry;
     }
 
-    int64_t add(std::unique_ptr<GatherBatchState> state)
+    int64_t add(std::unique_ptr<GatherBatchState> state, RingIoPool* pool = nullptr)
     {
-        std::lock_guard<std::mutex> lk(mu);
-        live.emplace(last + 1, std::move(state));
-        return ++last;
+        const size_t tasks = pool ? std::min(state->runs.size(), pool->num_threads()) : 0;
+        state->active_tasks.store(tasks, std::memory_order_relaxed);
+        std::unique_lock<std::mutex> lk(mu);
+        auto& batch = live[last + 1];
+        batch = std::move(state);
+        try
+        {
+            if (pool)
+                pool->enqueue(batch.get(), tasks);
+        }
+        catch (...)
+        {
+            state = std::move(batch);  // Release the owner after the lock.
+            live.erase(last + 1);
+            throw;
+        }
+        const int64_t handle = ++last;
+        lk.unlock();
+        if (pool)
+            pool->wake(tasks);
+        return handle;
     }
 
     std::unique_ptr<GatherBatchState> take(int64_t handle)
@@ -491,8 +547,10 @@ bool pqx_ring_gather_sync_core(
     if (state.runs.size() > 1)
     {
         RingIoPool& pool = RingIoPool::instance();
-        state.active_tasks = std::min(state.runs.size() - 1, pool.num_threads());
-        pool.submit(&state, state.active_tasks);
+        const size_t tasks = std::min(state.runs.size() - 1, pool.num_threads());
+        state.active_tasks.store(tasks, std::memory_order_relaxed);
+        pool.enqueue(&state, tasks);
+        pool.wake(tasks);
     }
     state.run_worker_slice();  // The calling thread also reads, so progress never stalls on a busy pool.
     return state.drain(err_out);
@@ -523,26 +581,13 @@ int64_t pqx_ring_gather_start_core(
     if (req->runs.empty())
         return 0;
 
-    GatherBatchState* const batch = req.get();
-    const int64_t handle = GatherRegistry::instance().add(std::move(req));
-    if (static_cast<int64_t>(batch->runs.size()) <= inline_runs)
+    if (static_cast<int64_t>(req->runs.size()) <= inline_runs)
     {
-        batch->run_worker_slice();
-        return handle;
+        req->run_worker_slice();
+        return GatherRegistry::instance().add(std::move(req));
     }
-    try
-    {
-        RingIoPool& pool = RingIoPool::instance();
-        const size_t tasks = std::min(batch->runs.size(), pool.num_threads());
-        batch->active_tasks = tasks;
-        pool.submit(batch, tasks);
-    }
-    catch (...)
-    {
-        GatherRegistry::instance().take(handle);  // No worker saw the batch.
-        throw;
-    }
-    return handle;
+    RingIoPool& pool = RingIoPool::instance();
+    return GatherRegistry::instance().add(std::move(req), &pool);
 }
 
 bool pqx_ring_gather_wait_core(

@@ -301,8 +301,13 @@ static void print_hash_case(
 struct Injected {};
 static const char* fault_point = nullptr;
 static int fault_after = 0;
+static std::atomic<bool> hold_finish{false}, finishing{false};
 static void inject(const char* point)
 {
+    if (hold_finish && std::strcmp(point, "finish") == 0) {
+        finishing = true;
+        while (hold_finish) std::this_thread::yield();
+    }
     if (fault_point && std::strcmp(point, fault_point) == 0 && fault_after-- == 0) throw Injected{};
 }
 static long threads_before = 0;  // The main thread, and the thread of a sanitizer.
@@ -410,17 +415,15 @@ static int run(int argc, char** argv)
         }
         expect(written == file_buf.size(), "write full temp gather file");
 
-        auto check_rows = [&](const std::vector<int64_t>& uids, const std::vector<uint8_t>& got, const char* label) {
-            bool match = true;
+        auto rows_match = [&](const std::vector<int64_t>& uids, const std::vector<uint8_t>& got) {
             for (size_t i = 0; i < uids.size(); ++i) {
-                const int64_t rel = uids[i] - uid_base;
-                const uint8_t* ref = file_buf.data() + base_offset + rel * row_bytes;
-                if (std::memcmp(got.data() + i * static_cast<size_t>(row_bytes), ref, static_cast<size_t>(row_bytes)) != 0) {
-                    match = false;
-                    break;
-                }
+                const uint8_t* ref = file_buf.data() + base_offset + (uids[i] - uid_base) * row_bytes;
+                if (std::memcmp(got.data() + i * row_bytes, ref, row_bytes) != 0) return false;
             }
-            expect(match, label);
+            return true;
+        };
+        auto check_rows = [&](const auto& uids, const auto& got, const char* label) {
+            expect(rows_match(uids, got), label);
         };
 
         // The next cases run before the pool exists, so the thread count shows who read.
@@ -474,41 +477,119 @@ static int run(int argc, char** argv)
         expect(pool_threads_are(depth), "the pool has PQX_RING_IO_DEPTH threads");
         std::printf("RING_IO_THREADS %d\n", depth);
         const int64_t pooled = start(3);
+        expect(pooled == inline_handle + 1, "refused gathers consume no handles");
         expect(pqx_ring_gather_wait_core(pooled, &fault_err) && owner.use_count() == 1, "the pool works after every refused gather");
         check_rows(apart, four, "bytes after every refused gather");
 
-        const pid_t child = ::fork();
-        if (child == 0) {
-            try { start(3); } catch (const std::runtime_error& e) {
-                std::exit(std::strstr(e.what(), "forked process") ? 0 : 1);  // The normal exit path must not wait for lost threads.
+        std::fflush(stdout);
+        auto in_child = [](const char* label, bool normal_exit, auto test) {
+            const pid_t pid = ::fork();
+            if (pid == 0) {
+                ::alarm(5);
+                const int rc = test() ? 0 : 1;
+                if (normal_exit) std::exit(rc);
+                ::_exit(rc);
             }
-            std::exit(1);
+            int status = -1;
+            expect(pid > 0 && ::waitpid(pid, &status, 0) == pid && status == 0, label);
+        };
+        in_child("child refuses pool submission and exits", true, [&] {
+            try { start(3); } catch (const std::runtime_error& e) {
+                return std::strstr(e.what(), "forked process") != nullptr;
+            }
+            return false;
+        });
+
+        auto child_wait = [&](int64_t handle, const char* error, bool normal_exit, const char* label) {
+            in_child(label, normal_exit, [&] {
+                std::string e;
+                std::shared_ptr<void> kept;
+                const bool ok = pqx_ring_gather_wait_core(handle, &e, &kept);
+                return kept == owner && (error ? !ok && e.find(error) != std::string::npos : ok);
+            });
+        };
+        const int64_t complete = start(64);
+        child_wait(complete, nullptr, false, "child takes completed inline handle");
+        expect(pqx_ring_gather_wait_core(complete, &fault_err), "parent retains its inline handle");
+        four = untouched;
+        hold_finish = true;
+        const int64_t pending = start(0);
+        while (!finishing) std::this_thread::yield();  // A worker holds the batch mutex at fork.
+        child_wait(pending, "forked process", true, "child refuses pending handle and calls exit");
+        child_wait(pending, "forked process", false, "child refuses pending handle and calls _exit");
+        hold_finish = false;
+        expect(pqx_ring_gather_wait_core(pending, &fault_err) && owner.use_count() == 1, "parent drains after fork");
+        check_rows(apart, four, "parent gather bytes after fork");
+
+        for (int64_t i = 1; i <= 256; ++i) {
+            four = untouched;
+            std::atomic<bool> ready{false}, done{false};
+            bool taken = false;
+            std::string e;
+            std::thread reader([&]() {
+                do {
+                    taken = pqx_ring_gather_wait_core(pending + i, &e);
+                    ready = true;
+                } while (!taken && !done);
+            });
+            while (!ready) std::this_thread::yield();
+            const int64_t handle = start(i % 2 ? 64 : 0);
+            const bool mine = pqx_ring_gather_wait_core(handle, &fault_err);
+            done = true;
+            reader.join();
+            expect(handle == pending + i && mine != taken && owner.use_count() == 1, "exactly one waiter owns each gather");
+            check_rows(apart, four, "gather bytes after competing waits");
         }
-        int child_status = -1;
-        expect(::waitpid(child, &child_status, 0) == child && child_status == 0, "a forked process is refused and exits");
 
         std::vector<std::thread> callers;
         std::atomic<int> wrong{0};
+        auto gather = [&](const std::vector<int64_t>& rows, std::vector<uint8_t>& got, int64_t inline_runs) {
+            std::fill(got.begin(), got.end(), uint8_t{0});
+            std::string e;
+            const int64_t h = pqx_ring_gather_start_core(fd, base_offset, row_bytes, rows.data(), rows.size(),
+                                                         uid_base, num_rows, got.data(), nullptr, &e, nullptr, inline_runs);
+            return h > 0 && pqx_ring_gather_wait_core(h, &e) && rows_match(rows, got);
+        };
         for (int c = 0; c < 8; ++c)
             callers.emplace_back([&, c]() {
                 std::vector<int64_t> rows;
                 for (int64_t r = 0; r < 20; ++r) rows.push_back(uid_base + (r * 7 + c * 3) % num_rows);
-                std::vector<uint8_t> got(rows.size() * static_cast<size_t>(row_bytes));
-                for (int64_t i = 0; i < 50; ++i) {
-                    std::fill(got.begin(), got.end(), uint8_t{0});
-                    std::string e;
-                    bool index = false;
-                    const int64_t h = pqx_ring_gather_start_core(fd, base_offset, row_bytes, rows.data(), static_cast<int64_t>(rows.size()),
-                                                                 uid_base, num_rows, got.data(), nullptr, &e, &index, i % 2 ? 0 : 64);
-                    if (!pqx_ring_gather_wait_core(h, &e)) ++wrong;
-                    for (size_t r = 0; r < rows.size(); ++r)
-                        if (std::memcmp(&got[r * static_cast<size_t>(row_bytes)],
-                                        &file_buf[static_cast<size_t>(base_offset + (rows[r] - uid_base) * row_bytes)],
-                                        static_cast<size_t>(row_bytes)) != 0) ++wrong;
+                std::vector<uint8_t> got(rows.size() * row_bytes);
+                for (int i = 0; i < 50; ++i)
+                    if (!gather(rows, got, i % 2 ? 0 : 64)) ++wrong;
+            });
+        for (auto& caller : callers) caller.join();
+        expect(wrong == 0, "eight callers gather at the same time");
+
+        // Fork while other threads add and take pooled handles.
+        std::atomic<bool> stop{false};
+        std::atomic<int> ready{0};
+        callers.clear();
+        for (int c = 0; c < 4; ++c)
+            callers.emplace_back([&] {
+                const std::vector<int64_t> rows = {1000, 1002, 1004, 1006, 1008, 1010, 1012, 1014};
+                std::vector<uint8_t> got(rows.size() * row_bytes);
+                for (bool first = true; !stop; first = false) {
+                    if (!gather(rows, got, 0)) ++wrong;
+                    if (first) ++ready;
                 }
             });
-        for (std::thread& caller : callers) caller.join();
-        expect(wrong == 0, "eight callers gather at the same time");
+        while (ready != 4) std::this_thread::yield();
+        for (int i = 0; i < 16; ++i) {
+            four = untouched;
+            const int64_t h = start(0);
+            in_child("child waits on parent handle during concurrent gathers", false, [&] {
+                std::string e;
+                std::shared_ptr<void> kept;
+                const bool ok = pqx_ring_gather_wait_core(h, &e, &kept);
+                return kept == owner && (ok ? rows_match(apart, four) : e.find("forked process") != std::string::npos);
+            });
+            expect(pqx_ring_gather_wait_core(h, &fault_err) && rows_match(apart, four), "parent drains during concurrent forks");
+            in_child("child reads inline during concurrent gathers", false, [&] { return gather(apart, four, 64); });
+        }
+        stop = true;
+        for (auto& caller : callers) caller.join();
+        expect(wrong == 0, "pooled callers read exact bytes during forks");
 
         // Single coalesced ascending run
         const std::vector<int64_t> u1 = { 1010, 1011, 1012, 1013, 1014, 1015 };
@@ -594,7 +675,8 @@ static int run(int argc, char** argv)
         err.clear();
         expect(!pqx_ring_gather_wait_core(h_eof, &err) && err == "pread encountered unexpected EOF", "async wait surfaces EOF failure");
         const int64_t h_inline_eof = pqx_ring_gather_start_core(
-            fd, base_offset, row_bytes, &past_eof, 1, uid_base, num_rows + 10, aout2.data(), nullptr, &err, &idx_err, 1);
+            fd, base_offset, row_bytes, &past_eof, 1, uid_base, num_rows + 10, aout2.data(), owner, &err, &idx_err, 1);
+        child_wait(h_inline_eof, "unexpected EOF", true, "child receives inline EOF");
         err.clear();
         expect(h_inline_eof > 0 && !pqx_ring_gather_wait_core(h_inline_eof, &err) && err == "pread encountered unexpected EOF",
                "an inline failure appears in wait");
