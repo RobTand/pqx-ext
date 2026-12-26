@@ -162,7 +162,7 @@ def sample(line):
     record = json.loads(line)
     if isinstance(record, dict):
         t = next(record[k] for k in ("ts", "t", "epoch_s", "timestamp") if k in record)
-        w = next(record[k] for k in ("watts", "power_w", "power_W", "w") if k in record)
+        w = next(record[k] for k in ("watts", "power_w", "power_W", "w", "W") if k in record)
     else:
         t, w = record
     t, w = float(t), float(w)

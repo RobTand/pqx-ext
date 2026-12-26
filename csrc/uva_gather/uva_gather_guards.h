@@ -143,7 +143,9 @@ UVA_HD uint16_t uva_dequant_e4m3_rowscale_bf16(uint8_t w, float scale)
     const int k = (se ? se : 1) + (we ? we : 1) - 11;
     const uint32_t product = k < 0 && (sig >> -k) < 0x800000u
         ? uva_rshift_rne(sig, -k)
-        : uva_bits(static_cast<float>(sig)) + (uint32_t(k - 149) << 23);
+        : (k >= 0 && sig < (0x800000u >> k)
+            ? (sig << k)
+            : uva_bits(static_cast<float>(sig)) - (uint32_t(149 - k) << 23));
     return uva_f32_to_bf16_rn(uva_from_bits(sign | product));
 }
 
