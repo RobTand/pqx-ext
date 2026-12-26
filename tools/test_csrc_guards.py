@@ -236,17 +236,26 @@ int main()
 
 RING_CPU_HARNESS = r'''
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
+#include <filesystem>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include "ring/ring_plan.h"
+
+extern void (*pqx_ring_test_fault)(const char* point);
 
 static int fails = 0, cases = 0;
 static void expect(bool ok, const char* what)
@@ -289,7 +298,27 @@ static void print_hash_case(
     std::printf("\n");
 }
 
-int main(int argc, char** argv)
+struct Injected {};
+static const char* fault_point = nullptr;
+static int fault_after = 0;
+static void inject(const char* point)
+{
+    if (fault_point && std::strcmp(point, fault_point) == 0 && fault_after-- == 0) throw Injected{};
+}
+static long threads_before = 0;  // The main thread, and the thread of a sanitizer.
+// join() returns before the kernel removes the thread from /proc/self/task, so the count gets two seconds to become `want`.
+static bool pool_threads_are(long want)
+{
+    namespace fs = std::filesystem;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::distance(fs::directory_iterator("/proc/self/task"), fs::directory_iterator{}) - threads_before != want) {
+        if (std::chrono::steady_clock::now() > end) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+static int run(int argc, char** argv)
 {
     if (argc != 2) {
         std::fprintf(stderr, "usage: ring_cpu_test <data_file_path>\n");
@@ -394,6 +423,93 @@ int main(int argc, char** argv)
             expect(match, label);
         };
 
+        // The next cases run before the pool exists, so the thread count shows who read.
+        std::vector<int64_t> apart = { 1190, 1100, 1050, 1000 };  // Four runs.
+        std::vector<uint8_t> four(apart.size() * static_cast<size_t>(row_bytes), 0);
+        const std::vector<uint8_t> untouched = four;
+        std::shared_ptr<int> owner = std::make_shared<int>(0);
+        auto start = [&](int64_t inline_runs) {
+            std::string e;
+            bool index = false;
+            return pqx_ring_gather_start_core(fd, base_offset, row_bytes, apart.data(), static_cast<int64_t>(apart.size()), uid_base,
+                                              num_rows, four.data(), owner, &e, &index, inline_runs);
+        };
+        auto refused = [&](const char* point, int after, const std::function<void()>& gather, const char* label) {
+            fault_point = point;
+            fault_after = after;
+            bool thrown = false;
+            try { gather(); } catch (const Injected&) { thrown = true; }
+            fault_point = nullptr;
+            expect(thrown && four == untouched && owner.use_count() == 1, label);
+        };
+        std::string fault_err;
+        auto sync = [&]() {
+            pqx_ring_gather_sync_core(fd, base_offset, row_bytes, apart.data(), static_cast<int64_t>(apart.size()), uid_base, four.data(), &fault_err);
+        };
+        pqx_ring_test_fault = inject;
+        std::string first;  // A sanitizer starts its own thread with the first one.
+        std::thread([&]() { first = std::filesystem::read_symlink("/proc/thread-self").filename(); }).join();
+        while (std::filesystem::exists("/proc/self/task/" + first)) std::this_thread::yield();
+        threads_before = std::distance(std::filesystem::directory_iterator("/proc/self/task"), std::filesystem::directory_iterator{});
+
+        int64_t inline_handle = start(4);
+        expect(pool_threads_are(0) && owner.use_count() == 2, "inline gather creates no pool thread and keeps its owner until wait");
+        check_rows(apart, four, "inline gather is complete when start returns");
+        expect(pqx_ring_gather_wait_core(inline_handle, &fault_err) && owner.use_count() == 1, "inline gather wait");
+        expect(!pqx_ring_gather_wait_core(inline_handle, &fault_err)
+                   && fault_err == "unknown, repeated or already completed gather handle", "a repeated handle is refused");
+        expect(!pqx_ring_gather_wait_core(inline_handle + 1000, &fault_err) && !pqx_ring_gather_wait_core(-7, &fault_err),
+               "a foreign handle is refused");
+        std::fill(four.begin(), four.end(), uint8_t{0});
+
+        refused("thread", 0, [&]() { start(3); }, "no pool thread starts: the gather is refused as a whole");
+        expect(pool_threads_are(0), "no thread is left after the first thread failed to start");
+        const char* depth_text = std::getenv("PQX_RING_IO_DEPTH");
+        const int depth = depth_text ? std::atoi(depth_text) : 64;
+        refused("thread", depth - 1, [&]() { start(3); }, "the last pool thread fails to start: the gather is refused as a whole");
+        expect(pool_threads_are(0), "the started threads were stopped and joined");
+        refused("thread", depth - 1, sync, "sync gather: a failed thread start leaves the destination untouched");
+        refused("submit", 0, [&]() { start(3); }, "a failed submission is refused as a whole");
+        refused("submit", 0, sync, "sync gather: a failed submission leaves the destination untouched");
+        expect(pool_threads_are(depth), "the pool has PQX_RING_IO_DEPTH threads");
+        std::printf("RING_IO_THREADS %d\n", depth);
+        const int64_t pooled = start(3);
+        expect(pqx_ring_gather_wait_core(pooled, &fault_err) && owner.use_count() == 1, "the pool works after every refused gather");
+        check_rows(apart, four, "bytes after every refused gather");
+
+        const pid_t child = ::fork();
+        if (child == 0) {
+            try { start(3); } catch (const std::runtime_error& e) {
+                std::exit(std::strstr(e.what(), "forked process") ? 0 : 1);  // The normal exit path must not wait for lost threads.
+            }
+            std::exit(1);
+        }
+        int child_status = -1;
+        expect(::waitpid(child, &child_status, 0) == child && child_status == 0, "a forked process is refused and exits");
+
+        std::vector<std::thread> callers;
+        std::atomic<int> wrong{0};
+        for (int c = 0; c < 8; ++c)
+            callers.emplace_back([&, c]() {
+                std::vector<int64_t> rows;
+                for (int64_t r = 0; r < 20; ++r) rows.push_back(uid_base + (r * 7 + c * 3) % num_rows);
+                std::vector<uint8_t> got(rows.size() * static_cast<size_t>(row_bytes));
+                for (int64_t i = 0; i < 50; ++i) {
+                    std::fill(got.begin(), got.end(), uint8_t{0});
+                    std::string e;
+                    bool index = false;
+                    const int64_t h = pqx_ring_gather_start_core(fd, base_offset, row_bytes, rows.data(), static_cast<int64_t>(rows.size()),
+                                                                 uid_base, num_rows, got.data(), nullptr, &e, &index, i % 2 ? 0 : 64);
+                    if (!pqx_ring_gather_wait_core(h, &e)) ++wrong;
+                    for (size_t r = 0; r < rows.size(); ++r)
+                        if (std::memcmp(&got[r * static_cast<size_t>(row_bytes)],
+                                        &file_buf[static_cast<size_t>(base_offset + (rows[r] - uid_base) * row_bytes)],
+                                        static_cast<size_t>(row_bytes)) != 0) ++wrong;
+                }
+            });
+        for (std::thread& caller : callers) caller.join();
+        expect(wrong == 0, "eight callers gather at the same time");
+
         // Single coalesced ascending run
         const std::vector<int64_t> u1 = { 1010, 1011, 1012, 1013, 1014, 1015 };
         std::vector<uint8_t> out1(u1.size() * static_cast<size_t>(row_bytes), 0);
@@ -476,13 +592,31 @@ int main(int argc, char** argv)
             fd, base_offset, row_bytes, &past_eof, 1, uid_base, num_rows + 10, aout2.data(), nullptr, &err, &idx_err);
         expect(h_eof > 0 && !idx_err, "async EOF case passes range check");
         err.clear();
-        expect(!pqx_ring_gather_wait_core(h_eof, &err) && !err.empty(), "async wait surfaces EOF failure");
+        expect(!pqx_ring_gather_wait_core(h_eof, &err) && err == "pread encountered unexpected EOF", "async wait surfaces EOF failure");
+        const int64_t h_inline_eof = pqx_ring_gather_start_core(
+            fd, base_offset, row_bytes, &past_eof, 1, uid_base, num_rows + 10, aout2.data(), nullptr, &err, &idx_err, 1);
+        err.clear();
+        expect(h_inline_eof > 0 && !pqx_ring_gather_wait_core(h_inline_eof, &err) && err == "pread encountered unexpected EOF",
+               "an inline failure appears in wait");
+        const int64_t h_bad_fd = pqx_ring_gather_start_core(
+            -1, base_offset, row_bytes, u2.data(), 7, uid_base, num_rows, aout1.data(), nullptr, &err, &idx_err);
+        expect(!pqx_ring_gather_wait_core(h_bad_fd, &err) && err.find("pread failed (errno=9)") == 0, "async wait names the errno");
 
         ::close(fd);
     }
 
     std::printf("RING_CPU_DONE cases=%d fail=%d\n", cases, fails);
     return fails == 0 ? 0 : 1;
+}
+
+int main(int argc, char** argv)
+{
+    try {
+        return run(argc, argv);
+    } catch (const std::invalid_argument& e) {
+        std::fprintf(stderr, "refused: %s\n", e.what());
+        return 3;
+    }
 }
 '''
 
@@ -654,6 +788,13 @@ def main() -> int:
                 out = compile_and_run(root, td, name, srcs, flags, args)
                 if name == "ring_cpu":
                     verify_ring_hash_oracle(out)
+                    assert "RING_IO_THREADS 64\n" in out, "the default depth is not 64"
+                    for depth in ("1", "8", "256", "0", "257", "8x", "", " 8", "+8", "-1", "18446744073709551624"):
+                        run = subprocess.run([str(td / name), *args], capture_output=True, text=True, env={**os.environ, "PQX_RING_IO_DEPTH": depth})
+                        want = ((0, f"RING_IO_THREADS {depth}\n", "") if depth in ("1", "8", "256") else
+                                (3, "", "refused: PQX_RING_IO_DEPTH must be an integer in 1..256\n"))
+                        assert (run.returncode, run.stderr) == (want[0], want[2]) and want[1] in run.stdout, \
+                            f"PQX_RING_IO_DEPTH={depth!r}: rc={run.returncode} {run.stderr[-300:]}{run.stdout[-300:]}"
                 summary = [ln for ln in out.splitlines() if ln.strip()][-1] if out.strip() else "ok"
                 print(f"PASS {name} ({summary})")
             except Exception as exc:

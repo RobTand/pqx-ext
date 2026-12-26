@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <utility>
+#include "pqx_bf16_math.cuh"
 #include "urtq/urtq_guards.h"
 
 static int fails = 0;
@@ -34,8 +35,38 @@ static bool fits(const UrtqShape& s, int64_t M, const UrtqLayout& l)
            (l.rows ? M <= kUrtqMGemv : l.route >= kUrtqRouteDense || (l.row_blocks >= 1 && l.bm * l.row_blocks >= M));
 }
 
+static void moe_rules()
+{
+    struct { int64_t rows, local; bool legacy, reference; } t[] = {                      // 384 global experts, topk 6
+        {8, 384, false, false}, {8, 1, false, false}, {128, 384, false, false}, {129, 384, false, false}, {192, 384, false, false},
+        {193, 384, false, true}, {256, 384, false, true}, {257, 384, true, true}, {128, 192, false, false}, {129, 192, true, false},
+        {192, 192, true, false}, {193, 192, true, true}, {256, 192, true, true}, {257, 192, true, true}};
+    for (const auto& c : t)
+        expect(urtq_moe_h16(c.rows, 6, c.local, 384, false) == c.legacy && urtq_moe_h16(c.rows, 6, c.local, 384, true) == c.reference,
+               "H16: 4 slots per local expert without reference boundaries, 3 per global expert with them");
+    int mode = -1;
+    expect(!urtq_moe_reference(false, true, false, mode) && mode == 0 && !urtq_moe_reference(true, true, true, mode) && mode == 1 &&
+           !urtq_moe_reference(true, false, true, mode) && mode == 2, "reference modes 0, 1 and 2");
+    mode = -1;
+    expect(refuses(urtq_moe_reference(false, false, true, mode), "needs reference=True") &&
+           refuses(urtq_moe_reference(true, true, false, mode), "need silu") && mode == -1, "refused reference options set no mode");
+    // Two rank parts 1 + 2^-9 and -1 of one expert output: a BF16 cast of each part loses the sum
+    const float a = 1.0f + 0x1p-9f, w = 0.75f;
+    expect(pqx_moe_term(1, w, a) + pqx_moe_term(1, w, -1.0f) == 0.0f && pqx_moe_term(2, w, a) + pqx_moe_term(2, w, -1.0f) == 0x1p-9f,
+           "cancellation: mode 1 rounds each term, mode 2 none");
+    expect(pqx_moe_term(0, w, a) == w * a && pqx_moe_term(1, w, a) == 1.0f && pqx_moe_term(2, w, a) == a, "only mode 0 applies w after down");
+    // g 20 has silu 20 without a clamp. The clamp acts above on the gate and on both sides of up
+    const float g = 20.0f + 0x1p-6f, u = 1.0f + 0x1p-9f;
+    expect(pqx_moe_slot_act(0, g, u, 0.0f, w) == g * u && pqx_moe_slot_act(1, g, u, 0.0f, w) == 15.0f && pqx_moe_slot_act(2, g, u, 0.0f, w) == 15.0f,
+           "modes 1 and 2 round gate, up and w act to BF16; mode 0 leaves w to the term");
+    expect(pqx_moe_slot_act(1, -20.0f, 1.0f, 10.0f, 1.0f) == pqx_moe_slot_act(1, -20.0f, 1.0f, 0.0f, 1.0f) &&
+           pqx_moe_slot_act(1, 20.0f, 1.0f, 10.0f, 1.0f) == pqx_moe_slot_act(1, 10.0f, 1.0f, 0.0f, 1.0f) &&
+           pqx_moe_slot_act(1, 20.0f, -30.0f, 10.0f, 1.0f) == -pqx_moe_slot_act(1, 20.0f, 10.0f, 10.0f, 1.0f), "the gate clamp is one-sided");
+}
+
 int main()
 {
+    moe_rules();
     UrtqLayout l;
     const char* why;
     const UrtqSlots s48 = urtq_slots_uniform(48, 2);   // 48 SMs, two blocks per SM

@@ -64,7 +64,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("uids"),
           py::arg("uid_base"),
           py::arg("num_rows"),
-          py::arg("out"));
+          py::arg("out"),
+          py::arg("inline_runs") = 0);
 
     m.def("ngram_gather_wait_cpu", &ngram_gather_wait_cpu_py,
           py::arg("handle"));

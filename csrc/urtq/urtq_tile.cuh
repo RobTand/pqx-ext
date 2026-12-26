@@ -314,9 +314,10 @@ struct UrtqTileRegs
         const int steps = s1 - s0;
         const uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
         const UrtqMmaMeta<K2> mt(lane);
-        const int lda = XSU ? p.k : p.lda, m = p.m - row0 < BM ? p.m - row0 : BM, a_chunk = r_t * ROW + ((ch ^ ((r_t >> 1) & 3)) << 4);
+        const int lda = XSU ? p.ldx : p.lda, m = p.m - row0 < BM ? p.m - row0 : BM, a_chunk = r_t * ROW + ((ch ^ ((r_t >> 1) & 3)) << 4);
         const int r_safe = r_t < m ? r_t : 0;
-        const uint16_t* arow = (XSU ? p.x : p.a16 + static_cast<int64_t>(L.su_idx) * p.m * lda) + static_cast<int64_t>(row0 + r_safe) * lda + 8 * ch;
+        const uint16_t* arow = (XSU ? p.x + static_cast<int64_t>(L.su_idx) * p.x_group : p.a16 + static_cast<int64_t>(L.su_idx) * p.m * lda)
+                             + static_cast<int64_t>(row0 + r_safe) * lda + 8 * ch;
 
         const auto issue_a = [&](int j)                                  // 16 B of row r_t into ring slot j % SA
         {
@@ -481,7 +482,7 @@ __device__ __forceinline__ void urtq_tile_load_a(const UrtqLinearParams& p, cons
     {
         const int r = (threadIdx.x >> 2) + 64 * i;
         in.v[i] = make_uint4(0u, 0u, 0u, 0u);
-        if (r < BM && row0 + r < p.m && k < p.k) in.v[i] = *reinterpret_cast<const uint4*>(arow + r * static_cast<int64_t>(XSU ? p.k : p.lda) + k);
+        if (r < BM && row0 + r < p.m && k < p.k) in.v[i] = *reinterpret_cast<const uint4*>(arow + r * static_cast<int64_t>(XSU ? p.ldx : p.lda) + k);
     }
     in.su = make_uint4(0u, 0u, 0u, 0u);
     if (XSU && k < p.k) in.su = *reinterpret_cast<const uint4*>(L.su + k);
@@ -513,7 +514,7 @@ __device__ __forceinline__ void urtq_tile_body(const UrtqLinearParams& p)
     const int n0 = (col - L.group_begin) * kUrtqTileBN, tiles_n = L.n / 16, tiles_k = p.k / 16;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, c = lane & 15, kh = lane >> 4, tn = n0 / 16 + wave;
     const int32_t* row_exp = p.row_exp + static_cast<int64_t>(L.su_idx) * p.m;
-    const uint16_t* arow = XSU ? p.x + static_cast<int64_t>(row0) * p.k : p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.lda;
+    const uint16_t* arow = XSU ? p.x + static_cast<int64_t>(row0) * p.ldx + static_cast<int64_t>(L.su_idx) * p.x_group : p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.lda;
     int s0, s1;
     urtq_slice((p.k - 1) / 32 + 1, blockIdx.z, p.ksplit, s0, s1);
 

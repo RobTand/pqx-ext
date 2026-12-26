@@ -1,6 +1,6 @@
 # pqx-ext
 
-`pqx_ext` 0.4.0 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
+`pqx_ext` 0.4.1 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
 It provides the serving and encoding kernels for **URTQ** (wire codec `urtq1` / `urtq1_cubic`, an unrotated cubic trellis codec with 14 rates
 from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring embedding sidecar kernels
 (n-gram hashing, coalesced POSIX `pread` gather, and GPU ring dequantization). At run time it requires only PyTorch.
@@ -44,15 +44,29 @@ and one cubic polynomial without reading any codebook table.
 - Codeword: `h = s * 0x83DCD12D`, `z` the byte sum of `h`, `t = FMA16(0x6400 + z, 0x16EE, 0xC131)`,
   `C = RN16(t * FMA16(t, t, 1))`. Each kernel decodes in packed FP16 operations (`csrc/urtq/urtq_codeword.cuh`).
   The serving module uses IEEE FP32 (no fast math and no flush to zero).
-- `Urtq1LinearPlan(trellises, su, sv, k2, act=[])`: 1 to 4 leaves of one input, each with its own scale dtype.
+- `Urtq1LinearPlan(trellises, su, sv, k2, act=[], grouped=False)`: 1 to 4 leaves of one input, each with its own scale dtype.
+  - `grouped=True`: one input per leaf. `x` is `[M, leaves * K]` and leaf `i` reads columns `i * K` to `(i + 1) * K`. A grouped
+    plan runs BF16 activations only and has no `columns_into`.
   - `run_into(x, out, work, bias=None)`: `M <= 8` rows use mode F32; larger batches use mode H16 (fused tiles up to
     `info()["tile_last_m"]`, then dequant-once dense/BLAS strips) or optional low-bit prefill activation formats
     (`bf16`, `fp8_e4m3`, `int8`, `nvfp4`, `iu4`) above 256 rows on native targets (`sm_121a`, `gfx1201`).
   - `columns_into(x, ids, out, work, bias=None)`: selected output columns (mode F32; invalid id yields `-inf`).
   - `decode_tiles_into(tile_ids, out)`: unscaled FP16 codewords `[G, K, 16]`, bit-exact (invalid id yields zeros).
   - `workspace_bytes(rows, selected)`, `resident_tensors()`, `info()`.
-- `Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit)`: routed MoE experts with
-  device-side routing, F32 decode / sparse path and H16 prefill path, and deterministic FP32 slot-order reduction.
+- `Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit, reference=False,
+  round_expert_bf16=True)`: routed MoE experts with device-side routing, F32 decode / sparse path and H16 prefill path, and
+  deterministic FP32 slot-order reduction. `out` has the dtype of `x`, or FP32 for the uncast sum.
+
+  | `reference` | `round_expert_bf16` | Input of `down` | Term of a slot | H16 above 8 rows |
+  |---|---|---|---|---|
+  | `False` | `True` | `act(g, u)` | `w * y` | more than 4 slots per local expert |
+  | `True` | `True` | `BF16(w * act(BF16(g), BF16(u)))` | `BF16(y)` | more than 3 slots per global expert |
+  | `True` | `False` | the same | `y`; `out` must be FP32 | the same |
+
+  `reference` needs `silu`, and `round_expert_bf16=False` needs `reference=True`. Use `BF16(y)` only where the rank holds complete
+  experts. A rank with a part of the hidden width uses `round_expert_bf16=False` and reduces the FP32 sums over the ranks before the
+  cast. That sum has no BF16 rounding of each expert, so it is not bit-equal to the complete-expert mode. Terms add in slot order: sort
+  the route by expert id where the order must match a reference.
 - Every `*_into` call takes caller-owned workspace (256 B aligned, disjoint from inputs/outputs), allocates nothing,
   never synchronizes, and is CUDA/HIP graph capturable.
 - `pqx_ext.encode`: `urtq_trellis_search`, `urtq_trellis_search_workspace_bytes`, `urtq_pack`, and `urtq_codeword_table`,
@@ -112,6 +126,8 @@ Compiled objects get `-ffile-prefix-map` for the source tree (`/pqx-src`) and Py
   (`urtq`, `urtq_encode`, `native_fp`, `ring`).
 - `tools/test_pqx_compat_ref.cpp` and `tools/test_csrc_guards.py`: host C++17 verification of `pqx_compat.cuh`,
   `pqx_bf16_math.cuh`, `trellis_ring.cuh`, `urtq` / `native_fp` host guards, and `csrc/ring/ring_cpu.cpp`.
+- `tests/urtq_oracle.py`, `tests/test_urtq_moe_ws21.py` and `tests/test_urtq_reference.py`: GPU tests. The last one has exact cases for
+  `grouped=True` and the reference modes; with `--self-test` it runs them on a NumPy model without a GPU and must find each fault.
 - `tools/test_packaging.py` and `tools/test_wheels_workflow.py`: torch-free tests of `setup.py` and CI workflows.
 
 ## License

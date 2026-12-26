@@ -96,6 +96,16 @@ def quiet_call(fn) -> dict:
     return {"kernels": kernels, "allocations": a1 - a0, "quiet": not kernels and a1 == a0}
 
 
+def launches(fn, kernel: str) -> int:
+    """Launches of one kernel in a call."""
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        torch.cuda.synchronize()
+        fn()
+        torch.cuda.synchronize()
+        time.sleep(0.005)                                              # the ROCm profiler needs time to flush
+    return sum(bool(re.search(rf"\b{kernel}\b", e.name)) for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA)
+
+
 # ---------------------------------------------------------------- V0: IEEE FP32 (no flush to zero) on every route (R1 P0-1)
 def ftz_leaf(K, N, su0, sv0, sdt=torch.bfloat16):
     """R1's leaf: k2 = 4, first U32 of tile (0, 0) = 0x40000000 (slot 0 holds s = 1), all other words 0; su[0], sv[0]."""
@@ -121,13 +131,14 @@ def exact_match(got, y64, zero_sum, odt) -> bool:
 def v0(ref, fixtures):
     """Products that are FP32 subnormals and that sv restores exactly: every output is an exact FP32 value, so each route
     (GEMV, split-K, MMA small / c2, selected columns, a routed role) must give it bit for bit. A flush-to-zero build
-    returns 0. Rows: x[r, 0] in {1, 0.5 (q subnormal, e = -140), -1, 0.25, -0, 0, 2^-3, inf, -inf, NaN}, all else 0."""
+    returns 0. K 5120 splits K on every backend, and each reducer launch must agree with info().
+    Rows: x[r, 0] in {1, 0.5 (q subnormal, e = -140), -1, 0.25, -0, 0, 2^-3, inf, -inf, NaN}, all else 0."""
     res = {}
     xrows = [1.0, 0.5, -1.0, 0.25, -0.0, 0.0, 2.0 ** -3, np.inf, -np.inf, np.nan]
     variants = {"su 2^-126, sv 2^126": (2.0 ** -126, 2.0 ** 126, False), "su 1, subnormal sv 2^-130": (1.0, 2.0 ** -130, False),
                 "su 2^-126, sv 2^126, sv[1] = -0, sv[2] = +0": (2.0 ** -126, 2.0 ** 126, True)}
     for name, (su0, sv0, zeros) in variants.items():
-        for K in (16, 1024):                                           # K 1024: the GEMV and the MMA split K
+        for K in (16, 1024, 5120):                                     # the split of K 1024 is a choice of each backend's cost model
             tr, su, sv = ftz_leaf(K, 16, su0, sv0)
             if zeros:
                 sv[1], sv[2] = -0.0, 0.0
@@ -153,8 +164,11 @@ def v0(ref, fixtures):
                         plan.columns_into(x, ids, outc, torch.empty(0, dtype=torch.uint8, device=DEV), None)
                         torch.cuda.synchronize()
                         res[f"{name}, K={K}, M={M}, {odt}, columns"] = exact_match(f64(outc), y64, zero_sum, odt)
-            if K == 1024:
-                res[f"{name}: K 1024 splits (GEMV M=1, MMA M=64)"] = plan.info()["ksplit_m1"] > 1 and plan.info()["mma_ksplit_m64"] > 1
+            for M, key in ((1, "ksplit_m1"), (64, "mma_ksplit_m64")):
+                x, out = torch.zeros(M, K, dtype=torch.bfloat16, device=DEV), torch.empty(M, 16, device=DEV)
+                work = torch.empty(max(plan.workspace_bytes(M, -1), 1), dtype=torch.uint8, device=DEV)
+                split, launched = plan.info()[key], launches(lambda: plan.run_into(x, out, work, None), "urtq_splitk_reduce")
+                res[f"{name}, K={K}, M={M}: split {split}, reducers {launched}"] = launched == (split > 1) and (K < 5120 or split > 1)
     rng = np.random.default_rng(60)                                     # a routed gate role (relu2), modes F32 and H16
     for M in (1, 4, 9, 40):
         leaves = [ftz_leaf(16, 16, 2.0 ** -126, 2.0 ** 126), rand_leaf(rng, 16, 16, 6)]     # BF16 su, sv: 2^-126 and 2^126
@@ -902,17 +916,43 @@ def mul1_matrix(ref, tr: np.ndarray, k2: int) -> np.ndarray:
     return np.ascontiguousarray(t.transpose(0, 2, 1, 3).reshape(16 * kt, 16 * nt))
 
 
-def legacy_decoder(tr: torch.Tensor, k2: int) -> np.ndarray:
-    """The existing legacy decoder of the rate: _C.reconstruct_slice (mul1) or, for k2 9, 11, 13, ExtRatesPlan."""
+def legacy_ring_decoder(tr: np.ndarray, k2: int) -> np.ndarray:
+    """The legacy weights in FP64 from the wire text alone: each ring is one integer of 128 k2 bits, first bit highest, and weight p
+    reads the 16 bits that end at bit (p + 1) k2 // 2, around the seam. No code is shared with unpack_any or mul1_matrix."""
+    kt, nt, n = tr.shape[0], tr.shape[1], 128 * k2
+    out = np.empty((16 * kt, 16 * nt))
+    for i in range(kt):
+        for j in range(nt):
+            ring = 0
+            for word in np.ascontiguousarray(tr[i, j]).view("<u4").tolist():
+                ring = ring << 32 | word
+            ring |= ring << n                                          # the ring twice: a window at the seam is contiguous
+            for r in range(16):
+                for c in range(16):
+                    p = 32 * (c & 7) + 8 * ((r & 7) >> 1) + 4 * (c >> 3) + 2 * (r >> 3) + (r & 1)
+                    state = ring >> (n - (p + 1) * k2 // 2) & 0xFFFF
+                    z = sum((state * 0x83DCD12D & 0xFFFFFFFF).to_bytes(4, "little"))
+                    out[16 * i + r, 16 * j + c] = (1774 * (z - 510) - 476) / 262144
+    return out
+
+
+def square_readout(tr: torch.Tensor, k2: int, M: int) -> np.ndarray:
+    """sign(W) RN32(W^2) of the weights [K, N] that the routed kernels decode in calls of M rows: a one-hot input through a relu2 gate gives
+    W^2 where su W > 0, so su = 1 and su = -1 give the square and the sign."""
     K, N = 16 * tr.shape[0], 16 * tr.shape[1]
-    out = torch.empty(K, N, dtype=torch.float16, device=DEV)
-    if k2 in (9, 11, 13):
-        one = torch.ones(K, dtype=torch.float16, device=DEV)
-        pqx_ext.ExtRatesPlan(tr, one, torch.ones(N, dtype=torch.float16, device=DEV), k2, K, N, True, 8, 1.0, 1.0).reconstruct(out, 0, None, False)
-    else:
-        pqx_ext._C.reconstruct_slice(out, tr, k2 / 2, False, True, 0)
-    torch.cuda.synchronize()
-    return out.cpu().numpy()
+    one = lambda n, v=1.0: torch.full((n,), v, dtype=torch.float16, device=DEV)
+    eye, sq = torch.eye(K, dtype=torch.float16, device=DEV), []
+    a_off, _ = moe_layout(1, M, N)
+    for sign in (1.0, -1.0):
+        plan = pqx_ext.Urtq1MoePlan([tr, tr], [one(K, sign), one(N)], [one(N), one(K)], [0, 0], [k2, k2], [0, 0],
+                                    torch.zeros(1, dtype=torch.int64, device=DEV), K, N, 1, "relu2_no_mul", 0.0)
+        work, act = torch.empty(plan.workspace_bytes(M), dtype=torch.uint8, device=DEV), []
+        for a in range(0, K, M):
+            plan.run_into(eye[a:a + M], torch.zeros(M, 1, dtype=torch.int32, device=DEV), torch.ones(M, 1, device=DEV),
+                          torch.empty(M, K, dtype=torch.float16, device=DEV), work)
+            act.append(work[a_off:a_off + M * N * 4].view(torch.float32).view(M, N).clone())
+        sq.append(f64(torch.cat(act)))
+    return sq[0] - sq[1]
 
 
 def f32(a) -> np.ndarray:
@@ -1316,15 +1356,19 @@ def v6m(ref, fixtures):
 
 @test("V6l")
 def v6l(ref, fixtures):
-    """Every legacy rate (k2 2..14, 16) in a mixed layer: the oracle weight equals the existing decoder after RN16 (the
-    H16 operand), and the layer passes the per-intermediate bounds in modes F32 (M = 4) and H16 (M = 12)."""
+    """Every legacy rate (k2 2..14, 16): the oracle weight equals an independent decoder of the wire text and the weight that the kernels
+    decode, exact in mode F32 (M = 8, as W^2 in FP32) and after RN16 in mode H16 (M = 256). A mixed layer passes the per-intermediate
+    bounds in modes F32 (M = 4) and H16 (M = 12)."""
     rng = np.random.default_rng(66)
     rows, ok = {}, True
     for k2 in (int(2 * k) for k in RATES):
         case = MoeCase(ref, rng, E=2, Eg=3, H=256, I=256, topk=2, act="silu", limit=0.0, codecs=[0, 1, 0], rots=[3, 0, 2], k2s=[k2, 8, k2])
-        dec = all(np.array_equal(legacy_decoder(r.tr, k2).view(np.uint16), r.W().astype(np.float16).view(np.uint16))
-                  for r in case.roles if not r.codec)
-        row = {"decoder_rn16_bitwise": dec}
+        legacy = [r for r in case.roles if not r.codec]
+        square = lambda w: np.sign(w) * (f32(w) * f32(w)).astype(np.float64)
+        row = {"wire_decoder_exact": all(np.array_equal(legacy_ring_decoder(r.tr.cpu().numpy(), k2), r.W()) for r in legacy),
+               "device_f32_exact": all(np.array_equal(square_readout(r.tr, k2, 8), square(r.W())) for r in legacy[:2]),
+               "device_rn16_exact": all(np.array_equal(square_readout(r.tr, k2, 256), square(r.W().astype(np.float16))) for r in legacy[:2])}
+        dec = all(row.values())
         for M in (4, 12):
             r = moe_run_check(case, rng, M, "bf16")
             row[f"M={M}"] = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()}

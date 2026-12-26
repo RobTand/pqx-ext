@@ -62,11 +62,11 @@ struct UrtqGemvQSrc
         const int r0 = lane >> 4;
         m_rem = p.m - (row0 + r0);
         lane_on = lane < ROWS * 16 && m_rem > 0 && kt < kt1;
-        if constexpr (kN > 1) row_step2 = static_cast<int64_t>(2) * p.k;
+        if constexpr (kN > 1) row_step2 = static_cast<int64_t>(2) * p.ldx;
         if (lane_on)
         {
             const int64_t k0 = 16 * static_cast<int64_t>(kt) + (lane & 15);
-            xp = p.x + static_cast<int64_t>(row0 + r0) * p.k + k0;
+            xp = p.x + static_cast<int64_t>(row0 + r0) * p.ldx + static_cast<int64_t>(L.su_idx) * p.x_group + k0;
             sp = L.su + k0;
         }
     }

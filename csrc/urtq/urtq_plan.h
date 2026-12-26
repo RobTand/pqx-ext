@@ -21,7 +21,7 @@ class Urtq1LinearPlan
 {
 public:
     Urtq1LinearPlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su,
-                    const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2, const std::vector<std::string>& act = {});
+                    const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2, const std::vector<std::string>& act = {}, bool grouped = false);
     // The prefill activation format that each leaf executes in a call of `rows` rows: the requested one, or bf16 (A16) when this
     // device has no kernel for it or the call has at most kUrtqMBlas rows. rows = -1: a long call
     std::vector<std::string> activation_formats(int64_t rows = -1) const;
@@ -48,6 +48,7 @@ private:
     int act_[kUrtqMaxLeaves] = {};                   // UrtqActMode (urtq_act.cuh)
     int32_t leaf_exp_[kUrtqMaxLeaves] = {};           // el of the FP8 and NVFP4 leaves
     int64_t stride_ = 0;                            // columns of an output row
+    bool grouped_ = false;                          // x is [M, num_leaves K] and leaf i reads columns [i K, (i + 1) K)
     int64_t split_tile_cols_ = 0;                   // whole-plan 128-col tile count for split-K parity on A16 sub-plans
     void prepare(Call& c, const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias, int64_t width) const;
     std::vector<at::Tensor> trellises_, su_, sv_;
@@ -64,7 +65,8 @@ class Urtq1MoePlan
 public:
     Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
                  const std::vector<int64_t>& codec, const std::vector<int64_t>& k2, const std::vector<int64_t>& rotation,
-                 const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit);
+                 const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
+                 bool reference = false, bool round_expert_bf16 = true);
     int64_t workspace_bytes(int64_t rows) const;
     void run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& out,
                   const at::Tensor& work) const;
@@ -74,9 +76,7 @@ private:
     static constexpr int64_t kUrtqMoeMinPassRows = 512;   // run_into takes any buffer that holds a pass of min(rows, 512)
     static constexpr int64_t kUrtqMoePassRows = 2048;     // the pass that workspace_bytes(rows) asks for
     static constexpr int64_t kUrtqMoeMaxPassRows = 4096;  // the largest pass that run_into takes from a larger buffer
-    // Mode of M rows: F32 (decode kernels, 4 slots per chunk) up to 8 rows and while the slots are sparse (M topk <= 4 E,
-    // at most about one 4-slot chunk per expert); H16 (32-slot MMA chunks) beyond
-    bool moe_h16(int64_t rows) const { return rows > kUrtqMGemv && rows * topk_ > 4 * E_; }
+    bool moe_h16(int64_t rows) const { return urtq_moe_h16(rows, topk_, E_, g2l_.numel(), reference_); }
     struct Layout { int64_t pass = 0, S = 0, off = 0, sorted = 0, ex = 0, act = 0, y = 0, a16 = 0, total = 0; };
     const char* layout(int64_t rows, int64_t max_pass, Layout& l) const;
     std::vector<at::Tensor> trellises_, su_, sv_;
@@ -88,4 +88,5 @@ private:
     int device_ = 0, act_ = 0, shared_su_mode_ = 0, k2_max_ = 0;  // 0: distinct, 1: shared gate/up per expert, 2: shared across layer
     bool staged_ = true;                             // every role URTQ: the decode kernels run the staged decode
     float limit_ = 0.0f;
+    int reference_ = kUrtqMoeWeighted;               // UrtqMoeReference
 };

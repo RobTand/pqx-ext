@@ -27,7 +27,7 @@ from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 DIST = f"pqx_ext-{VERSION}"
 MODULES = ("urtq", "urtq_encode", "native_fp", "ring")
 results = {}
