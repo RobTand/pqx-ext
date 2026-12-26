@@ -97,3 +97,6 @@ jobs:
       # The exact GPU tests of the grouped plan and the reference modes, on a NumPy model of the contract and on one model per fault.
       - name: Self-test of the exact GPU tests
         run: python -I -B tests/test_urtq_reference.py --self-test
+
+      - name: Check the H16 accumulator and V4k metric
+        run: python -I -B tests/test_urtq_oracle_ch16.py

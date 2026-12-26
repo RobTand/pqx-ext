@@ -49,12 +49,13 @@ and one cubic polynomial without reading any codebook table.
   `C = RN16(t * FMA16(t, t, 1))`. Each kernel decodes in packed FP16 operations (`csrc/urtq/urtq_codeword.cuh`).
   The serving module uses IEEE FP32 (no fast math and no flush to zero).
 - `Urtq1LinearPlan(trellises, su, sv, k2, act=[], grouped=False)`: 1 to 4 leaves of one input, each with its own scale dtype.
-  - `grouped=True`: one input per leaf. `x` is `[M, leaves * K]` and leaf `i` reads columns `i * K` to `(i + 1) * K`. A grouped
-    plan runs BF16 activations only and has no `columns_into`.
+  - `grouped=True` requires BF16 activations and one input per leaf. Leaf `i` reads `x[:, i*K:(i+1)*K]` from `x` of shape `[M, leaves * K]`.
+    Results can differ bitwise from separate single-leaf calls because split-K selection depends on the total column width across all leaves.
   - `run_into(x, out, work, bias=None)`: `M <= 8` rows use mode F32; larger batches use mode H16 (fused tiles up to
     `info()["tile_last_m"]`, then dequant-once dense/BLAS strips) or optional low-bit prefill activation formats
     (`bf16`, `fp8_e4m3`, `int8`, `nvfp4`, `iu4`) above 256 rows on native targets (`sm_121a`, `gfx1201`).
-  - `columns_into(x, ids, out, work, bias=None)`: selected output columns (mode F32; invalid id yields `-inf`).
+  - `columns_into(x, ids, out, work, bias=None)` selects output columns in mode F32. Invalid IDs give `-inf`.
+    This call and `workspace_bytes(rows, selected)` with `selected >= 0` require one leaf and `grouped=False`.
   - `decode_tiles_into(tile_ids, out)`: unscaled FP16 codewords `[G, K, 16]`, bit-exact (invalid id yields zeros).
   - `workspace_bytes(rows, selected)`, `resident_tensors()`, `info()`.
 - `Urtq1MoePlan(trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit, reference=False,
@@ -71,6 +72,9 @@ and one cubic polynomial without reading any codebook table.
   experts. A rank with a part of the hidden width uses `round_expert_bf16=False` and reduces the FP32 sums over the ranks before the
   cast. That sum has no BF16 rounding of each expert, so it is not bit-equal to the complete-expert mode. Terms add in slot order: sort
   the route by expert id where the order must match a reference.
+
+  With `reference=True`, the F32 test at 4 rows gave 95–99% BF16 agreement with the model surrogate (`rel_l2` 0.0003–0.0007).
+  At 264 rows, the plan used H16 and agreement fell to 56–63% (`rel_l2` 0.0028–0.0030).
 - Every `*_into` call takes caller-owned workspace (256 B aligned, disjoint from inputs/outputs), allocates nothing,
   never synchronizes, and is CUDA/HIP graph capturable.
 - `pqx_ext.encode`: `urtq_trellis_search`, `urtq_trellis_search_workspace_bytes`, `urtq_pack`, and `urtq_codeword_table`,
@@ -86,11 +90,20 @@ and one cubic polynomial without reading any codebook table.
 - `ngram_gather_cpu(fd, base_offset, row_bytes, uids, uid_base, out)`:
   coalesces consecutive ascending UIDs into contiguous runs and executes exact POSIX `pread` loops across a bounded
   C++17 worker pool with the GIL released.
-- `ngram_gather_start_cpu(fd, base_offset, row_bytes, uids, uid_base, num_rows, out)` / `ngram_gather_wait_cpu(handle)`:
-  asynchronous overlapped `pread` gather with upfront `[uid_base, uid_base + num_rows)` bounds validation.
+- `ngram_gather_start_cpu(fd, base_offset, row_bytes, uids, uid_base, num_rows, out, inline_runs=0)`
+  checks UIDs against `[uid_base, uid_base + num_rows)` before it starts asynchronous reads.
+  For at most `inline_runs` contiguous runs, the calling thread reads synchronously without starting or waking the pool.
+  Call `ngram_gather_wait_cpu(handle)` in both cases.
 - `ngram_dequant(packed, K, heads, aux, out, rotate=False)`:
   GPU kernel (`pqx_ring_dequant_kernel`) decoding circular K-bit trellis ring rows (`1 <= K <= 8`, `16 <= dim <= 256`,
   `dim % 16 == 0`) with optional shared-memory Walsh-Hadamard transform and per-head auxiliary scale/bias.
+
+Set `PQX_RING_IO_DEPTH` to an integer in `1..256` to select the number of storage I/O workers.
+The default is 64 threads. Version 0.4.0 used at most 8.
+The first pooled gather starts all workers. An invalid value or a low process thread limit can prevent startup.
+In that case, the gather raises an error and leaves no workers running.
+
+Run pooled gathers only after `fork()`. A child refuses pooled gathers if it inherits a pool because the worker threads stay in the parent.
 
 ## Install from source
 

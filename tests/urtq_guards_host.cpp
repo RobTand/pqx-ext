@@ -58,15 +58,207 @@ static void moe_rules()
     // g 20 has silu 20 without a clamp. The clamp acts above on the gate and on both sides of up
     const float g = 20.0f + 0x1p-6f, u = 1.0f + 0x1p-9f;
     expect(pqx_moe_slot_act(0, g, u, 0.0f, w) == g * u && pqx_moe_slot_act(1, g, u, 0.0f, w) == 15.0f && pqx_moe_slot_act(2, g, u, 0.0f, w) == 15.0f,
-           "modes 1 and 2 round gate, up and w act to BF16; mode 0 leaves w to the term");
+           "modes 1 and 2 round gate and up to BF16; mode 0 leaves w to the term");
+    // SiLU(20) = 20. Adjacent BF16 values here differ by 1/8.
+    const auto rounded = [](float weight, float want) {
+        return want != weight * 20.0f && pqx_moe_slot_act(0, 20.0f, 1.0f, 0.0f, weight) == 20.0f &&
+               pqx_moe_slot_act(1, 20.0f, 1.0f, 0.0f, weight) == want && pqx_moe_slot_act(2, 20.0f, 1.0f, 0.0f, weight) == want;
+    };
+    expect(rounded(1.0f + 0x1p-9f, 20.0f), "weighted activation 20.0390625 rounds down to BF16");
+    expect(rounded(1.0f + 0x1p-8f, 20.125f), "weighted activation 20.078125 rounds up to BF16");
+    expect(rounded(1.0f + 0x1p-6f, 20.25f), "weighted activation 20.3125 rounds down to even");
+    expect(rounded(1.0f - 0x1p-6f, 19.75f), "weighted activation 19.6875 rounds up to even");
     expect(pqx_moe_slot_act(1, -20.0f, 1.0f, 10.0f, 1.0f) == pqx_moe_slot_act(1, -20.0f, 1.0f, 0.0f, 1.0f) &&
            pqx_moe_slot_act(1, 20.0f, 1.0f, 10.0f, 1.0f) == pqx_moe_slot_act(1, 10.0f, 1.0f, 0.0f, 1.0f) &&
            pqx_moe_slot_act(1, 20.0f, -30.0f, 10.0f, 1.0f) == -pqx_moe_slot_act(1, 20.0f, 10.0f, 10.0f, 1.0f), "the gate clamp is one-sided");
 }
 
+// Independent byte counts in units of 256 B. Gate and up may extend past both y and the down operand.
+static bool moe_offsets(const UrtqMoeShape& s, int64_t m, int64_t cap, const UrtqMoeLayout& l)
+{
+    if (!m) return !l.pass && !l.total && !l.S;
+    const int64_t p = m < cap ? m : cap, slots = p * s.topk;
+    const int64_t ia = (s.I + 127) / 128, hp = (s.H + 127) / 128;
+    const int64_t sorted = (s.E + 64) / 64, ex = sorted + (slots + 63) / 64, act = ex + (slots + 31) / 32;
+    const int64_t y = act + 2 * slots * ia, down = y + (slots * s.H + 63) / 64;
+    const bool h16 = m > 8 && m * s.topk > (s.reference ? 3 * s.global_E : 4 * s.E);
+    const int64_t gu_end = y + hp * (s.shared_su_mode == 2 ? p : slots * (s.shared_su_mode ? 1 : s.R - 1));
+    const int64_t dn_end = down + slots * ia;
+    return l.pass == p && l.S == slots && l.h16 == h16 && l.off == 0 && l.sorted == sorted * 256 &&
+           l.ex == ex * 256 && l.act == act * 256 && l.y == y * 256 && l.a16 == down * 256 &&
+           l.total == 256 * (!h16 ? down : gu_end > dn_end ? gu_end : dn_end);
+}
+
+static bool moe_matrix(const UrtqMoeShape& s)
+{
+    UrtqMoeLayout l;
+    const char* why;
+    int64_t prev = 0;
+    for (int64_t m = 0; m <= 8193; ++m)
+    {
+        const int64_t bytes = urtq_moe_workspace_bytes(s, m, &why);
+        if (why || bytes < prev || urtq_moe_layout(s, m, 2048, l) || l.total != bytes || !moe_offsets(s, m, 2048, l)) return false;
+        if (m <= 2048 && (urtq_moe_choose_pass(s, m, bytes, l) || l.pass != m)) return false;
+        prev = bytes;
+    }
+    for (int64_t m : {1, 511, 512, 513, 1024, 1025, 2048, 2049, 4095, 4096, 4097, 8192, 8193})
+        for (int64_t cap : {512, 700, 1024, 2048, 4096})
+        {
+            if (urtq_moe_layout(s, m, cap, l) || !moe_offsets(s, m, cap, l)) return false;
+            const int64_t bytes = l.total, passes = 1 + (m - 1) / cap;
+            if (cap == 512 && !urtq_moe_choose_pass(s, m, bytes - 1, l)) return false;
+            if (urtq_moe_choose_pass(s, m, bytes, l) || l.total > bytes || !moe_offsets(s, m, l.pass, l) ||
+                l.pass * passes < m || (l.pass - 1) * passes >= m || l.pass * (passes - 1) >= m) return false;
+        }
+    const int64_t limit = kUrtqI32Max / s.topk;
+    return urtq_moe_workspace_bytes(s, limit, &why) > 0 && !why &&
+           urtq_moe_workspace_bytes(s, limit + 1, &why) == -1 && refuses(why, "topk") &&
+           urtq_moe_choose_pass(s, -1, 0, l) && urtq_moe_layout(s, 1, 0, l) && urtq_moe_layout(s, 1, 4097, l) &&
+           !urtq_moe_choose_pass(s, 8192, INT64_MAX, l) && l.pass == 4096;
+}
+
+constexpr UrtqMoeShape qwen{2048, 512, 8, 256, 256, 3, 0, false};
+
+static void moe_workspace()
+{
+    static_assert(kUrtqMoeMinPassRows == 512 && kUrtqMoePassRows == 2048 && kUrtqMoeMaxPassRows == 4096);
+    const UrtqMoeShape cases[] = {qwen, {7168, 2048, 6, 384, 384, 3, 0, false}, {7168, 2048, 6, 192, 384, 3, 0, true},
+        {2048, 1792, 4, 32, 32, 3, 0, false}, {256, 512, 4, 32, 32, 2, 0, false}, {192, 192, 4, 32, 32, 3, 0, false},
+        {16, 16, 4, 16, 16, 3, 0, false}, {16, 16, 1, 1024, 1024, 3, 0, false}, {16, 16, 1, 128, 1024, 3, 0, true}};
+    for (auto s : cases)
+    {
+        bool ok = true;
+        for (s.shared_su_mode = 0; s.shared_su_mode <= 2; ++s.shared_su_mode) ok &= moe_matrix(s);
+        std::printf("MoE H=%lld I=%lld topk=%lld E=%lld/%lld R=%lld reference=%d ", (long long)s.H, (long long)s.I,
+                    (long long)s.topk, (long long)s.E, (long long)s.global_E, (long long)s.R, s.reference);
+        expect(ok, "offsets, monotonicity, minimum buffer, balanced passes and upgrades");
+    }
+    UrtqMoeLayout l;
+    auto s = qwen;
+    s.topk = 0;
+    expect(urtq_moe_layout(s, 1, 512, l), "refuse zero topk before division");
+    s = {kUrtqI32Max - 255, 16, 32, 1024, INT64_MAX, 3, 0, true};
+    expect(!urtq_moe_layout(s, kUrtqI32Max / 32, 4096, l) && !l.h16 && l.total > kUrtqI32Max,
+           "wide operands and a large global count do not wrap");
+    s.reference = false;
+    expect(!urtq_moe_layout(s, kUrtqI32Max / 32, 4096, l) && l.h16 && l.total > l.a16, "H16 bytes at the largest pass and topk");
+    s.H = INT64_MAX;
+    expect(urtq_moe_layout(s, 1, 512, l), "refuse H before padding can overflow");
+}
+
+static void qkv_workspace()
+{
+    // Qwen4-35B-A3B, three distinct su. The CUDA A16 query at 4096 rows reproduces #25.
+    const UrtqShape s{2048, {8192, 512, 512}, {8, 8, 8}, 3, 3};
+    const int ids[] = {0, 1, 2};
+    UrtqLeaf leaf[3]{};
+    leaf[1].su_idx = 1;
+    leaf[2].su_idx = 2;
+    const struct { int target, m, a16, fp8, i8, four; } cases[] = {
+        {kUrtqTargetSm121a, 2048, 26763264, 31481856, 32071936, 13000704},
+        {kUrtqTargetSm121a, 4096, 93634560, 44089344, 45269248, 15384576},
+        {kUrtqTargetGfx1201, 2048, 142368768, 31481856, 32071936, 16343296},
+        {kUrtqTargetGfx1201, 4096, 169132032, 44089344, 45269248, 23249152}};
+    for (const auto& c : cases)
+    {
+        const bool hip = c.target == kUrtqTargetGfx1201;
+        const auto slots = urtq_slots_uniform(hip ? 32 : 48, 2, c.target);
+        const int four = hip ? kActInt4 : kActNvfp4;
+        const char* why;
+        const int64_t moe = urtq_moe_workspace_bytes(qwen, c.m, &why);
+        int64_t a16 = -1, low;
+        expect(!why && moe == 184747264 && !urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, c.m, -1, a16) && a16 == c.a16,
+               "#25: MoE reserves a full 2048-row pass independently of QKV");
+        const auto pool_ok = [&](int64_t linear) {
+            UrtqMoeLayout l;
+            return !urtq_moe_choose_pass(qwen, c.m, linear > moe ? linear : moe, l) && l.pass == 2048 && l.total == moe;
+        };
+        const UrtqLinearRun mixed[] = {{four, ids, 1}, {kActFp8, ids + 1, 1}, {kActInt8, ids + 2, 1}};
+        expect(pool_ok(a16) && !urtq_linear_workspace_bytes(s, slots, leaf, mixed, 3, c.m, -1, low) && low < a16 && pool_ok(low),
+               "#25: separate low-bit Q, K and V runs reduce linear bytes and keep the same MoE passes");
+        for (const auto& [mode, bytes] : {std::pair<int, int>{kActFp8, c.fp8}, {kActInt8, c.i8}, {four, c.four}})
+        {
+            const UrtqLinearRun r{mode, ids, 3};
+            // At M == K the CUDA A16 tile needs no decoded weights. A single FP8 or INT8 run holds all three weights.
+            const bool smaller = hip || c.m > s.K || mode == four;
+            std::printf("#25 target=%d M=%d %s ", c.target, c.m, kActNames[mode]);
+            expect(!urtq_linear_workspace_bytes(s, slots, leaf, &r, 1, c.m, -1, low) && low == bytes &&
+                   (low < a16) == smaller && pool_ok(low), "exact QKV bytes and 2048 rows per MoE pass");
+        }
+    }
+}
+
+static void activation_workspace()
+{
+    const UrtqShape s{192, {16, 144, 272}, {4, 4, 4}, 3, 2};
+    const int ids[] = {0, 1, 2};
+    UrtqLeaf leaf[3]{};
+    leaf[1].su_idx = 1;
+    UrtqActLayout l;
+    int64_t bytes;
+    for (bool hip : {false, true})
+    {
+        const auto slots = urtq_slots_uniform(hip ? 32 : 48, 2, hip ? kUrtqTargetGfx1201 : kUrtqTargetSm121a);
+        const int four = urtq_act_kernel_mode(3, hip);
+        expect(urtq_act_kernel_mode(1, hip) == kActFp8 && urtq_act_kernel_mode(2, hip) == kActInt8 &&
+               four == (hip ? kActInt4 : kActNvfp4) && urtq_act_is4(four) && urtq_act_is_int(four) == hip &&
+               urtq_act_bn(four, hip) == 128, "kernel slots 1 to 3 select FP8, INT8 and the target's 128-column 4-bit tile");
+        for (int mode : {int(kActFp8), int(kActInt8), four})
+        {
+            const UrtqLinearRun r{mode, ids, 3};
+            const bool nv = mode == kActNvfp4, integer = mode == kActInt8 || mode == kActInt4;
+            const int tiles = hip ? 8 : 6, grid = hip ? (integer ? 24 : 12) : mode == kActInt8 ? 36 : 18;
+            const int w = nv ? 36352 : mode == kActInt4 ? 69120 : 134912;
+            const int sa = w + tiles * (mode == four ? 16384 : 32768), sw = sa + (nv || integer ? 6144 : 0);
+            const int exp = sw + (nv ? 12288 : 0), flag = exp + (integer ? 3072 : 0);
+            expect(!urtq_act_layout(s, leaf, r, slots.target, 257, l) && l.ld == 256 && l.tiles_n == tiles && l.grid == grid &&
+                   l.tile[0] == 0 && l.tile[1] == (hip ? 2 : 1) && l.tile[2] == (hip ? 4 : 3) && l.num_a == (nv ? 1 : 2) &&
+                   !l.su[0] && l.su[1] == !nv && !l.su[2] && l.a == 3328 && l.w == w && l.sa == sa && l.sw == sw &&
+                   l.sa_exp == exp && l.wide_flag == flag && l.total == flag + (integer ? 256 : 0),
+                   "257 rows: exact padded operand, tile, group scale, exponent and flag offsets");
+            const char* why;
+            int64_t prev = 0, floor = 0;
+            bool ok = true;
+            for (int m = 0; m <= 8193; ++m)
+            {
+                if (m <= 256) floor = urtq_workspace_bytes(s, m, slots, &why);
+                if (why || urtq_act_layout(s, leaf, r, slots.target, m, l) ||
+                    urtq_linear_workspace_bytes(s, slots, leaf, &r, 1, m, -1, bytes) || bytes < prev ||
+                    bytes != (m <= 256 || floor > l.total ? floor : l.total) || bytes % 256) { ok = false; break; }
+                prev = bytes;
+            }
+            expect(ok, "monotone activation workspace with the whole A16 floor through 256 rows");
+        }
+        const UrtqLinearRun other{hip ? kActNvfp4 : kActInt4, ids, 3};
+        expect(urtq_act_layout(s, leaf, other, slots.target, 257, l), "refuse the other target's 4-bit kernel");
+        const UrtqShape sub = shape(192, 144, 4);
+        const UrtqLinearRun mixed[] = {{kActA16, ids + 1, 1, &sub, &slots}, {kActFp8, ids, 1}, {kActInt8, ids + 2, 1}};
+        const char* why;
+        const int64_t a16 = urtq_workspace_bytes(sub, 4096, slots, &why, 6);
+        expect(!why && !urtq_linear_workspace_bytes(s, slots, leaf, mixed, 3, 4096, -1, bytes) && bytes == a16,
+               "mixed plan reuses the largest run's bytes, including the A16 span");
+    }
+    const auto slots = urtq_slots_uniform(48, 2);
+    const UrtqLinearRun r{kActFp8, ids, 1};
+    const auto wide = shape(16, 32768, 4);
+    expect(urtq_act_layout(s, leaf, r, slots.target, -1, l) && urtq_act_layout(s, leaf, r, slots.target, INT64_MAX, l) &&
+           !urtq_act_layout(wide, leaf, r, slots.target, 8388480, l) &&
+           refuses(urtq_act_layout(wide, leaf, r, slots.target, 8388481, l), "grid"), "low-bit row and grid limits");
+    expect(!urtq_linear_workspace_bytes(wide, slots, leaf, nullptr, 0, 9, 1, bytes) && !bytes &&
+           refuses(urtq_linear_workspace_bytes(wide, slots, leaf, nullptr, 0, 9, 1, bytes, true), "not supported on a grouped plan") &&
+           refuses(urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, 9, 1, bytes, true), "not supported on a grouped plan") &&
+           urtq_linear_workspace_bytes(wide, slots, leaf, nullptr, 0, 9, kUrtqI32Max + 1, bytes) &&
+           refuses(urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, 9, 1, bytes), "single-leaf plan") &&
+           urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, -1, -1, bytes) &&
+           urtq_linear_workspace_bytes(s, slots, leaf, nullptr, 0, 9, -2, bytes), "selected columns use registers and require one leaf and int32 width");
+}
+
 int main()
 {
     moe_rules();
+    moe_workspace();
+    qkv_workspace();
+    activation_workspace();
     UrtqLayout l;
     const char* why;
     const UrtqSlots s48 = urtq_slots_uniform(48, 2);   // 48 SMs, two blocks per SM
@@ -186,20 +378,16 @@ int main()
             }
         }
     expect(mono, "workspace_bytes is monotone and bounds every layout up to its rows");
-    // Stage B: split_cols preserves whole-plan tile split-K factor on A16 sub-plans while sizing partials to sub-plan width
     {
-        const UrtqShape whole_s = shape(4096, 64, 8, 2, 2);
-        const UrtqShape sub_s = shape(4096, 64, 8, 1, 1);
-        const int64_t whole_tc = urtq_tile_cols(whole_s);
+        const auto whole = shape(4096, 64, 8, 2, 2), sub = shape(4096, 64, 8);
+        const int64_t cols = urtq_tile_cols(whole), need = urtq_workspace_bytes(sub, 512, s48, &why, cols);
+        int64_t bytes;
         UrtqLayout lw, ls;
-        const bool ok_sc =
-            urtq_layout(whole_s, 400, s48, lw) == nullptr &&
-            urtq_layout(sub_s, 400, s48, ls, whole_tc) == nullptr &&
-            lw.route == kUrtqRouteTile && ls.route == kUrtqRouteTile &&
-            ls.ksplit == lw.ksplit && ls.ksplit > 1 &&
-            (ls.total - ls.partials) == urtq_align(static_cast<int64_t>(ls.ksplit) * 400 * 64 * 4) &&
-            urtq_workspace_bytes(sub_s, 512, s48, &why, whole_tc) >= ls.total && why == nullptr;
-        expect(ok_sc, "Stage B: split_cols keeps whole-plan ksplit and exact sub-plan partials size");
+        expect(!why && !urtq_layout(whole, 400, s48, lw) && !urtq_layout(sub, 400, s48, ls, cols) &&
+               lw.route == kUrtqRouteTile && ls.route == kUrtqRouteTile && ls.ksplit == lw.ksplit && ls.ksplit == 12 &&
+               ls.total - ls.partials == 12 * 400 * 64 * 4 && need >= ls.total && !urtq_layout(sub, 400, s48, l) && l.ksplit == 24 &&
+               !urtq_linear_workspace_bytes(sub, s48, nullptr, nullptr, 0, 512, -1, bytes, false, cols) && bytes == need &&
+               bytes == 512 * (4 + 4224 * 2 + 12 * 64 * 4), "A16 span uses the whole plan's split count and its own width for partials");
     }
     // R1 P0-1: the dequant-once workspace must bound every contiguous su_idx span even when n_total crosses kUrtqDenseWCapBytes
     {

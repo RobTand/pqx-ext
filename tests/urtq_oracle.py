@@ -2,6 +2,8 @@
 Usage: python -I tests/urtq_oracle.py --reference URTQ_REFERENCE_PY --fixtures FIXTURE_DIR --out RESULT.json [--only V1,V2]
 The reference is the NumPy encoder-contract module (unpack, values, pack, decode, encode_ring); the fixture directory holds
 one K<rate>/ directory per rate (model.safetensors, expected.npz). Exit 0 when every selected test passes."""
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -11,16 +13,25 @@ import struct
 import sys
 import time
 import traceback
+from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-import torch
 
-import pqx_ext
+try:
+    import torch
+except ModuleNotFoundError:
+    torch = None
+
+try:
+    import pqx_ext
+except ModuleNotFoundError:
+    pqx_ext = None
 
 RATES = (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 8)
 BOOK_SHA = "d0d291f668ab6bcbb2cabbccd99f262229078c37f5248d646d843372b3b6d01a"
-DEV = torch.device("cuda", 0)
+DEV = torch.device("cuda", 0) if torch is not None else None
 TESTS = {}
 
 
@@ -57,8 +68,10 @@ def slot_map():
 
 def ref_tiles(ref, trellis: np.ndarray, k2: int) -> np.ndarray:
     """C of every tile of an I16 [Kt, Nt, 8 k2] trellis as [Nt, 16 Kt, 16] FP16 (decode_tiles_into of every id)."""
-    win = ref.unpack(np.ascontiguousarray(trellis), k2 / 2)            # [Kt, Nt, 256]
-    c = ref.values(win)                                               # [Kt, Nt, 256] f2
+    if ref is None:
+        c = urtq_values(unpack_any(trellis, k2))
+    else:
+        c = ref.values(ref.unpack(np.ascontiguousarray(trellis), k2 / 2))
     kt, nt = trellis.shape[:2]
     t = c[:, :, slot_map()]                                           # [Kt, Nt, 16, 16]
     return np.ascontiguousarray(t.transpose(1, 0, 2, 3).reshape(nt, 16 * kt, 16))
@@ -68,7 +81,9 @@ def plan_of(trellis, su, sv, k2):
     return pqx_ext.Urtq1LinearPlan([trellis], [su], [sv], [k2])
 
 
-def rand_leaf(rng, K, N, k2, sdt=torch.float16):
+def rand_leaf(rng, K, N, k2, sdt=None):
+    if sdt is None:
+        sdt = torch.float16
     tr = torch.from_numpy(rng.integers(-32768, 32768, (K // 16, N // 16, 8 * k2), dtype=np.int16)).to(DEV)
     su = torch.from_numpy(rng.uniform(0.5, 2.0, K).astype(np.float32)).to(DEV, sdt)
     sv = torch.from_numpy(rng.uniform(0.5, 2.0, N).astype(np.float32)).to(DEV, sdt)
@@ -107,8 +122,10 @@ def launches(fn, kernel: str) -> int:
 
 
 # ---------------------------------------------------------------- V0: IEEE FP32 (no flush to zero) on every route (R1 P0-1)
-def ftz_leaf(K, N, su0, sv0, sdt=torch.bfloat16):
+def ftz_leaf(K, N, su0, sv0, sdt=None):
     """R1's leaf: k2 = 4, first U32 of tile (0, 0) = 0x40000000 (slot 0 holds s = 1), all other words 0; su[0], sv[0]."""
+    if sdt is None:
+        sdt = torch.bfloat16
     tr = torch.zeros(K // 16, N // 16, 32, dtype=torch.int16)
     tr[0, 0, 1] = 0x4000
     su = torch.ones(K)
@@ -252,6 +269,22 @@ def v8s(ref, fixtures):
 
 
 # ---------------------------------------------------------------- V1: the codeword, every state
+def urtq_codebook() -> np.ndarray:
+    """Compute the 1,021 FP16 entries with exact FP64 intermediates."""
+    g, b = np.array([0x16EE, 0xC131], dtype="<u2").view("<f2").astype(np.float64)
+    t = ((1024 + np.arange(1021, dtype=np.float64)) * g + b).astype("<f2").astype(np.float64)
+    return (t * (1 + t * t).astype("<f2")).astype("<f2")
+
+
+def urtq_indices(states):
+    h = (np.asarray(states, dtype=np.uint64) * 0x83DCD12D) & 0xFFFFFFFF
+    return sum((h >> s) & 255 for s in (0, 8, 16, 24)).astype(np.int64)
+
+
+def urtq_values(states: np.ndarray) -> np.ndarray:
+    return urtq_codebook()[urtq_indices(states)]
+
+
 @test("V1")
 def v1(ref, fixtures):
     out = torch.empty(65536, dtype=torch.float16, device=DEV)
@@ -259,13 +292,9 @@ def v1(ref, fixtures):
     torch.cuda.synchronize()
     dev = bits16(out)
     want = ref.values(np.arange(65536)).view(np.uint16)
-    # the 1,021-entry book by z: t = RN16((1024 + z) * g + b), C = RN16(t * RN16(1 + t * t)), exact FP64 intermediates
-    g, b = np.array([0x16EE, 0xC131], dtype="<u2").view("<f2").astype(np.float64)
-    t = ((1024 + np.arange(1021, dtype=np.float64)) * g + b).astype("<f2").astype(np.float64)
-    book = (t * (1 + t * t).astype("<f2")).astype("<f2")
+    book = urtq_codebook()
     sha = hashlib.sha256(book.tobytes()).hexdigest()
-    h = (np.arange(65536, dtype=np.uint64) * 0x83DCD12D) & 0xFFFFFFFF
-    z = sum((h >> s) & 255 for s in (0, 8, 16, 24)).astype(np.int64)
+    z = urtq_indices(np.arange(65536))
     via_z = book.view(np.uint16)[z]
     res = {"states": 65536, "mismatch_vs_reference": int((dev != want).sum()), "mismatch_vs_book": int((dev != via_z).sum()),
            "book_sha256": sha, "book_sha_ok": sha == BOOK_SHA, "reachable_z": int(len(np.unique(z)))}
@@ -420,7 +449,7 @@ def v11(ref, fixtures):
 
 # ---------------------------------------------------------------- shared FP64 oracle of the dense routes
 U = 2.0 ** -24
-TDT = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32}
+TDT = {"f16": torch.float16, "bf16": torch.bfloat16, "f32": torch.float32} if torch is not None else {}
 
 
 def ulp(y: np.ndarray, fmt: str) -> np.ndarray:
@@ -430,9 +459,13 @@ def ulp(y: np.ndarray, fmt: str) -> np.ndarray:
     return np.exp2(np.maximum(e, emin) - p)
 
 
-def c_matrix(ref, tr: torch.Tensor, k2: int) -> np.ndarray:
-    t = ref_tiles(ref, tr.cpu().numpy(), k2).astype(np.float64)       # [Nt, K, 16]
+def urtq_matrix(ref, tr: np.ndarray, k2: int) -> np.ndarray:
+    t = ref_tiles(ref, tr, k2).astype(np.float64)                     # [Nt, K, 16]
     return np.ascontiguousarray(t.transpose(1, 0, 2).reshape(t.shape[1], -1))
+
+
+def c_matrix(ref, tr: torch.Tensor, k2: int) -> np.ndarray:
+    return urtq_matrix(ref, tr.cpu().numpy(), k2)
 
 
 def f64(t: torch.Tensor) -> np.ndarray:
@@ -442,7 +475,9 @@ def f64(t: torch.Tensor) -> np.ndarray:
 class Linear:
     """Leaves of one plan with their FP64 operands; reference(x) gives (y64, S, sv, A) for the bound checks. sdt is one
     scale dtype or one per leaf; share_su lists the leaf whose su bits a leaf repeats (in its own dtype)."""
-    def __init__(self, ref, rng, K, ns, k2s, sdt=torch.float16, share_su=False, su_scale=1.0, sv_scale=1.0):
+    def __init__(self, ref, rng, K, ns, k2s, sdt=None, share_su=False, su_scale=1.0, sv_scale=1.0):
+        if sdt is None:
+            sdt = torch.float16
         self.leaves, self.C, self.k2s = [], [], k2s
         share = share_su if isinstance(share_su, list) else [0 if share_su else i for i in range(len(ns))]
         sdts = sdt if isinstance(sdt, list) else [sdt] * len(ns)
@@ -473,16 +508,31 @@ class Linear:
         return np.concatenate(ys, 1), np.concatenate(Ss, 1), np.concatenate(sv_all), np.concatenate(As, 1)
 
     def run(self, x, odt, bias=None):
-        out = torch.empty(x.shape[0], self.N, dtype=TDT[odt], device=DEV)
-        work = torch.empty(max(self.plan.workspace_bytes(x.shape[0], -1), 1), dtype=torch.uint8, device=DEV)
-        self.plan.run_into(x, out, work, bias)
-        torch.cuda.synchronize()
-        return out
+        return run_linear(self.plan, x, self.N, odt, bias)
 
 
-# H16: the FP32 accumulation of one 16-deep MMA / WMMA step errs by at most C_H16 U times the sum of its absolute terms
-# (the partial sum and 16 exact products); V4k measures the constant of each backend and fails above C_H16.
-C_H16 = 4.0
+def run_linear(plan, x, N, odt, bias=None):
+    out = torch.empty(x.shape[0], N, dtype=TDT[odt], device=DEV)
+    work = torch.empty(max(plan.workspace_bytes(x.shape[0], -1), 1), dtype=torch.uint8, device=DEV)
+    plan.run_into(x, out, work, bias)
+    torch.cuda.synchronize()
+    return out
+
+
+# For one 16-deep step, S = sum |products| and T = |incoming partial sum| + S >= 2^E.
+# E is the largest alignment exponent in a fused addition. Both truncations go toward zero.
+# The largest term is exact. Alignment loses < (g - 1) D from zero or < g D with an incoming sum.
+# At result exponent E, truncation to 24 significant bits loses at most (2^(p - 23) - 1) D.
+# For a larger result exponent, T grows at least as fast as the final grid spacing.
+# sm_86 (Ampere) uses two sequential fused additions of g = 8 products, p = 24 fraction bits.
+# D = U * 2^E. Final loss <= D at E. From zero (K = 16), ((7 + 1) + (8 + 1)) U*S = 17 U*S.
+# With an incoming sum, ((8 + 1) + (8 + 1)) U*T = 18 U*T.
+# sm_121a (Blackwell) uses one fused addition of g = 16 products, p = 25 fraction bits.
+# D = (U / 2) * 2^E. From zero, (15 + 3) U*S / 2 = 9 U*S. With an incoming sum, (16 + 3) U*T / 2 = 9.5 U*T.
+# For gfx* targets, 18 is an empirical upper envelope until we model RDNA accumulator precision.
+C_H16 = 18.0
+H16_EXACT_MODEL = {"sm_80": (8, 24), "sm_86": (8, 24), "sm_89": (8, 24),
+                   "sm_90": (16, 25), "sm_100": (16, 25), "sm_120": (16, 25), "sm_121a": (16, 25)}
 
 
 def gamma(d: int) -> float:
@@ -623,35 +673,237 @@ def v4(ref, fixtures):
 
 
 # ---------------------------------------------------------------- V4k: the H16 accumulator constant of this backend (R1 P2-1)
+def v4k_step_ratios(y: np.ndarray, q: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """Measure raw error. Unit sv and exact power-of-two shifts add no rounding error."""
+    assert q.shape[1] % 16 == 0 and q.shape[1] == w.shape[0]
+    if not np.isfinite(y).all():
+        return np.full_like(y, np.inf, dtype=np.float64)
+    y64 = q @ w
+    steps = np.zeros_like(y64)
+    part = np.zeros_like(y64)
+    for k0 in range(0, q.shape[1], 16):
+        a, b = q[:, k0:k0 + 16], w[k0:k0 + 16]
+        blk = np.abs(a) @ np.abs(b)
+        steps += np.abs(part) + blk
+        part = part + a @ b
+    r = np.where(y == y64, 0.0, np.inf)
+    return np.divide(np.abs(y - y64), U * steps, out=r, where=steps > 0)
+
+
+def v4k_step_constant(y: np.ndarray, q: np.ndarray, w: np.ndarray) -> float:
+    return float(v4k_step_ratios(y, q, w).max(initial=0.0))
+
+
+def h16_exact_step(a, w, acc=Fraction(0), g=8, p=24) -> Fraction:
+    """Model one 16-deep step. Use the sum of operand exponents before product normalization."""
+    assert len(a) == 16 and len(w) == 16 and 16 % g == 0
+    def rational(x):
+        return Fraction(x.item() if isinstance(x, np.generic) else x)
+
+    def lg(x):
+        e = abs(x.numerator).bit_length() - x.denominator.bit_length()
+        return e - (abs(x) < Fraction(2) ** e)
+
+    acc = rational(acc)
+    for i in range(0, 16, g):
+        pairs = zip(map(rational, a[i:i + g]), map(rational, w[i:i + g]))
+        terms = [(x * y, lg(x) + lg(y)) for x, y in pairs if x and y]
+        if acc:
+            terms.append((acc, lg(acc)))
+        if not terms:
+            continue
+        grid = Fraction(2) ** (max(e for _, e in terms) - p)
+        acc = grid * sum(int(v / grid) for v, _ in terms)
+        if acc:
+            grid = Fraction(2) ** (lg(acc) - 23)
+            acc = grid * int(acc / grid)
+    return acc
+
+
+@lru_cache(None)
+def same_sign_words(k2: int, ref=None) -> np.ndarray:
+    """Find each repeated word that gives positive codewords at every window phase."""
+    words = np.arange(65536, dtype=np.uint32)
+    pairs = (words << 16) | words
+    phases = np.unique((-np.arange(1, 257) * k2 // 2) % 16).astype(np.uint32)
+    book = urtq_values(words) if ref is None else ref.values(words)
+    states = (pairs[:, None] >> phases) & 0xFFFF
+    good = words[(book[states] > 0).all(axis=1)].astype(np.uint16).view(np.int16)
+    assert good.size
+    return good
+
+
+def v4k_operands(rng, M, w, regime):
+    K, N = w.shape
+    rows = np.arange(M)
+    if regime == "positive":
+        a = np.maximum(np.abs(rng.standard_normal((M, K))), 1e-5)
+    elif regime == "wide_exp":
+        d = rng.integers(1, 11, (M, K))
+        d[:, :10] = np.arange(1, 11)
+        sgn = np.where(rng.standard_normal((M, K)) >= 0, 1.0, -1.0)
+        a = sgn * np.exp2(-d) * rng.uniform(0.75, 1.0, (M, K))
+        a[rows, rng.integers(0, K, M)] = 1.0
+    elif regime == "adversarial_trunc":
+        target = w[:, rows % N].T
+        d, anchor = 10 + rows % 16, (rows // 16) % 16
+        a = np.sign(target) * np.exp2(13 - d[:, None]) * rng.uniform(1.0, 2.0, (M, K))
+        a[(rows // 256) % 2 == 1] *= -1
+        a[rows, anchor] = np.sign(target[rows, anchor]) * 8192.0
+        ii = rows[rows >= M // 2]
+        order = np.argsort(-np.abs(target[ii]), axis=1, kind="stable")
+        j, h = order[:, 0], order[:, 1]
+        a[ii, h] = 8192.0
+        a[ii, j] = -8192.0 * target[ii, h] / target[ii, j]
+    else:
+        raise ValueError(regime)
+    if regime != "adversarial_trunc":
+        a *= (rng.uniform(8192, 16376, M) / np.abs(a).max(axis=1))[:, None]
+    a = a.astype(np.float16)
+    peak = np.abs(a.astype(np.float32)).max(axis=1)
+    assert np.all((peak >= 8192.0) & (peak < 16384.0)) and np.all(a[:, 0] != 0)
+    if regime == "positive":
+        assert np.all(a > 0) and np.all(w > 0)
+    return a
+
+
+def v4k_make_inputs(rng, M: int, K: int, N: int, k2: int, regime: str, ref=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    shape = (K // 16, N // 16, 8 * k2)
+    if regime == "positive":
+        words = rng.choice(same_sign_words(k2, ref), (*shape[:2], 1))
+        tr = np.broadcast_to(words, shape).copy()
+    else:
+        tr = rng.integers(-32768, 32768, shape, dtype=np.int16)
+    w = urtq_matrix(ref, tr, k2)
+    return tr, v4k_operands(rng, M, w, regime), w
+
+
+def v4k_leaf(tr):
+    return (torch.from_numpy(tr).to(DEV), torch.ones(16 * tr.shape[0], dtype=torch.float16, device=DEV),
+            torch.ones(16 * tr.shape[1], dtype=torch.float16, device=DEV))
+
+
+def v4k_linear(leaf, a, k2):
+    plan = plan_of(*leaf, k2)
+    return f64(run_linear(plan, torch.from_numpy(a).to(DEV), leaf[2].numel(), "f32"))
+
+
+def v4k_moe(ref, x, k2, leaves, act, limit):
+    M, H = x.shape
+    I, roles = leaves[0][2].numel(), len(leaves)
+    case = MoeCase(ref, None, E=1, Eg=1, H=H, I=I, topk=1, act=act, limit=limit, codecs=[1] * roles,
+                   rots=[0] * roles, k2s=[k2] * roles, g2l=np.zeros(1, np.int64), leaves=leaves)
+    ids = torch.zeros(M, 1, dtype=torch.int32, device=DEV)
+    _, work = case.run(torch.from_numpy(x).to(DEV), ids, torch.ones(M, 1, dtype=torch.float32, device=DEV))
+    a_off, y_off = moe_layout(1, M, case.Ia)
+    return moe_workspace_f32(work, a_off, M, case.Ia)[:, :I], work, y_off
+
+
+def v4k_up(ref, k2, tr, a, w, up):
+    """Clamp the gate to 2^24. SiLU leaves it unchanged, so the activation shifts the up exponent by 24."""
+    K, N = w.shape
+    limit = 2.0 ** 24
+    x = np.where((a[:, 0] < 0)[:, None], -a, a)
+    gate = np.full_like(tr, same_sign_words(k2, ref)[0])
+    gate_min = urtq_matrix(ref, gate, k2)[0].min()
+    assert float(x[:, 0].min()) * gate_min * 2.0 ** 64 >= 2.0 ** 32 > limit
+    q = x.astype(np.float64)
+    assert np.abs(q @ w).max() < 0.5 * limit
+    # Different scale dtypes force separate gate and up row exponents.
+    su = torch.zeros(K, dtype=torch.bfloat16, device=DEV)
+    su[0] = 1.0
+    sv = torch.full((N,), 2.0 ** 64, dtype=torch.bfloat16, device=DEV)
+    down = v4k_leaf(np.zeros((N // 16, K // 16, 8 * k2), np.int16))
+    act, _, _ = v4k_moe(ref, x, k2, [(torch.from_numpy(gate).to(DEV), su, sv), up, down], "silu", limit)
+    return (act * np.float32(2.0 ** -24)).astype(np.float64), q
+
+
+def v4k_down(ref, rng, M, K, k2):
+    gate, x, _ = v4k_make_inputs(rng, M, 64, K, k2, "positive", ref)
+    down, _, w = v4k_make_inputs(rng, M, K, 64, k2, "positive", ref)
+    act, work, y_off = v4k_moe(ref, x, k2, [v4k_leaf(gate), v4k_leaf(down)], "relu2_no_mul", 0.0)
+    assert np.all(act > 0) and np.all(w > 0)
+    e, q = moe_rowexp(act)
+    y = moe_workspace_f32(work, y_off, M, 64).astype(np.float64) * np.exp2(-e.astype(np.float64))[:, None]
+    return y, q, w
+
+
+def v4k_exact_check(route, y, q, w, model, worst_only):
+    g, p = model
+    if worst_only:
+        r = v4k_step_ratios(y, q, w)
+        indices = [np.unravel_index(r.argmax(), r.shape)]
+    else:
+        indices = np.ndindex(y.shape)
+    result = {"route": route, "M": len(q), "elements": 0, "mismatches": 0}
+    for i, j in indices:
+        expected = h16_exact_step(q[i], w[:, j], g=g, p=p)
+        want = np.float32(float(expected)).view(np.uint32)
+        got = np.float32(y[i, j]).view(np.uint32)
+        match = got == want if expected else y[i, j] == 0.0
+        result["elements"] += 1
+        if worst_only or (not match and not result["mismatches"]):
+            result.update(row=int(i), col=int(j), expected=f"0x{want:08x}", actual=f"0x{got:08x}")
+        result["mismatches"] += int(not match)
+    return result
+
+
 @test("V4k")
 def v4k(ref, fixtures):
-    """Inputs whose FP16 operands and products are exact (x on a 2^-6 grid below 2^4, su = 1, one row exponent), so the
-    only error is the MMA accumulation; constant = max |y - y64| / (U sum over the K / 16 steps of the absolute terms)."""
+    """Measure H16 accumulation on exact FP16 operands. Check the modeled K = 16 outputs bit for bit."""
+    target = pqx_ext.urtq1_target(0)
+    is_hip = bool(getattr(torch.version, "hip", None))
+    model = None if is_hip else H16_EXACT_MODEL.get(target)
+    rows, checks = [], []
+
+    def score(route, regime, k2, y, q, w):
+        M, K = q.shape
+        c = v4k_step_constant(y, q, w)
+        rows.append({"route": route, "K": K, "M": M, "N": w.shape[1], "k2": k2, "signs": regime,
+                     "constant": c, "pass": c <= C_H16})
+        if model and K == 16 and regime in ("witness", "adversarial_trunc"):
+            checks.append(v4k_exact_check(route, y, q, w, model, worst_only=regime != "witness"))
+
     rng = np.random.default_rng(44)
-    worst, rows = 0.0, []
     for K, k2, M, sign in ((4096, 6, 16, 1), (8192, 12, 64, 1), (4096, 9, 32, -1), (16384, 4, 16, 1)):
-        tr, _, sv = rand_leaf(rng, K, 256, k2)
-        su = torch.ones(K, dtype=torch.float16, device=DEV)
-        sv = torch.ones(256, dtype=torch.float16, device=DEV)
-        lin = Linear.__new__(Linear)
-        lin.leaves, lin.C, lin.k2s, lin.K, lin.N = [(tr, su, sv)], [c_matrix(ref, tr, k2)], [k2], K, 256
-        lin.plan = pqx_ext.Urtq1LinearPlan([tr], [su], [sv], [k2])
+        tr, su, sv = rand_leaf(rng, K, 256, k2)
         xs = rng.integers(1, 960, (M, K)) / 64.0 * (sign if sign > 0 else rng.choice([-1, 1], (M, K)))
-        xs[:, 0] = 15.0                                                  # A = 15 in every row: e = 3 - 13, operands exact
-        x = torch.from_numpy(xs.astype(np.float32)).to(DEV, torch.float16)
-        y = f64(lin.run(x, "f32"))
-        q = f64(x)
-        y64 = q @ lin.C[0]
-        steps = np.zeros_like(y64)                                       # sum over steps of (|partial| + sum |products|)
-        part = np.zeros_like(y64)
-        for k0 in range(0, K, 16):
-            blk = np.abs(q[:, k0:k0 + 16]) @ np.abs(lin.C[0][k0:k0 + 16])
-            part = part + q[:, k0:k0 + 16] @ lin.C[0][k0:k0 + 16]
-            steps += np.abs(part) + blk
-        c = float(((np.abs(y - y64) - ulp(y64, "f32") / 2).clip(0) / (U * steps)).max()) if np.isfinite(y).all() else np.inf
-        worst = max(worst, c)
-        rows.append({"K": K, "M": M, "signs": "mixed" if sign < 0 else "positive", "constant": round(c, 4)})
-    return {"cases": rows, "constant_max": worst, "C_H16": C_H16, "pass": worst <= C_H16}
+        xs[:, 0] = 15.0  # The row shift by 10 is exact in both directions.
+        y = v4k_linear((tr, su.fill_(1), sv.fill_(1)), xs.astype(np.float16), k2)
+        score("linear", "mixed" if sign < 0 else "pos_x_mixed_w", k2, y, xs, c_matrix(ref, tr, k2))
+
+    M, k2 = 512, 6
+    for K, N in ((16, 256), (128, 64)):
+        for regime in ("wide_exp", "adversarial_trunc", "positive"):
+            tr, a, w = v4k_make_inputs(rng, M, K, N, k2, regime, ref)
+            leaf = v4k_leaf(tr)
+            score("linear", regime, k2, v4k_linear(leaf, a, k2), a.astype(np.float64), w)
+            y, q = v4k_up(ref, k2, tr, a, w, leaf)
+            score("urtq_moe_gu_mma", regime, k2, y, q, w)
+        score("urtq_moe_down_mma", "positive", k2, *v4k_down(ref, rng, M, K, k2))
+
+    # All 16 rows share one positive tile. Keep four rows of each anchor pattern.
+    rng = np.random.default_rng(101)
+    tr, a, w = v4k_make_inputs(rng, 16, 16, 16, k2, "positive", ref)
+    a[:4] = v4k_operands(rng, 4, w, "wide_exp")
+    anchors = v4k_operands(rng, 512, w, "adversarial_trunc")
+    a[4:8] = anchors[:4]
+    # Pick rows whose first anchor coincides with the largest weight of their target column.
+    cols = np.arange(4)
+    a[8:12] = anchors[256 + 16 * w[:, cols].argmax(axis=0) + cols]
+    score("linear", "witness", k2, v4k_linear(v4k_leaf(tr), a, k2), a.astype(np.float64), w)
+
+    if model:
+        elements = sum(c["elements"] for c in checks)
+        mismatches = sum(c["mismatches"] for c in checks)
+        exact = {"status": "checked", "target": target, "model": list(model), "elements": elements,
+                 "mismatches": mismatches, "witness_checks": checks, "pass": elements == 258 and mismatches == 0}
+    else:
+        print(f"V4k skipped exact bit comparison for unmodeled target {target}. The C_H16 bound check ran.", flush=True)
+        exact = {"status": "skipped_unmodeled_target", "target": target, "is_hip": is_hip,
+                 "reason": "no exact accumulator model for target; C_H16 bound still enforced", "pass": True}
+    return {"constant_max": max(row["constant"] for row in rows), "C_H16": C_H16, "exact_bit_check": exact,
+            "cases": rows, "pass": all(row["pass"] for row in rows) and exact["pass"]}
 
 
 # ---------------------------------------------------------------- V5: the route boundary M = 8 (F32) vs M = 9 (H16)
@@ -983,6 +1235,17 @@ def block_sum(v: np.ndarray) -> np.ndarray:
     return np.repeat(v.reshape(n, K // 128, 128).sum(-1), 128, axis=-1)
 
 
+def moe_rowexp(q):
+    """Return the row exponents and FP16 operands of urtq_moe_rowexp."""
+    peak = np.abs(q).max(axis=1)
+    # frexp gives floor(log2(peak)) + 1 exactly, including just below a power of two.
+    e = np.where(np.isfinite(peak) & (peak > 0), np.frexp(peak)[1] - 14, 0)
+    e1 = np.minimum(-e, 127)
+    s1 = np.exp2(e1).astype(np.float32)[:, None]
+    s2 = np.exp2(-e - e1).astype(np.float32)[:, None]
+    return e, ((q * s1) * s2).astype(np.float16).astype(np.float64)
+
+
 class MoeRole:
     """One (expert, role) entry: the device operands, and the FP64 value and bound of its output on given inputs."""
     def __init__(self, ref, codec, rot, K, N, tr, su, sv, k2):
@@ -1010,13 +1273,7 @@ class MoeRole:
             nkb = -(-self.Kp // 128)
             err_rel = gamma(16 * 8 * -(-nkb // 8) + 8)
         else:
-            A = np.abs(q).max(axis=1)
-            ok = np.isfinite(A) & (A > 0)
-            e = np.where(ok, np.floor(np.log2(np.where(ok, A, 1.0))) - 13, 0).astype(np.int64)
-            e1 = np.minimum(-e, 127)
-            s1 = np.exp2(e1).astype(np.float32)[:, None]
-            s2 = np.exp2(-e - e1).astype(np.float32)[:, None]
-            a = ((q * s1) * s2).astype(np.float16).astype(np.float64)   # the FP16 operand, as the kernel rounds it
+            e, a = moe_rowexp(q)
             if not self.codec:
                 W = W.astype(np.float16).astype(np.float64)            # RN16 of the legacy weight
             scale = np.exp2(e.astype(np.float64))[:, None]
@@ -1092,9 +1349,15 @@ def moe_layout(E, S, Ia):
     return act, act + al(S * Ia * 4)
 
 
+def moe_workspace_f32(work, offset, rows, cols):
+    return work[offset:offset + rows * cols * 4].view(torch.float32).view(rows, cols).cpu().numpy()
+
+
 class MoeCase:
     """A routed layer: E local experts of R roles (gate[, up], down), a g2l map over Eg global ids, and the plan."""
-    def __init__(self, ref, rng, E, Eg, H, I, topk, act, limit, codecs, rots, k2s, sdt=torch.float16, g2l=None, leaves=None):
+    def __init__(self, ref, rng, E, Eg, H, I, topk, act, limit, codecs, rots, k2s, sdt=None, g2l=None, leaves=None):
+        if sdt is None:
+            sdt = torch.float16
         self.R = 2 if act == "relu2_no_mul" else 3
         self.H, self.I, self.topk, self.act, self.limit, self.E, self.Eg = H, I, topk, act, limit, E, Eg
         self.Ia = -(-I // 128) * 128
@@ -1131,8 +1394,8 @@ class MoeCase:
         mode = "F32" if M <= 8 or S <= 4 * self.E else "H16"                # Urtq1MoePlan::moe_h16
         xs, ids_np, ws = f64(x), ids.cpu().numpy().astype(np.int64).reshape(-1), f64(w).reshape(-1)
         a_off, y_off = moe_layout(self.E, S, self.Ia)
-        act_f32 = work[a_off:a_off + S * self.Ia * 4].view(torch.float32).view(S, self.Ia).cpu().numpy()
-        ydev_f32 = work[y_off:y_off + S * self.H * 4].view(torch.float32).view(S, self.H).cpu().numpy()
+        act_f32 = moe_workspace_f32(work, a_off, S, self.Ia)
+        ydev_f32 = moe_workspace_f32(work, y_off, S, self.H)
         gid = ids_np
         loc = np.where((gid >= 0) & (gid < self.Eg), self.g2l[np.clip(gid, 0, self.Eg - 1)], -1)
         active = (loc >= 0) & (ws != 0)
@@ -1193,8 +1456,10 @@ class MoeCase:
                 and sum(storages.values()) == planes + 8 * self.Eg + want}
 
 
-def routes(rng, case, M, kind="uniform", ids_i64=False, wdt=torch.float32, inactive=True):
+def routes(rng, case, M, kind="uniform", ids_i64=False, wdt=None, inactive=True):
     """ids [M, topk] and weights of one routing pattern: uniform, one expert, skewed, repeated ids, or remote only."""
+    if wdt is None:
+        wdt = torch.float32
     local = np.flatnonzero(case.g2l >= 0)
     if kind == "uniform":
         ids = rng.integers(0, case.Eg, (M, case.topk))
@@ -1214,7 +1479,7 @@ def routes(rng, case, M, kind="uniform", ids_i64=False, wdt=torch.float32, inact
     return (torch.from_numpy(ids if ids_i64 else ids.astype(np.int32)).to(DEV), torch.from_numpy(w).to(DEV, wdt))
 
 
-PASS_ROWS = 2048                                                      # default pass capacity (Urtq1MoePlan::kUrtqMoePassRows)
+PASS_ROWS = 2048                                                      # default pass capacity (kUrtqMoePassRows in urtq_guards.h)
 
 
 def moe_run_check(case, rng, M, xdt, kind="uniform", x_scale=1.0, **kw):
@@ -1545,9 +1810,7 @@ def v9(ref, fixtures):
     from pqx_ext import encode as E
     res, ok = {}, True
     book = bits16(E.urtq_codeword_table(0))
-    g, b = np.array([0x16EE, 0xC131], dtype="<u2").view("<f2").astype(np.float64)
-    t = ((1024 + np.arange(1021, dtype=np.float64)) * g + b).astype("<f2").astype(np.float64)
-    want = (t * (1 + t * t).astype("<f2")).astype("<f2")
+    want = urtq_codebook()
     res["book"] = bool(np.array_equal(book, want.view(np.uint16))) and hashlib.sha256(book.tobytes()).hexdigest() == BOOK_SHA
     allbook = ref.values(np.arange(65536))
     fx = Path(fixtures).parent / "fixtures-cqNFchRh"
