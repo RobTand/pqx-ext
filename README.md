@@ -15,6 +15,10 @@ from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, and clean-room ring e
   ```bash
   pip install pqx-ext --extra-index-url https://prismaquant.org/whl/rocm714
   ```
+- **AMD ROCm 10.2.0 (RDNA 3 / 3.5 / 4, `rocm102`, PyTorch 2.16, Python 3.11–3.14, Linux `x86_64`):**
+  ```bash
+  pip install pqx-ext --extra-index-url https://prismaquant.org/whl/rocm102
+  ```
 
 ## Modules
 

@@ -22,8 +22,17 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-_REMARK = re.compile(r"remark:\s+(Function Name|ScratchSize \[bytes/lane\]|VGPRs Spill|SGPRs Spill|VGPRs|TotalSGPRs|"
-                     r"Dynamic Stack|LDS Size \[bytes/block\]|Occupancy \[waves/SIMD\]):\s+(\S+)")
+# Each field must occur once. None means that the gate sets no fixed value.
+_REMARK_FIELDS = {
+    "TotalSGPRs": None, "VGPRs": None, "ScratchSize [bytes/lane]": "0", "Dynamic Stack": "false",
+    "Occupancy [waves/SIMD]": None, "SGPRs Spill": "0", "VGPRs Spill": "0", "LDS Size [bytes/block]": None,
+}
+_REMARK = re.compile(
+    r"^(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z )?"
+    r"[^:\s]+:\d+:\d+:\s+(?P<remark>remark:\s+)?"
+    r"(Function Name|" + "|".join(map(re.escape, _REMARK_FIELDS)) + r"):\s+([^\s\[\]]+)"
+    r"(?(remark)(?:\s+\[-R[^\s\]]*\])?)\s*$"
+)
 _FIELDS = (".name", ".vgpr_count", ".sgpr_count", ".vgpr_spill_count", ".sgpr_spill_count", ".private_segment_fixed_size",
            ".uses_dynamic_stack", ".wavefront_size", ".group_segment_fixed_size")
 _PRIVATE_INSN = re.compile(r"\b(?:scratch_\w+|buffer_(?!gl[012]_inv\b|wbl2\b)\w+)")
@@ -70,17 +79,21 @@ def roster_errors(got: list[str], roster: list[str], where: str) -> list[str]:
 
 
 def parse_remarks(text: str) -> list[dict]:
-    """-Rpass-analysis=kernel-resource-usage remarks -> one dict per 'Function Name' block (fail-closed: None if absent)."""
+    """Read one block per Function Name from compiler output or a timestamped build log."""
     blocks: list[dict] = []
     for line in text.splitlines():
-        m = _REMARK.search(line)
+        m = _REMARK.match(line)
         if not m:
             continue
-        key, val = m.groups()
+        _, key, val = m.groups()
         if key == "Function Name":
             blocks.append({"name": val})
         elif blocks:
-            blocks[-1][key] = val
+            block = blocks[-1]
+            if key in block:
+                block.setdefault("duplicates", []).append(key)
+            else:
+                block[key] = val
     return blocks
 
 
@@ -232,11 +245,13 @@ def gate(kernels: dict[str, list[dict]], dis: dict[str, dict[str, dict]], remark
         errors.append(f"build log remarks: {sum(got.values())} blocks, want each roster kernel once per arch "
                       f"(missing {sorted((want - got).elements())[:5]}, extra {sorted((got - want).elements())[:5]})")
     for b in remarks:
-        for f in ("ScratchSize [bytes/lane]", "VGPRs Spill", "SGPRs Spill"):
-            if b.get(f) != "0":
-                errors.append(f"remark {b['name']}: {f} = {b.get(f)}")
-        if (b.get("Dynamic Stack") or "").lower() != "false":
-            errors.append(f"remark {b['name']}: Dynamic Stack = {b.get('Dynamic Stack')}")
+        for f in b.get("duplicates", ()):
+            errors.append(f"remark {b['name']}: duplicate {f}")
+        for f, expected in _REMARK_FIELDS.items():
+            if f not in b:
+                errors.append(f"remark {b['name']}: missing {f}")
+            elif expected is not None and b[f].lower() != expected:
+                errors.append(f"remark {b['name']}: {f} = {b[f]}")
     if got == want and not any("metadata" in e for e in errors):
         n = len(roster)
         passes = [remarks[i * n:(i + 1) * n] for i in range(len(arches))]
@@ -267,22 +282,20 @@ def self_test() -> dict:
         return "".join(f"0000000000001900 <{n}>:\n" + ("" if n in empty else f"\t{insn}                // 000000001900: 0123\n")
                        for n in names)
 
-    def rem(names, scratch="0", vgpr="20", sgpr="12", lds="0", dyn="False"):
-        return "".join(f"a.hip:1:0: remark: Function Name: {n} [-Rpass-analysis=kernel-resource-usage]\n"
-                       f"a.hip:1:0: remark:     TotalSGPRs: {sgpr} [-R]\na.hip:1:0: remark:     VGPRs: {vgpr} [-R]\n"
-                       f"a.hip:1:0: remark:     ScratchSize [bytes/lane]: {scratch} [-R]\n"
-                       f"a.hip:1:0: remark:     Dynamic Stack: {dyn} [-R]\n"
-                       f"a.hip:1:0: remark:     SGPRs Spill: 0 [-R]\na.hip:1:0: remark:     VGPRs Spill: 0 [-R]\n"
-                       f"a.hip:1:0: remark:     LDS Size [bytes/block]: {lds} [-R]\n" for n in names)
+    def rem(names, scratch="0", vgpr="20", sgpr="12", lds="0", dyn="False", rocm7=False):
+        prefix, tag = ("remark: ", " [-Rpass-analysis=kernel-resource-usage]") if rocm7 else ("", "")
+        return "".join(f"a.hip:1:0: {prefix}{field}{tag}\n" for n in names for field in (
+            f"Function Name: {n}", f"    TotalSGPRs: {sgpr}", f"    VGPRs: {vgpr}",
+            f"    ScratchSize [bytes/lane]: {scratch}", f"    Dynamic Stack: {dyn}", "    Occupancy [waves/SIMD]: 9",
+            "    SGPRs Spill: 0", "    VGPRs Spill: 0", f"    LDS Size [bytes/block]: {lds}"))
 
     names = ["_Z10urtq_testv", "_Z11urtq_test2v"]
     sub = [names[0], "_Z11urtq_otherv"]
 
-    def run(m=names, d=None, r=names, spill="0", insn="v_add_f32 v0, v1, v2", empty=(), scratch="0",
-            rem_vgpr="20", rem_dyn="False"):
+    def run(m=names, d=None, log=rem(names), spill="0", insn="v_add_f32 v0, v1, v2", empty=()):
         return gate({"gfx1201": parse_metadata(meta(m, spill))},
                     {"gfx1201": parse_disassembly(dis(d if d is not None else m, insn, empty))},
-                    parse_remarks(rem(r, scratch, vgpr=rem_vgpr, dyn=rem_dyn)), ["gfx1201"], names)
+                    parse_remarks(log), ["gfx1201"], names)
 
     # Multi-arch remark binding: distinct (vgpr, sgpr) for gfx1201 vs gfx1151
     dual_meta = {
@@ -298,15 +311,21 @@ def self_test() -> dict:
     dual_ok = gate(dual_meta, dual_dis, parse_remarks(rem_1151 + rem_1201), ["gfx1201", "gfx1151"], names) == []
     dual_dup_1201 = gate(dual_meta, dual_dis, parse_remarks(rem_1201 + rem_1201), ["gfx1201", "gfx1151"], names)
 
-    ok = (run() == [] and run(insn="buffer_gl0_inv") == [] and run(insn="buffer_gl1_inv") == [] and dual_ok)
+    ok = (run() == [] and run(log=rem(names, rocm7=True)) == [] and dual_ok
+          and run(insn="buffer_gl0_inv") == [] and run(insn="buffer_gl1_inv") == [])
     red = {"spill": run(spill="3"), "scratch_insn": run(insn="scratch_store_b32 off, v0, off"),
            "buffer_insn": run(insn="buffer_store_b32 v0, off, s[0:3], 0"),
            "buffer_load_insn": run(insn="buffer_load_b32 v0, off, s[0:3], 0"),
            "empty_dump": run(d=[]), "empty_body": run(empty=(names[1],)),
            "missing_meta": run(m=names[:1]), "duplicate_meta": run(m=names + names[:1]), "substituted_meta": run(m=sub),
-           "substituted_dis": run(d=sub), "missing_remark": run(r=names[:1]), "duplicate_remark": run(r=names + names[:1]),
-           "substituted_remark": run(r=sub), "remark_scratch": run(scratch="16"),
-           "remark_meta_mismatch": run(rem_vgpr="99"), "remark_dyn_stack": run(rem_dyn="True"),
+           "substituted_dis": run(d=sub), "missing_remark": run(log=rem(names[:1])),
+           "duplicate_remark": run(log=rem(names + names[:1])), "substituted_remark": run(log=rem(sub)),
+           "non_resource": run(log=rem(names).replace(":0: ", ":0: warning: remark: ")),
+           "trailing_junk": run(log=rem(names, scratch="0 junk")),
+           "missing_field": run(log=rem(names).replace("VGPRs: 20", "")),
+           "duplicate_field": run(log=rem(names) + "a.hip:1:0: ScratchSize [bytes/lane]: 0\n"),
+           "remark_scratch": run(log=rem(names, scratch="48")),
+           "remark_meta_mismatch": run(log=rem(names, vgpr="99")), "remark_dyn_stack": run(log=rem(names, dyn="True")),
            "dual_arch_dup_remarks": dual_dup_1201}
     ks = parse_metadata(meta(names))
     bad = [] if ok and all(red.values()) and ks[0][".vgpr_count"] == "20" and len(ks) == 2 else \
@@ -352,7 +371,7 @@ def main(argv=None) -> int:
         errors = [f"{type(exc).__name__}: {exc}"]
     report.update(errors=errors, verdict="PASS" if not errors else "FAIL")
     Path(a.out).write_text(json.dumps(report, indent=1))
-    print(("HIP_GATE_PASS" if not errors else "HIP_GATE_FAIL ") + "; ".join(errors[:20]))
+    print(("HIP_GATE_PASS" if not errors else "HIP_GATE_FAIL ") + "; ".join(errors))
     return 0 if not errors else 1
 
 
