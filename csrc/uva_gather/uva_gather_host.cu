@@ -128,7 +128,7 @@ std::unique_ptr<UvaRowTablePlan> UvaRowTablePlan::bind(UvaTableCodec codec, cons
     const c10::cuda::CUDAGuard guard(uva_device(device));
     uva_require_eager(device);
     TORCH_CHECK(uva_device_capabilities(device).eligible(),
-                "UVA needs a discrete GPU with unified addressing and mapped host memory. UMA is unsupported");
+                "UVA needs a discrete GPU with host-memory mapping (and unified addressing on CUDA). UMA is unsupported");
     TORCH_CHECK(w.defined() && w.dim() == 2 && w.size(0) > 0 && w.size(1) > 0,
                 "UVA weight must have shape [V,D] with V,D > 0");
     const int64_t v = w.size(0), d = w.size(1);

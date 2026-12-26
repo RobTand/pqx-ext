@@ -8,17 +8,19 @@
 
 #include "uva_gather/uva_gather_guards.h"
 
+bool uva_is_hip();
+
 struct UvaDeviceCaps {
     std::string name;
     int integrated, unified_addressing, can_map_host_memory, multi_processor_count;
     uint64_t total_global_mem;
     bool is_uma;
     bool eligible() const {
-        return !is_uma && uva_device_is_discrete_eligible(integrated, unified_addressing, can_map_host_memory);
+        return !is_uma && uva_device_is_discrete_eligible(
+            integrated, unified_addressing, can_map_host_memory, uva_is_hip());
     }
 };
 
-bool uva_is_hip();
 UvaDeviceCaps uva_device_capabilities(int device);
 
 class UvaRowTablePlan {

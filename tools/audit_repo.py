@@ -402,10 +402,14 @@ spec = importlib.util.spec_from_file_location("pqx_ext", pkg + "/pqx_ext/__init_
 p = importlib.util.module_from_spec(spec); sys.modules["pqx_ext"] = p; spec.loader.exec_module(p)
 caps = dict(integrated=0, unified_addressing=1, can_map_host_memory=1)
 p.validate_discrete_uva_topology(caps)
+hip_caps = dict(is_hip=True, integrated=0, unified_addressing=0, can_map_host_memory=1)
+p.validate_discrete_uva_topology(hip_caps)
 assert p.uva_device_capabilities(3) == {"device_index": 3}
 assert p.UvaRowTablePlan is p._uva_gather.UvaRowTablePlan
 for bad in [dict(caps, integrated=1), dict(caps, is_uma=True), dict(caps, discrete_uva_eligible=False),
-            dict(caps, unified_addressing="yes"), dict(caps, can_map_host_memory=0),
+            dict(caps, unified_addressing="yes"), dict(caps, can_map_host_memory=0), dict(caps, is_hip="yes"),
+            dict(hip_caps, integrated=1), dict(hip_caps, is_uma=True), dict(hip_caps, can_map_host_memory=0),
+            dict(hip_caps, unified_addressing="yes"), dict(hip_caps, discrete_uva_eligible=False),
             *({k:v for k,v in caps.items() if k != key} for key in caps)]:
     try:
         p.validate_discrete_uva_topology(bad)

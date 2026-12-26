@@ -30,8 +30,15 @@ def uva_device_capabilities(device=None):
 
 def validate_discrete_uva_topology(caps):
     """Check an explicit capability record without querying a device."""
-    for key, want in (("integrated", 0), ("is_uma", 0), ("unified_addressing", 1),
-                      ("can_map_host_memory", 1), ("discrete_uva_eligible", 1)):
+    is_hip = caps.get("is_hip", False)
+    if type(is_hip) is not bool:
+        raise ValueError(f"UVA requires a boolean is_hip flag, got {is_hip!r}")
+    if "unified_addressing" in caps and type(caps["unified_addressing"]) not in (bool, int):
+        raise ValueError(f"UVA requires an int/bool unified_addressing flag, got {caps['unified_addressing']!r}")
+    checks = [("integrated", 0), ("is_uma", 0), ("can_map_host_memory", 1), ("discrete_uva_eligible", 1)]
+    if not is_hip:
+        checks.insert(2, ("unified_addressing", 1))
+    for key, want in checks:
         value = caps.get(key, want if key in ("is_uma", "discrete_uva_eligible") else None)
         if type(value) not in (bool, int) or value != want:
             raise ValueError(f"UVA requires a discrete GPU with {key}={want}, got {value!r}")

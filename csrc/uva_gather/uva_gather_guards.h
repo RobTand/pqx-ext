@@ -46,9 +46,12 @@ UVA_HD bool uva_index_in_bounds(int64_t raw_id, int64_t row_offset, int64_t num_
     return local_id < num_rows;
 }
 
-inline bool uva_device_is_discrete_eligible(int integrated, int unified_addressing, int can_map_host_memory)
+// Discrete CUDA requires unified_addressing and can_map_host_memory.
+// Discrete ROCm/HIP leaves unifiedAddressing=0 on RDNA4 (gfx1201) even when mapped host pointers work.
+inline bool uva_device_is_discrete_eligible(int integrated, int unified_addressing,
+                                            int can_map_host_memory, bool is_hip = false)
 {
-    return integrated == 0 && unified_addressing != 0 && can_map_host_memory != 0;
+    return integrated == 0 && can_map_host_memory != 0 && (is_hip || unified_addressing != 0);
 }
 
 inline std::vector<int64_t> uva_canary_row_indices(int64_t num_rows, int64_t row_bytes)

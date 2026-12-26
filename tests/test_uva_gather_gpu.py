@@ -124,8 +124,10 @@ def parity(device):
 def validation(device):
     caps = pq.uva_device_capabilities(device)
     pq.validate_discrete_uva_topology(caps)
-    for key, value in (("is_uma", True), ("integrated", 1), ("unified_addressing", 0), ("can_map_host_memory", 0)):
+    for key, value in (("is_uma", True), ("integrated", 1), ("can_map_host_memory", 0), ("discrete_uva_eligible", False)):
         refused(pq.validate_discrete_uva_topology, dict(caps, **{key: value}))
+    refused(pq.validate_discrete_uva_topology, dict(caps, is_hip=False, unified_addressing=0))
+    refused(pq.validate_discrete_uva_topology, dict(caps, is_hip="yes"))
     w = torch.ones(4, 32, dtype=torch.bfloat16, pin_memory=True)
     b = torch.ones(4, 32, dtype=torch.uint8, pin_memory=True)
     s = torch.ones(4, 1, dtype=torch.uint8, pin_memory=True)

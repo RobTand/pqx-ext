@@ -109,7 +109,7 @@ Run pooled gathers only after `fork()`. A child refuses pooled gathers if it inh
 ## Pinned host row tables
 
 Bind each immutable CPU table before graph capture. The plan checks both ends of each mapping and runs a canary by default.
-A discrete GPU must support unified addressing and host memory mapping.
+A discrete GPU must support host memory mapping (and unified addressing on CUDA).
 
 | Factory on `UvaRowTablePlan` | Pinned inputs | Output |
 |---|---|---|

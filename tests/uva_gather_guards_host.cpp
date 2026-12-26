@@ -128,7 +128,9 @@ int main()
             "4, 8 and 16 GiB");
     require(uva_canary_row_indices(10, (1LL << 30) + 1) == std::vector<int64_t>{0, 5, 9, 2, 3, 4, 6, 7, 8},
             "unaligned crossings");
-    for (int flags = 0; flags < 8; ++flags)
-        require(uva_device_is_discrete_eligible(flags & 1, flags & 2, flags & 4) == (flags == 6), "topology");
+    for (int flags = 0; flags < 8; ++flags) {
+        require(uva_device_is_discrete_eligible(flags & 1, flags & 2, flags & 4, false) == (flags == 6), "cuda topology");
+        require(uva_device_is_discrete_eligible(flags & 1, flags & 2, flags & 4, true) == ((flags & 5) == 4), "hip topology");
+    }
     check_math();
 }
