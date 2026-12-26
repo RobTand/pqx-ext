@@ -312,9 +312,111 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  rocm102-wheels:
+    needs: [preflight]
+    strategy:
+      fail-fast: false
+      matrix:
+        # PyTorch 2.16.0+rocm10.2 has no cp310 wheel.
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      PY_VERSION: ${{ matrix.python-version }}
+      PYTORCH_ROCM_ARCH: "gfx1100;gfx1151;gfx1200;gfx1201"
+      IMAGE: rocm/dev-ubuntu-24.04:10.2.0-full
+      ROCM_HOME: /opt/rocm
+      TORCH_INDEX: https://download.pytorch.org/whl/rocm10.2
+      TORCH_SPEC: torch>=2.16,<2.17
+      PYTHONDONTWRITEBYTECODE: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    steps:
+      - name: Free host disk
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift /usr/local/share/boost /usr/local/share/powershell /usr/lib/jvm
+          docker system prune --all --force
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build, gate, retag, and audit ROCm wheel
+        run: |
+          set -euo pipefail
+          DIST_DIR="$RUNNER_TEMP/dist"
+          mkdir -p "$DIST_DIR"
+          docker run -i --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP:/out" -v "$pythonLocation:$pythonLocation:ro" -w /src \
+            -e PY_HOME="$pythonLocation" -e PY_VERSION -e PYTORCH_ROCM_ARCH -e ROCM_HOME -e TORCH_INDEX -e TORCH_SPEC \
+            -e PYTHONDONTWRITEBYTECODE -e PIP_DISABLE_PIP_VERSION_CHECK "$IMAGE" bash -s <<'EOF'
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++ binutils ca-certificates
+          (cd / && rm -rf var/lib/apt/lists/*)
+          export LD_LIBRARY_PATH="$PY_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          "$PY_HOME/bin/python" -m venv /venv
+          export PATH="/venv/bin:$PATH"
+          test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"
+          python -m pip install --no-cache-dir --upgrade pip
+          python -m pip install --no-cache-dir --index-url "$TORCH_INDEX" "$TORCH_SPEC"
+          python -m pip install --no-cache-dir "setuptools>=77" wheel ninja twine
+          python -c 'import torch; print("torch", torch.__version__)'
+          export MAX_JOBS="$(nproc)"
+          for m in urtq urtq_encode native_fp ring; do
+            PQX_EXT_MODULES=$m python setup.py build_ext 2>&1 | tee "/out/${m}_build.log"
+            rm -rf build/temp*
+          done
+          shopt -s nullglob
+          one() { (( $# == 1 )) || { echo "::error::expected one file, found $#: $*" >&2; return 1; }; echo "$1"; }
+          : > /out/gated_so.sha256
+          URTQ_ARCH_LIST=$(python -c 'import os, setup; print(";".join(setup.urtq_rocm_arches(os.environ["PYTORCH_ROCM_ARCH"])))')
+          for m in urtq urtq_encode native_fp ring; do
+            so=$(one build/lib*/pqx_ext/_${m}.*so)
+            arch="$URTQ_ARCH_LIST"; [[ "$m" == "native_fp" || "$m" == "ring" ]] && arch="$PYTORCH_ROCM_ARCH"
+            python -I -B tools/hip_resource_gate.py --so "$so" --build-log "/out/${m}_build.log" --roster "$m" \
+              --expected-arch "$arch" --out "/out/dist/${m}_hip_gate.json"
+            sha256sum "$so" >> /out/gated_so.sha256
+          done
+          python setup.py build_py
+          python setup.py bdist_wheel --skip-build -d /out/dist
+          wheel=$(one /out/dist/pqx_ext-*.whl)
+          wheel=$(python -I -B tools/retag_wheel.py "$wheel" --manylinux manylinux_2_39 --local-version rocm102)
+          python -I -B tools/audit_repo.py --wheel "$wheel" --gated-so /out/gated_so.sha256 --local-version rocm102
+          python -m twine check --strict "$wheel"
+          ls -lh "$wheel"
+          cp /out/gated_so.sha256 /out/dist/
+          cd /out/dist && LC_ALL=C sha256sum -- * > SHA256SUMS
+          EOF
+          shopt -s nullglob
+          wheels=("$DIST_DIR"/pqx_ext-*.whl)
+          (( ${#wheels[*]} == 1 )) || { echo "::error::expected one wheel, found ${#wheels[*]}"; exit 1; }
+          for f in urtq_hip_gate.json urtq_encode_hip_gate.json native_fp_hip_gate.json ring_hip_gate.json gated_so.sha256; do
+            test -s "$DIST_DIR/$f"
+          done
+          (cd "$DIST_DIR" && sha256sum --check --strict SHA256SUMS)
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pqx-ext-rocm-x86_64-cp${{ matrix.python-version }}-rocm102
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: publish sdist + CUDA wheels to ${{ needs.preflight.outputs.environment }}
-    needs: [preflight, cuda-wheels, rocm-wheels]
+    needs: [preflight, cuda-wheels, rocm-wheels, rocm102-wheels]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     if: github.repository == 'RobTand/pqx-ext'
@@ -362,7 +464,7 @@ jobs:
 
   github-release:
     name: github release
-    needs: [preflight, cuda-wheels, rocm-wheels, publish]
+    needs: [preflight, cuda-wheels, rocm-wheels, rocm102-wheels, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     if: github.repository == 'RobTand/pqx-ext'
@@ -404,9 +506,28 @@ jobs:
           (cd release-assets && sha256sum --check --strict SHA256SUMS)
           base_url="https://github.com/${REPO}/releases/download/${TAG}"
           python -I -B tools/generate_pep503.py --sha256sums release-assets/SHA256SUMS --base-url "$base_url" \
-            --match rocm --out release-assets/pep503-rocm714-pqx-ext-index.html
+            --match rocm714 --out release-assets/pep503-rocm714-pqx-ext-index.html
+          python -I -B tools/generate_pep503.py --sha256sums release-assets/SHA256SUMS --base-url "$base_url" \
+            --match rocm102 --out release-assets/pep503-rocm102-pqx-ext-index.html
           python -I -B tools/generate_pep503.py --sha256sums release-assets/SHA256SUMS --base-url "$base_url" \
             --match cu130 --out release-assets/pep503-cu130-pqx-ext-index.html
+          python -I -S -B - <<'PY'
+          import re
+          from pathlib import Path
+
+          assets = Path("release-assets")
+          expected = {line[66:] for line in (assets / "SHA256SUMS").read_text().splitlines()
+                      if line.endswith((".whl", ".tar.gz"))}
+          seen = set()
+          for tag in ("rocm714", "rocm102", "cu130"):
+              page = (assets / f"pep503-{tag}-pqx-ext-index.html").read_text()
+              names = set(re.findall(r"<a [^>]*>([^<]+)</a>", page))
+              if seen & names:
+                  raise SystemExit(f"duplicate index entries: {sorted(seen & names)}")
+              seen.update(names)
+          if seen != expected:
+              raise SystemExit(f"index mismatch with SHA256SUMS: {sorted(seen ^ expected)}")
+          PY
           ls -lh release-assets/
 
       - name: Create the GitHub Release
