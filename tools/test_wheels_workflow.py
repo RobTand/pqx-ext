@@ -341,7 +341,7 @@ def check_container_build(key, run):
     inner = HEREDOC.search(run)[2]
     version = '''test "$(python -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "$PY_VERSION"'''
     assert version in inner.splitlines(), key
-    assert re.search(r"^for m in urtq urtq_encode native_fp ring; do\n\s+PQX_EXT_MODULES=\$m python setup\.py build_ext\b",
+    assert re.search(r"^for m in urtq urtq_encode native_fp ring uva_gather; do\n\s+PQX_EXT_MODULES=\$m python setup\.py build_ext\b",
                      inner, re.M), key
 
 
@@ -350,7 +350,7 @@ def test_reject_incomplete_container_build():
         run = next(s["run"] for s in steps(job) if "docker run" in s.get("run", ""))
         arch = ["PYTORCH_ROCM_ARCH", "ROCM_HOME"] if key in ROCM else ["ARCH_LIST"]
         flags = ["-e " + var for var in ["PY_VERSION", "TORCH_INDEX", "TORCH_SPEC", *arch]]
-        for token in [*flags, " ring", ' = "$PY_VERSION"']:
+        for token in [*flags, " ring", " uva_gather", ' = "$PY_VERSION"']:
             with TestCase().assertRaises(AssertionError, msg=(name, key, token)):
                 check_container_build(key, run.replace(token, "", 1))
 
