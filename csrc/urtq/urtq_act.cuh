@@ -603,30 +603,25 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_gemm(UrtqActParams p)
     const int64_t a_first = static_cast<int64_t>(L.su_idx) * p.m;
     const uint8_t* ga = p.a + (a_first + m0) * rb;
     const uint8_t* gw = p.w + static_cast<int64_t>(tn) * kActTile * rb;
-    uint4 va[NA], vb[NW];
+    urtq_v4u va[NA], vb[NW];
     const auto fetch = [&](int j)
     {
-        #pragma unroll
-        for (int i = 0; i < NA; ++i)
+        const int64_t off = static_cast<int64_t>(r_t) * rb + j * ROW + ch * 16;
+        const auto load = [&](const uint8_t* base, int i, bool ok)
         {
-            const int r = r_t + G::THR / 4 * i;
-            va[i] = make_uint4(0u, 0u, 0u, 0u);
-            if (m0 + r < p.m) va[i] = *reinterpret_cast<const uint4*>(ga + static_cast<int64_t>(r) * rb + j * ROW + ch * 16);
-        }
+            return ok ? *reinterpret_cast<const urtq_v4u*>(base + off + static_cast<int64_t>(i) * (G::THR / 4) * rb) : urtq_v4u{};
+        };
         #pragma unroll
-        for (int i = 0; i < NW; ++i)
-        {
-            const int r = r_t + G::THR / 4 * i;
-            vb[i] = make_uint4(0u, 0u, 0u, 0u);
-            if (n0 + r < L.n) vb[i] = *reinterpret_cast<const uint4*>(gw + static_cast<int64_t>(r) * rb + j * ROW + ch * 16);
-        }
+        for (int i = 0; i < NA; ++i) { const int r = r_t + G::THR / 4 * i; va[i] = load(ga, i, m0 + r < p.m); }
+        #pragma unroll
+        for (int i = 0; i < NW; ++i) { const int r = r_t + G::THR / 4 * i; vb[i] = load(gw, i, n0 + r < L.n); }
     };
     const auto stage = [&]()                                           // the swizzle spreads the 16 rows of a WMMA over the LDS banks
     {
         #pragma unroll
-        for (int i = 0; i < NA; ++i) { const int r = r_t + G::THR / 4 * i; *reinterpret_cast<uint4*>(lds.o.a + r * ROW + (ch ^ ((r >> 1) & 3)) * 16) = va[i]; }
+        for (int i = 0; i < NA; ++i) { const int r = r_t + G::THR / 4 * i; *reinterpret_cast<urtq_v4u*>(lds.o.a + r * ROW + urtq_tile_slot(r, ch) * 16) = va[i]; }
         #pragma unroll
-        for (int i = 0; i < NW; ++i) { const int r = r_t + G::THR / 4 * i; *reinterpret_cast<uint4*>(lds.o.b + r * ROW + (ch ^ ((r >> 1) & 3)) * 16) = vb[i]; }
+        for (int i = 0; i < NW; ++i) { const int r = r_t + G::THR / 4 * i; *reinterpret_cast<urtq_v4u*>(lds.o.b + r * ROW + urtq_tile_slot(r, ch) * 16) = vb[i]; }
     };
     typename UrtqActAcc<MODE>::T acc[MI][NI];
     pqx_v8f sum[INT ? MI : 1][INT ? NI : 1];

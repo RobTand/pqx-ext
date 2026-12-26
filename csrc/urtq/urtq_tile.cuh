@@ -470,22 +470,23 @@ __device__ __forceinline__ pqx_v16h urtq_tile_b_gfx11(int lane, const pqx_v8h& g
 // 16 B chunk slot of chunk ch in operand row r: the 32 fragments of one WMMA cover the LDS banks evenly
 __device__ __forceinline__ int urtq_tile_slot(int r, int ch) { return ch ^ ((r >> 1) & 3); }
 
-template <int NA> struct UrtqTileRows { uint4 v[NA], su; };
+// Native vectors keep 16 B copies from global memory to LDS in registers. Clang 24 puts uint4 arrays in scratch.
+typedef uint32_t urtq_v4u __attribute__((ext_vector_type(4)));
+template <int NA> struct UrtqTileRows { urtq_v4u v[NA]; uint4 su; };
 
 // A inputs of a thread for k step j: chunk ch of rows r_t, r_t + 64, .. and, with XSU, of su
 template <int BM, bool XSU, int NA>
 __device__ __forceinline__ void urtq_tile_load_a(const UrtqLinearParams& p, const UrtqLeaf& L, const uint16_t* arow, int row0, int j, UrtqTileRows<NA>& in)
 {
-    const int64_t k = 32 * static_cast<int64_t>(j) + 8 * (threadIdx.x & 3);
+    const int64_t k = 32 * static_cast<int64_t>(j) + 8 * (threadIdx.x & 3), ld = XSU ? p.ldx : p.lda;
+    const int64_t off = (threadIdx.x >> 2) * ld + k;
     #pragma unroll
     for (int i = 0; i < NA; ++i)
     {
         const int r = (threadIdx.x >> 2) + 64 * i;
-        in.v[i] = make_uint4(0u, 0u, 0u, 0u);
-        if (r < BM && row0 + r < p.m && k < p.k) in.v[i] = *reinterpret_cast<const uint4*>(arow + r * static_cast<int64_t>(XSU ? p.ldx : p.lda) + k);
+        in.v[i] = r < BM && row0 + r < p.m && k < p.k ? *reinterpret_cast<const urtq_v4u*>(arow + off + 64 * i * ld) : urtq_v4u{};
     }
-    in.su = make_uint4(0u, 0u, 0u, 0u);
-    if (XSU && k < p.k) in.su = *reinterpret_cast<const uint4*>(L.su + k);
+    if constexpr (XSU) in.su = k < p.k ? *reinterpret_cast<const uint4*>(L.su + k) : make_uint4(0u, 0u, 0u, 0u);
 }
 
 template <int BM, bool XSU, int NA>
@@ -496,8 +497,9 @@ __device__ __forceinline__ void urtq_tile_stage_a(uint8_t* dst, const UrtqLinear
     {
         const int r = (threadIdx.x >> 2) + 64 * i;
         if (r >= BM) break;
-        *reinterpret_cast<uint4*>(dst + r * 64 + urtq_tile_slot(r, threadIdx.x & 3) * 16) =
-            XSU ? urtq_pack_xs8(in.v[i], in.su, p.x_bf16, L.scale_bf16, f1, f2) : in.v[i];
+        uint8_t* slot = dst + r * 64 + urtq_tile_slot(r, threadIdx.x & 3) * 16;
+        if constexpr (XSU) *reinterpret_cast<uint4*>(slot) = urtq_pack_xs8(__builtin_bit_cast(uint4, in.v[i]), in.su, p.x_bf16, L.scale_bf16, f1, f2);
+        else *reinterpret_cast<urtq_v4u*>(slot) = in.v[i];
     }
 }
 
