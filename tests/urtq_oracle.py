@@ -1888,6 +1888,17 @@ def vector_k4(q, device=False):
 def v9q(ref, fixtures):
     golden = json.loads(Path(__file__).with_name("urtq_k4_vectors.json").read_text())
     vectors = {str(q): vector_k4(q, device=True) for q in K4_RATES}
+    from pqx_ext import encode as enc
+    for q in K4_NEW:
+        work = torch.empty(enc.urtq_trellis_search_workspace_bytes_k4(2, k4=q), dtype=torch.uint8, device=DEV)
+        for value, gain, bits in [(float("nan"), 1, 1), (0, -1, 1), (500, 1, 2)]:
+            x = torch.zeros((2, 256), device=DEV, dtype=torch.float32)
+            g = torch.ones_like(x, dtype=torch.float16)
+            x[0], g[0] = value, gain
+            status = torch.zeros(1, dtype=torch.int32, device=DEV)
+            out = torch.empty_like(x)
+            enc.urtq_trellis_search_k4(x, g, torch.empty_like(g, dtype=torch.int16), out, work, k4=q, status=status)
+            assert status.item() == bits and out[0].isnan().all() and out[1].isfinite().all()
     return {"vectors": vectors, "pass": all(vectors[k] == v for k, v in golden.items())}
 
 

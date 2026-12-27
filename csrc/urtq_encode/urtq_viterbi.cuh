@@ -890,6 +890,18 @@ __device__ __forceinline__ void urtq_quarter_search(const UrtqVitParams& p)
             else if (urtq_half_nonfinite(__half_as_ushort(data[t]))) atomicOr(bad, kUrtqEncCost);
         }
         __syncthreads();
+        // Do not turn an invalid input into a metric overflow in the recurrence.
+        if (*bad)
+        {
+            if (t < 256)
+            {
+                p.codes[tile * 256 + t] = 0;
+                p.values[tile * 256 + t] = __int_as_float(0x7FC00000);
+            }
+            if (!t) atomicOr(p.status, *bad);
+            __syncthreads();
+            continue;
+        }
         for (int roll = 128; roll >= 0; roll -= 128)
         {
             const uint32_t boundary = roll ? 0 : *start;
