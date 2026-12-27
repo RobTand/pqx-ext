@@ -263,9 +263,6 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_weights(UrtqActParams p
         const int le = urtq_act_exp(p, li);
         const float el1 = INT ? 1.0f / urtq_act_int_step(I4) : urtq_pow2(-le < 127 ? -le : 127);
         const float el2 = INT ? 1.0f : urtq_pow2(-le < 127 ? 0 : -le - 127);
-        uint32_t meta[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) meta[j] = pqx_pair_meta_k4(L.k4, 8 * lane + 2 * j);
         #pragma unroll 1
         for (int i = 0; i < 2; ++i)
         {
@@ -279,7 +276,9 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_weights(UrtqActParams p
                 #pragma unroll
                 for (int j = 0; j < 2; ++j)
                 {
-                    const __half2 cw = urtq_pair_cw(tl, meta[2 * h + j]);
+                    uint32_t wa, wb;
+                    pqx_lane_pair_k4(tl, L.k4, lane, 2 * h + j, wa, wb);
+                    const __half2 cw = urtq_cw2(wa, wb);
                     f[2 * j] = __low2float(cw); f[2 * j + 1] = __high2float(cw);
                 }
                 #pragma unroll

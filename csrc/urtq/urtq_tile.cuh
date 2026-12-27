@@ -325,7 +325,7 @@ struct UrtqTileRegs
             const bool ok = r_t < m && k + 8 * ch < p.k;
             pqx_cp16z_u32(sb + j % SA * BM * ROW + a_chunk, ok ? arow + k : p.x, ok);
         };
-        const auto issue_t = [&](int j)                                  // 16 B of the 16 trellis tiles of the step
+        const auto issue_t = [&](int j)                                  // One aligned 8 or 16 B chunk of the step
         {
             constexpr int C = urtq_chunks<K4>;
             if (j >= steps || tid >= 2 * NT * C) return;
