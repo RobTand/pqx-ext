@@ -1750,6 +1750,158 @@ def v8m(ref, fixtures):
     return {"cases": res, "pass": all(res.values())}
 
 
+# CPU oracle for PQX 1.1. Keep the zero-width transitions separate so this
+# implementation checks the grouping, history and traceback of the device path.
+K4_NEW = {2: (1, 0, 1, 0), 3: (1, 1, 1, 0), 5: (2, 1, 1, 1), 7: (2, 2, 2, 1)}
+K4_RATES = tuple(sorted((*K4_NEW, *(int(4*r) for r in RATES))))
+
+
+def widths_k4(q):
+    if type(q) is not int or q not in K4_RATES:
+        raise ValueError("invalid k4")
+    return K4_NEW[q] * 64 if q in K4_NEW else (q//4, (q+3)//4) * 128
+
+
+@lru_cache(None)
+def cubic_k4():
+    a, b = np.array([0x16EE, 0xC131], dtype="<u2").view("<f2").astype("d")
+    t = ((1024 + np.arange(1021)) * a + b).astype("<f2").astype("d")
+    book = (t * (1 + t*t).astype("<f2")).astype("<f2")
+    assert hashlib.sha256(book.tobytes()).hexdigest() == BOOK_SHA
+    s = np.arange(65536, dtype=np.uint32)
+    h = s * np.uint32(0x83DCD12D)
+    base = book[sum((h >> i) & 255 for i in (0, 8, 16, 24))]
+    return base, base[(((s << 5) | (s >> 11)) & 65535) ^ 0xA5C3]
+
+
+def unpack_k4(words, q):
+    widths = widths_k4(q)
+    if words.shape[-1] != 2*q or words.dtype != np.dtype("<u4"):
+        raise ValueError("invalid tile")
+    bits = np.unpackbits(words.astype(">u4").view("u1"), axis=-1)
+    ends = np.cumsum(widths)
+    windows = bits[..., (ends[:, None] + np.arange(-16, 0)) % (64*q)]
+    raw = np.packbits(windows, axis=-1).view(">u2")[..., 0].astype("<u2")
+    base, phase = cubic_k4()
+    z = np.where(np.array(widths) == 0, phase[raw], base[raw])
+    i, j = np.indices((16, 16))
+    slot = 32*(j%8) + 8*((i%8)//2) + 4*(j//8) + 2*(i//8) + i%2
+    return raw, z[..., slot]
+
+
+def pack_k4(raw, q):
+    widths = widths_k4(q)
+    bits = []
+    for i, width in enumerate(widths):
+        s = int(raw[i])
+        if s >> width != int(raw[i-1]) & ((1 << (16-width))-1):
+            raise ValueError("invalid overlap")
+        bits.extend((s >> j) & 1 for j in reversed(range(width)))
+    return np.packbits(bits).view(">u4").astype("<u4")
+
+
+def search_k4(x, gain, q, affine=False):
+    widths = widths_k4(q)
+    x, gain = np.asarray(x, "f"), np.asarray(gain, "e")
+    if x.shape != (256,) or gain.shape != x.shape or not np.isfinite([x, gain]).all() or (gain < 0).any():
+        raise ValueError("invalid input or gain")
+    target = (x if affine else x*gain).astype("e").astype("d")
+    raw, phase = (z.astype("d") for z in cubic_k4())
+    states = np.arange(65536)
+    history = [None]*256
+    trace = np.empty(256, dtype="<u2")
+    boundary = None
+    for roll in (128, 0):
+        cost = np.zeros(1 << (16-widths[0]))
+        if boundary is not None:
+            cost.fill(np.inf)
+            cost[boundary] = 0
+        for i in range(256):
+            p = (roll+i) % 256
+            a, b = widths[p], widths[(p+1) % 256]
+            prev = cost[states >> a]
+            with np.errstate(over="ignore"):
+                d = ((raw if a else phase)*gain[p] - target[p]).astype("e").astype("d")
+                loss = (prev + d*d).astype("<f2")
+            if np.any(np.isfinite(prev) & ~np.isfinite(loss)):
+                raise OverflowError("reachable FP16 cost overflow")
+            keys = loss.view("<u2").reshape(1 << b, -1)
+            if i >= roll:
+                history[p] = keys.argmin(axis=0).astype("u1")
+            cost = keys.min(axis=0).view("<f2").astype("d")
+        if roll:
+            def rank(e):
+                rev = lambda v: int(f"{v & 31:05b}"[::-1], 2)
+                return (rev(e >> 5) << 10) | (rev(e) << 5) | (e >> 10)
+            end = min(map(int, np.flatnonzero(cost == cost.min())), key=rank)
+        else:
+            end = boundary
+        if not np.isfinite(cost[end]):
+            raise ValueError("unreachable boundary")
+        for p in reversed(range(256-roll)):
+            s = end | (int(history[p][end]) << (16-widths[(p+1) % 256]))
+            trace[p] = s
+            end = s >> widths[p]
+        if not roll and end != boundary:
+            raise ValueError("open ring")
+        boundary = end
+    return trace
+
+
+def vector_k4(q, device=False):
+    words = ((np.arange(1, 8*q+1, dtype="<u4") * np.uint32(0x9E3779B9)) ^ np.uint32(0x243F6A88)).reshape(2, 2, 2*q)
+    _, tiles = unpack_k4(words, q)
+    matrix = tiles.transpose(0, 2, 1, 3).reshape(32, 32)
+    i = np.arange(32)
+    su, sv = ((1-2*(i%2))*(i+1)/32).astype("<f2"), ((48-i)/32).astype("<f2")
+    scaled = ((matrix.astype("<f4") * su[:, None]) * sv).T.copy()
+    x = (((np.arange(256)*137+29) % 1021-510)/512).astype("<f4")
+    trace = search_k4(x, np.ones_like(x), q)
+    packed = pack_k4(trace, q)
+    recovered, decoded = unpack_k4(packed, q)
+    assert np.array_equal(trace, recovered)
+    if device:
+        from pqx_ext import encode as enc
+        xt = torch.from_numpy(x[None]).to(DEV)
+        gt = torch.ones_like(xt, dtype=torch.float16)
+        co = torch.empty_like(xt, dtype=torch.int16)
+        vo = torch.empty_like(xt)
+        work = torch.empty(enc.urtq_trellis_search_workspace_bytes_k4(1, k4=q), dtype=torch.uint8, device=DEV)
+        enc.urtq_trellis_search_k4(xt, gt, co, vo, work, k4=q)
+        wire = torch.empty((1, 4*q), dtype=torch.int16, device=DEV)
+        enc.urtq_pack_k4(co, wire, k4=q)
+        assert co.cpu().numpy().tobytes() == trace.tobytes() and wire.cpu().numpy().tobytes() == packed.tobytes()
+        base, phase = cubic_k4()
+        assert np.array_equal(vo[0].cpu().numpy(), np.where(np.array(widths_k4(q)), base[trace], phase[trace]))
+        one = torch.ones(32, device=DEV, dtype=torch.float16)
+        plan = pqx_ext.Urtq1LinearPlanV2([torch.from_numpy(words.view("<i2")).to(DEV)], [one], [one], k4=[q])
+        out = torch.empty((3, 32, 16), dtype=one.dtype, device=DEV)
+        plan.decode_tiles_into(torch.tensor([0, 1, -1], dtype=torch.int32, device=DEV), out)
+        assert np.array_equal(out.cpu().numpy(), np.stack([matrix[:, :16], matrix[:, 16:], np.zeros((32, 16))]))
+    arrays = dict(raw=words[0, 0], tile_f16=tiles[0, 0], multi_raw=words, su=su, sv=sv,
+                  multi_nk_f32=scaled, target_f32=x, trace_u16=trace, encoded=packed, roundtrip_f16=decoded)
+    hashes = {k: hashlib.sha256(v.tobytes()).hexdigest() for k, v in arrays.items()}
+    return dict(hashes, encoded_hex=packed.tobytes().hex())
+
+
+@test("V9q")
+def v9q(ref, fixtures):
+    golden = json.loads(Path(__file__).with_name("urtq_k4_vectors.json").read_text())
+    vectors = {str(q): vector_k4(q, device=True) for q in K4_RATES}
+    from pqx_ext import encode as enc
+    for q in K4_NEW:
+        work = torch.empty(enc.urtq_trellis_search_workspace_bytes_k4(2, k4=q), dtype=torch.uint8, device=DEV)
+        for value, gain, bits in [(float("nan"), 1, 1), (0, -1, 1), (500, 1, 2)]:
+            x = torch.zeros((2, 256), device=DEV, dtype=torch.float32)
+            g = torch.ones_like(x, dtype=torch.float16)
+            x[0], g[0] = value, gain
+            status = torch.zeros(1, dtype=torch.int32, device=DEV)
+            out = torch.empty_like(x)
+            enc.urtq_trellis_search_k4(x, g, torch.empty_like(g, dtype=torch.int16), out, work, k4=q, status=status)
+            assert status.item() == bits and out[0].isnan().all() and out[1].isfinite().all()
+    return {"vectors": vectors, "pass": all(vectors[k] == v for k, v in golden.items())}
+
+
 # ---------------------------------------------------------------- V9: the canonical encoder (pqx_ext.encode)
 def encode(x: np.ndarray, gain: np.ndarray, k2: int, prev=None, cut=0, affine=False, chunk=256, status=False):
     """Codes [T, 256] (uint16) and values of the device search in chunks of `chunk` tiles; with status=True also the OR

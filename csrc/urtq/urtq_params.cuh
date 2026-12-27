@@ -39,11 +39,11 @@ struct UrtqColumnsParams
 
 struct UrtqTilesParams
 {
-    const uint32_t* trellis;        // [K / 16, N / 16, 4 * k2]
+    const uint32_t* trellis;        // [K / 16, N / 16, 2 * k4]
     const int32_t* ids;             // [G] output tile ids
     uint16_t* out;                  // [G, K, 16] F16
     int64_t g;
-    int tiles_k, tiles_n, k2;
+    int tiles_k, tiles_n, k4;
 };
 
 // FP16 / BF16 bits to FP32, exact: _urtq builds without denormal flushing, so the hardware FP16 conversion (HADD2.F32 /
@@ -64,7 +64,7 @@ __device__ __forceinline__ UrtqLeaf urtq_pick_leaf(const UrtqLinearParams& p, in
         l.sv = s ? p.leaf[i].sv : l.sv;
         l.n = s ? p.leaf[i].n : l.n;
         l.col_offset = s ? p.leaf[i].col_offset : l.col_offset;
-        l.k2 = s ? p.leaf[i].k2 : l.k2;
+        l.k4 = s ? p.leaf[i].k4 : l.k4;
         l.su_idx = s ? p.leaf[i].su_idx : l.su_idx;
         l.group_begin = s ? p.leaf[i].group_begin : l.group_begin;
         l.scale_bf16 = s ? p.leaf[i].scale_bf16 : l.scale_bf16;

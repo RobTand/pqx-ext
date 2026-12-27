@@ -50,33 +50,48 @@ __device__ __forceinline__ uint32_t urtq_h2bits(__half2 h)
 
 // The 8 codewords of lane L of a tile as 4 half2: (k, n) = (2r, c) | (2r + 1, c), (2r + 8, c) | (2r + 9, c), and the
 // same at column c + 8 (c = L >> 2, r = L & 3)
-template <int K2>
-__device__ __forceinline__ void urtq_lane_cw(const uint32_t* tile, int lane, __half2 (&cw)[4])
+template <int K4>
+__device__ __forceinline__ void urtq_lane_cw_k4(const uint32_t* tile, int lane, __half2 (&cw)[4])
 {
     uint32_t w[8];
-    pqx_ring_extract8<K2>(tile, pqx_ring_lane_meta(K2, lane), w, K2 >= 14 ? pqx_ring_lane_meta(K2, lane, 3) : 0u);
+    pqx_lane_k4<K4>(tile, lane, w);
     #pragma unroll
     for (int i = 0; i < 4; ++i)
         cw[i] = urtq_cw2(w[2 * i], w[2 * i + 1]);
 }
 
-// BODY once per rate, with constexpr int K2 bound; block-uniform k2 (7.5 is not a rate)
-#define URTQ_K2_CASE(N, ...) case N: { constexpr int K2 = N; __VA_ARGS__; } break;
-#define URTQ_K2_SWITCH_LO(k2, ...)                                                                          \
-    switch (k2)                                                                                            \
-    {                                                                                                      \
-        URTQ_K2_CASE(2, __VA_ARGS__) URTQ_K2_CASE(3, __VA_ARGS__) URTQ_K2_CASE(4, __VA_ARGS__)               \
-        URTQ_K2_CASE(5, __VA_ARGS__) URTQ_K2_CASE(6, __VA_ARGS__)                                            \
-        URTQ_K2_CASE(7, __VA_ARGS__) URTQ_K2_CASE(8, __VA_ARGS__)                                            \
-        default: break;                                                                                    \
-    }
-#define URTQ_K2_SWITCH(k2, ...)                                                                              \
-    switch (k2)                                                                                            \
-    {                                                                                                      \
-        URTQ_K2_CASE(2, __VA_ARGS__) URTQ_K2_CASE(3, __VA_ARGS__) URTQ_K2_CASE(4, __VA_ARGS__)               \
-        URTQ_K2_CASE(5, __VA_ARGS__) URTQ_K2_CASE(6, __VA_ARGS__)                                            \
-        URTQ_K2_CASE(7, __VA_ARGS__) URTQ_K2_CASE(8, __VA_ARGS__) URTQ_K2_CASE(9, __VA_ARGS__)               \
-        URTQ_K2_CASE(10, __VA_ARGS__) URTQ_K2_CASE(11, __VA_ARGS__) URTQ_K2_CASE(12, __VA_ARGS__)            \
-        URTQ_K2_CASE(13, __VA_ARGS__) URTQ_K2_CASE(14, __VA_ARGS__) URTQ_K2_CASE(16, __VA_ARGS__)            \
-        default: break;                                                                                    \
-    }
+
+__device__ __forceinline__ __half2 urtq_pair_cw(const uint32_t* t, uint32_t m)
+{
+    uint32_t a, b;
+    pqx_pair_k4(t, m, a, b);
+    return urtq_cw2(a, b);
+}
+
+#if PQX_HIP
+// Clang keeps the prefetched vector in registers across the rate switch.
+template<int Q> using UrtqChunk = uint32_t __attribute__((ext_vector_type((Q & 1) ? 2 : 4)));
+#else
+template<int Q> using UrtqChunk = std::conditional_t<(Q & 1) != 0, uint2, uint4>;
+#endif
+template<int Q> constexpr int urtq_chunks = (Q & 1) ? Q : Q / 2;
+
+#if !PQX_HIP
+template<int Q>
+__device__ __forceinline__ void urtq_copy_chunk(void* dst, const void* src, bool valid)
+{
+    if constexpr (Q & 1) pqx_cp8z_u32(static_cast<uint32_t>(__cvta_generic_to_shared(dst)), src, valid);
+    else pqx_cp16z(dst, src, valid);
+}
+#endif
+
+// One block-uniform dispatch. The legacy codec admits only the original rates.
+#define URTQ_K4_CASE(N, ...) case N: { constexpr int K4 = N; __VA_ARGS__; } break;
+#define URTQ_K4_NEW(...) URTQ_K4_CASE(2, __VA_ARGS__) URTQ_K4_CASE(3, __VA_ARGS__) URTQ_K4_CASE(5, __VA_ARGS__) URTQ_K4_CASE(7, __VA_ARGS__)
+#define URTQ_K4_LO(...) URTQ_K4_CASE(4, __VA_ARGS__) URTQ_K4_CASE(6, __VA_ARGS__) URTQ_K4_CASE(8, __VA_ARGS__) \
+    URTQ_K4_CASE(10, __VA_ARGS__) URTQ_K4_CASE(12, __VA_ARGS__) URTQ_K4_CASE(14, __VA_ARGS__) URTQ_K4_CASE(16, __VA_ARGS__)
+#define URTQ_K4_OLD(...) URTQ_K4_LO(__VA_ARGS__) URTQ_K4_CASE(18, __VA_ARGS__) URTQ_K4_CASE(20, __VA_ARGS__) \
+    URTQ_K4_CASE(22, __VA_ARGS__) URTQ_K4_CASE(24, __VA_ARGS__) URTQ_K4_CASE(26, __VA_ARGS__) URTQ_K4_CASE(28, __VA_ARGS__) URTQ_K4_CASE(32, __VA_ARGS__)
+#define URTQ_K4_SWITCH_LO(q, ...) switch (q) { URTQ_K4_NEW(__VA_ARGS__) URTQ_K4_LO(__VA_ARGS__) }
+#define URTQ_K4_SWITCH(q, ...) switch (q) { URTQ_K4_NEW(__VA_ARGS__) URTQ_K4_OLD(__VA_ARGS__) }
+#define URTQ_K4_LEGACY(q, ...) switch (q) { URTQ_K4_OLD(__VA_ARGS__) }

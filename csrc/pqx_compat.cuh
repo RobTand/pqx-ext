@@ -242,7 +242,14 @@ __device__ __forceinline__ void pqx_syncwarp()
 // Compiler-only register and scheduling fences (emit no instructions).
 __device__ __forceinline__ void pqx_reg_fence() {}
 __device__ __forceinline__ void pqx_reg_fence(uint32_t& a) { asm volatile("" : "+r"(a)); }
-__device__ __forceinline__ void pqx_reg_fence(uint32_t& a, uint32_t& b) { asm volatile("" : "+r"(a), "+r"(b)); }
+__device__ __forceinline__ void pqx_reg_fence(uint32_t& a, uint32_t& b)
+{
+#if PQX_HIP
+    asm volatile("" : "+v"(a), "+v"(b));
+#else
+    asm volatile("" : "+r"(a), "+r"(b));
+#endif
+}
 template <typename... T>
 __device__ __forceinline__ void pqx_sched_fence(T&... v)
 {
@@ -404,6 +411,13 @@ __device__ __forceinline__ void pqx_cp16z(void* smem, const void* glob, bool val
 #if PQX_NATIVE_PTX
     const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(glob), "r"(valid ? 16u : 0u) : "memory");
+#endif
+}
+
+__device__ __forceinline__ void pqx_cp8z_u32(uint32_t s, const void* glob, bool valid)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(s), "l"(glob), "r"(valid ? 8u : 0u) : "memory");
 #endif
 }
 

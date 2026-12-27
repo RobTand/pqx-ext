@@ -13,6 +13,7 @@
 // Compiles for device code, or for host verification with -DPQX_COMPAT_HOST_TEST.
 
 #include <utility>
+#include <type_traits>
 
 #include "pqx_compat.cuh"
 
@@ -222,4 +223,137 @@ template <int K2>
 PQX_RING_FN void pqx_ring_pair(const uint32_t* tile, uint32_t meta, uint32_t& wa, uint32_t& wb)
 {
     pqx_ring_pair_words<K2>(tile[meta & 63u], tile[(meta >> 6) & 63u], meta, wa, wb);
+}
+
+// PQX 1.1. Count bits before slot p. The odd schedules put the wider shifts first.
+PQX_RING_FN constexpr int pqx_k4_end(int q, int p)
+{
+    if (q == 2) return (p + 1) >> 1;
+    if (!(q & 1)) return p * q >> 2;
+    const int j = p & 3, extra = q & 3;
+    return (p >> 2) * q + j * (q >> 2) + (j < extra ? j : extra);
+}
+
+PQX_RING_FN constexpr int pqx_k4_width(int q, int p)
+{
+    return pqx_k4_end(q, p + 1) - pqx_k4_end(q, p);
+}
+
+PQX_RING_FN uint32_t pqx_phase(uint32_t s)
+{
+    return (((s << 5) | (s >> 11)) & 65535u) ^ 0xa5c3u;
+}
+
+PQX_RING_FN uint32_t pqx_emission(uint32_t s, int width)
+{
+    return width ? s : pqx_phase(s);
+}
+
+template<int Q> constexpr bool pqx_new_rate = Q == 2 || (Q & 1);
+
+// The upper bits hold the gap. The funnel uses only the low five shift bits.
+PQX_RING_FN uint32_t pqx_pair_meta_k4(int q, int p)
+{
+    const int end = pqx_k4_end(q, p + 2);
+    const unsigned hi = (end - 1) >> 5, lo = hi ? hi - 1 : 2 * q - 1;
+    return lo | (hi << 6) | (((-end) & 31u) << 12) | ((end - pqx_k4_end(q, p + 1)) << 17);
+}
+
+PQX_RING_FN void pqx_pair_words_k4(uint32_t lo, uint32_t hi, uint32_t meta, uint32_t& a, uint32_t& b)
+{
+    const uint32_t v = pqx_ring_fshr(hi, lo, (meta >> 12) & 31u), gap = meta >> 17;
+    a = (v >> gap) & 65535u;
+    b = pqx_emission(v & 65535u, gap);
+}
+
+template<int Q>
+PQX_RING_FN uint32_t pqx_lane_meta_k4(int lane, int last = 7)
+{
+    if constexpr (pqx_new_rate<Q>) return pqx_pair_meta_k4(Q, 8 * lane + 6);
+    else return pqx_ring_lane_meta(Q / 2, lane, last);
+}
+
+struct PqxShortWords { uint32_t u[2]; };
+template<int Q> using PqxLaneWords = std::conditional_t<pqx_new_rate<Q>, PqxShortWords, PqxRingWords<Q / 2>>;
+
+template<int Q>
+PQX_RING_FN void pqx_load_k4(const uint32_t* tile, uint32_t m, uint32_t m3, PqxLaneWords<Q>& r)
+{
+    if constexpr (pqx_new_rate<Q>) r = {{tile[m & 63u], tile[(m >> 6) & 63u]}};
+    else pqx_ring_load<Q / 2>(tile, m, m3, r);
+}
+
+template<int Q, int... J>
+PQX_RING_FN void pqx_short_windows(uint32_t v, uint32_t (&w)[8], std::integer_sequence<int, J...>)
+{
+    static_assert(2 * Q - pqx_k4_end(Q, 1) <= 16);
+    ((w[J] = pqx_emission((v >> (2 * Q - pqx_k4_end(Q, J + 1))) & 65535u, pqx_k4_width(Q, J))), ...);
+}
+
+template<int Q>
+PQX_RING_FN void pqx_words_k4(const PqxLaneWords<Q>& r, uint32_t m, uint32_t (&w)[8], uint32_t m3)
+{
+    if constexpr (pqx_new_rate<Q>)
+        pqx_short_windows<Q>(pqx_ring_fshr(r.u[1], r.u[0], (m >> 12) & 31u), w, std::make_integer_sequence<int, 8>{});
+    else pqx_ring_extract8_words<Q / 2>(r, m, w, m3);
+}
+
+template<int Q>
+PQX_RING_FN void pqx_lane_k4(const uint32_t* tile, int lane, uint32_t (&w)[8])
+{
+    const uint32_t m = pqx_lane_meta_k4<Q>(lane), m3 = Q >= 28 ? pqx_lane_meta_k4<Q>(lane, 3) : 0;
+    PqxLaneWords<Q> r;
+    pqx_load_k4<Q>(tile, m, m3, r);
+    pqx_words_k4<Q>(r, m, w, m3);
+}
+
+PQX_RING_FN void pqx_pair_k4(const uint32_t* tile, uint32_t m, uint32_t& a, uint32_t& b)
+{
+    pqx_pair_words_k4(tile[m & 63u], tile[(m >> 6) & 63u], m, a, b);
+}
+
+// In the shared tile loop, compute the pair at use to keep four descriptors
+// out of the register file. The first pair uses ceil(q/2) bits in every group.
+PQX_RING_FN void pqx_lane_pair_k4(const uint32_t* t, int q, int lane, int i, uint32_t& a, uint32_t& b)
+{
+    const uint32_t e = 2 * lane * q + (i >> 1) * q + ((i & 1) ? q : (q + 1) >> 1);
+    const uint32_t gap = (q == 2 ? 0 : (q + 2) / 4) - ((q & 3) == 3 && (i & 1));
+    const uint32_t hi = (e - 1) >> 5, lo = hi ? hi - 1 : 2 * q - 1;
+    const uint32_t v = pqx_ring_fshr(t[hi], t[lo], (-e) & 31);
+    a = (v >> gap) & 65535u;
+    b = pqx_emission(v & 65535u, gap);
+}
+
+// Align the 16 preceding bits and the next 8*Q bits to the top of v[0].
+// Only c=0 wraps. The last partial word never reads the next tile.
+template<int Q> constexpr int pqx_span_size = pqx_new_rate<Q> ? (16 + 8 * Q + 31) / 32 : pqx_span_len<Q / 2>();
+
+template<int Q>
+PQX_RING_FN void pqx_short_span(const uint32_t* tile, int c, uint32_t (&v)[pqx_span_size<Q>])
+{
+    const int start = 8 * c * Q - 16, first = ((start + 32) >> 5) - 1;
+    const int last = (8 * (c + 1) * Q - 1) >> 5;
+    const uint32_t x = tile[first < 0 ? 2 * Q - 1 : first];
+    const uint32_t y = first < last ? tile[first + 1] : 0;
+    const uint32_t z = first + 1 < last ? tile[first + 2] : 0;
+    const int shift = (-start) & 31;
+    v[0] = shift ? pqx_ring_fshr(y, x, shift) : x;
+    if constexpr (pqx_span_size<Q> >= 2) v[1] = shift ? pqx_ring_fshr(z, y, shift) : y;
+    if constexpr (pqx_span_size<Q> == 3) v[2] = z << (start & 31);
+}
+
+template<int Q, int P>
+PQX_RING_FN uint32_t pqx_short_win(const uint32_t (&v)[pqx_span_size<Q>])
+{
+    constexpr int end = 16 + pqx_k4_end(Q, P + 1), i = (end - 1) >> 5, shift = (-end) & 31;
+    static_assert(i < pqx_span_size<Q> && (i > 0 || shift <= 16));
+    const uint32_t w = shift <= 16 ? (v[i] >> shift) : pqx_ring_fshr(v[i], v[i - 1], shift);
+    return pqx_emission(w & 65535u, pqx_k4_width(Q, P));
+}
+
+template<int Q, int I, int... J>
+PQX_RING_FN void pqx_span_k4(const uint32_t (&v)[pqx_span_size<Q>], uint32_t (&w)[8], std::integer_sequence<int, J...>)
+{
+    if constexpr (pqx_new_rate<Q>) ((w[J] = pqx_short_win<Q, 8 * I + J>(v)), ...);
+    else pqx_span_extract8<Q / 2, I>(v, w);
 }

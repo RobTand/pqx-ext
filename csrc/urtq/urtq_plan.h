@@ -1,7 +1,7 @@
 #pragma once
 
 // SPDX-License-Identifier: MIT
-// The URTQ serving plans of pqx_ext._urtq (ABI v1): host classes, bound in csrc/urtq/urtq_bind.cpp.
+// The URTQ serving plans of pqx_ext._urtq (ABIs 1 and 2): host classes, bound in csrc/urtq/urtq_bind.cpp.
 
 #include <map>
 #include <string>
@@ -33,6 +33,9 @@ public:
     std::map<std::string, int64_t> info() const;
 
 private:
+    friend class Urtq1LinearPlanV2;
+    Urtq1LinearPlan(bool v2, const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su,
+                    const std::vector<at::Tensor>& sv, const std::vector<int64_t>& rates, const std::vector<std::string>& act, bool grouped);
     struct Call;                                    // the checked operands of one call (urtq_host.cu)
     // The leaves that one pass serves: all leaves of a low-bit format, or adjacent leaves with their own A16 plan `a16`. A BLAS sum
     // can depend on the width of the operand, so an A16 pass computes every whole shared-su span that holds an A16 leaf. The A16
@@ -47,6 +50,7 @@ private:
     int act_[kUrtqMaxLeaves] = {};                   // UrtqActMode
     int32_t leaf_exp_[kUrtqMaxLeaves] = {};           // el of the FP8 and NVFP4 leaves
     int64_t stride_ = 0;                            // columns of an output row
+    bool v2_ = false;
     bool grouped_ = false;                          // x is [M, num_leaves K] and leaf i reads columns [i K, (i + 1) K)
     int64_t split_tile_cols_ = 0;                   // whole-plan 128-col tile count for split-K parity on A16 sub-plans
     void prepare(Call& c, const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias, int64_t width) const;
@@ -55,7 +59,7 @@ private:
     UrtqLeaf leaf_[kUrtqMaxLeaves] = {};            // the bound leaves, built once (group_begin: 64-column groups)
     UrtqLeaf tile_leaf_[kUrtqMaxLeaves] = {};       // the same with group_begin in 128-column tiles
     PqxEpiSpan planes_[kUrtqMaxSpans] = {};         // their byte spans, checked once
-    int device_ = 0, num_sms_ = 0, target_ = kUrtqTargetNone, total_groups_ = 0, k2_max_ = 0;
+    int device_ = 0, num_sms_ = 0, target_ = kUrtqTargetNone, total_groups_ = 0, k4_max_ = 0;
     UrtqSlots slots_;                               // SMs and concurrent blocks of the GEMV and small-MMA kernels (occupancy)
 };
 
@@ -72,6 +76,11 @@ public:
     std::vector<at::Tensor> resident_tensors() const;
 
 private:
+    friend class Urtq1MoePlanV2;
+    Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
+                 const std::vector<int64_t>& codec, const std::vector<int64_t>& rates, const std::vector<int64_t>& rotation,
+                 const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
+                 bool reference, bool round_expert_bf16);
     UrtqMoeShape moe_shape() const { return {H_, I_, topk_, E_, g2l_.numel(), R_, shared_su_mode_, reference_ != 0}; }
     std::vector<at::Tensor> trellises_, su_, sv_;
     at::Tensor g2l_, table_;                         // table_: exactly 48 E R + 4 E bytes: the entries, then the order
@@ -79,8 +88,26 @@ private:
     std::vector<uintptr_t> plane_end_max_;           // [i]: the largest end of planes_[0 .. i]
     bool writes_plane(const PqxEpiSpan& w) const;    // w overlaps a plane (O(log planes): run_into's check)
     int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
-    int device_ = 0, act_ = 0, shared_su_mode_ = 0, k2_max_ = 0;  // 0: distinct, 1: shared gate/up per expert, 2: shared across layer
+    int device_ = 0, act_ = 0, shared_su_mode_ = 0, k4_max_ = 0;  // 0: distinct, 1: shared gate/up per expert, 2: shared across layer
+    bool v2_ = false;
     bool staged_ = true;                             // every role URTQ: the decode kernels run the staged decode
     float limit_ = 0.0f;
     int reference_ = kUrtqMoeWeighted;               // UrtqMoeReference
+};
+
+class Urtq1LinearPlanV2 final : public Urtq1LinearPlan
+{
+public:
+    Urtq1LinearPlanV2(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
+                      const std::vector<std::string>& act, bool grouped, const std::vector<int64_t>& k4)
+        : Urtq1LinearPlan(true, trellises, su, sv, k4, act, grouped) {}
+};
+
+class Urtq1MoePlanV2 final : public Urtq1MoePlan
+{
+public:
+    Urtq1MoePlanV2(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
+                   const std::vector<int64_t>& codec, const std::vector<int64_t>& rotation, const at::Tensor& g2l, int64_t H, int64_t I,
+                   int64_t topk, const std::string& activation, double limit, bool reference, bool round_expert_bf16, const std::vector<int64_t>& k4)
+        : Urtq1MoePlan(true, trellises, su, sv, codec, k4, rotation, g2l, H, I, topk, activation, limit, reference, round_expert_bf16) {}
 };

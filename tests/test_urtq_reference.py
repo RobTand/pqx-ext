@@ -13,6 +13,8 @@ import argparse
 import hashlib
 import json
 import sys
+import runpy
+from pathlib import Path
 import time
 
 import numpy as np
@@ -358,6 +360,44 @@ def check_binding():
     import torch
     import pqx_ext
     P, none = pqx_ext.Urtq1MoePlan, ([], [], [], [], [], [], torch.zeros(1, dtype=torch.int64), 128, 128, 1)
+    versions = [pqx_ext, pqx_ext._urtq]
+    assert all(type(m.URTQ1_ABI_VERSION) is int and m.URTQ1_ABI_VERSION == 1 and m.URTQ1_ABI_VERSIONS == (1, 2) for m in versions)
+    one = torch.ones(16, dtype=torch.float16)
+    tr = lambda width: torch.zeros((1, 1, width), dtype=torch.int16)
+    def linear(q, width):
+        return pqx_ext.Urtq1LinearPlanV2([tr(width)], [one], [one], k4=[q])
+    def moe(q, width):
+        return pqx_ext.Urtq1MoePlanV2([tr(16), tr(width)], [one]*2, [one]*2, [1, 1], [0, 0],
+                                      none[6], 16, 16, 1, "relu2_no_mul", 0.0, k4=[4, q])
+    from pqx_ext import encode
+    ws = pqx_ext.urtq_trellis_search_workspace_bytes_k4
+    assert ws is encode.urtq_trellis_search_workspace_bytes_k4
+    assert refused(lambda: ws(1, 2), "incompatible")
+    assert refused(lambda: pqx_ext.Urtq1LinearPlanV2([tr(8)], [one], [one], [2]), "incompatible")
+    for q in (*range(-1, 36), 2**62):
+        valid = q in (2, 3, 5, 7) or q in {2*k for k in RATES}
+        for plan in (linear, moe):
+            if valid:
+                assert refused(lambda: plan(q, 4*q), "device tensor"), (plan, q)
+                assert refused(lambda: plan(q, 4*q+1), "trellis dim 2"), (plan, q)
+            else:
+                assert refused(lambda: plan(q, 16), "invalid k4"), (plan, q)
+        if valid:
+            expected = ((64*min(q, 4)+1)*4096 if q in (2, 3, 5, 7)
+                        else encode.urtq_trellis_search_workspace_bytes(1, q//2))
+            assert ws(257, k4=q) == 256*expected
+            assert ws(0, k4=q) == 0
+        else:
+            assert refused(lambda: ws(1, k4=q), "invalid k4")
+            assert refused(lambda: pqx_ext.urtq_pack_k4(one, one, k4=q), "invalid k4")
+            assert refused(lambda: pqx_ext.urtq_trellis_search_k4(*([one]*5), k4=q), "invalid k4")
+        if q not in RATES:
+            assert refused(lambda: pqx_ext.Urtq1LinearPlan([tr(16)], [one], [one], [q]), "k2 must")
+            assert refused(lambda: P([tr(16)]*2, [one]*2, [one]*2, [1]*2, [2, q], [0]*2, none[6],
+                                      16, 16, 1, "relu2_no_mul", 0.0), "k2 must")
+            assert refused(lambda: encode.urtq_trellis_search_workspace_bytes(1, q), "k2 must")
+            assert refused(lambda: encode.urtq_pack(one, q, one), "k2 must")
+            assert refused(lambda: encode.urtq_trellis_search(one, one, q, one, one, one), "k2 must")
     return {"signature: grouped": "grouped: bool = False" in pqx_ext.Urtq1LinearPlan.__init__.__doc__,
             "signature: reference": "reference: bool = False, round_expert_bf16: bool = True" in P.__init__.__doc__,
             "round_expert_bf16=False without reference": refused(lambda: P(*none, "silu", 0.0, round_expert_bf16=False), "needs reference=True"),
@@ -391,9 +431,32 @@ def check_refusals(gpu):
             "multi-leaf: column workspace": refused(lambda: multi.workspace_bytes(1, 4), "single-leaf plan")}
 
 
+def check_k4():
+    oracle = runpy.run_path(str(Path(__file__).with_name("urtq_oracle.py")))
+    golden = json.loads(Path(__file__).with_name("urtq_k4_vectors.json").read_text())
+    result = {}
+    for q in oracle["K4_RATES"]:
+        vector = oracle["vector_k4"](q)
+        if str(q) in golden:
+            assert vector == golden[str(q)], (q, vector)
+        wire = np.frombuffer(bytes.fromhex(vector["encoded_hex"]), "<u4")
+        if q not in oracle["K4_NEW"]:
+            legacy = codes(wire.view("<i2").reshape(1, 1, -1), q//2).astype("<f2")
+            assert hashlib.sha256(legacy.tobytes()).hexdigest() == vector["roundtrip_f16"]
+        result[f"k4={q}"] = True
+    search = oracle["search_k4"]
+    zero = np.zeros(256, dtype="f")
+    assert not search(zero, zero, 2).any()
+    for value in (np.nan, np.inf, -np.inf):
+        assert refused(lambda: search(zero + value, zero, 2), "invalid input")
+    assert refused(lambda: search(zero, zero-1, 3), "gain")
+    print("PQX 1.1 passed 18 rates and all five Gate 0 vectors")
+    return result
+
+
 def self_test():
     """Every check passes on the contract, and fails on each of its faults."""
-    res = {}
+    res = check_k4()
     for name, check in CHECKS.items():
         good = check(Model())
         res[f"{name}: the contract passes"] = all(good.values())

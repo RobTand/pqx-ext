@@ -26,9 +26,9 @@ void urtq_decode_tiles(UrtqTilesParams p)
     uint32_t v[4] = { 0u, 0u, 0u, 0u };
     if (id >= 0 && id < p.tiles_n)
     {
-        const uint32_t* tile = p.trellis + (static_cast<int64_t>(kt) * p.tiles_n + id) * 4 * p.k2;
+        const uint32_t* tile = p.trellis + (static_cast<int64_t>(kt) * p.tiles_n + id) * 2 * p.k4;
         __half2 cw[4];
-        URTQ_K2_SWITCH(p.k2, urtq_lane_cw<K2>(tile, lane, cw));
+        URTQ_K4_SWITCH(p.k4, urtq_lane_cw_k4<K4>(tile, lane, cw));
         #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = urtq_h2bits(cw[i]);
     }
@@ -49,18 +49,18 @@ void urtq_codeword(uint32_t* out)
 // One warp per (row m, request s): out[m, s] = column ids[s] (or ids[m, s]) of x W, mode F32. Lane l takes k tiles
 // kt = l >> 3 (mod 4) and the window pair l & 7 of the column: rows 2 (l & 7), + 1 at stream positions p, p + 1 with
 // p = 32 (c % 8) + 4 (c / 8) + 8 (pi % 4) + 2 (pi / 4). An invalid id writes negative infinity and reads nothing.
-template <int K2>
+template <int K4>
 __device__ __forceinline__ float urtq_column_sum(const UrtqColumnsParams& p, int64_t row, int id, int lane)
 {
     const int c = id & 15, pi = lane & 7, tiles_k = p.k / 16, tiles_n = p.leaf.n / 16;
-    const uint32_t meta = pqx_ring_pair_meta(K2, 32 * (c & 7) + 4 * (c >> 3) + 8 * (pi & 3) + 2 * (pi >> 2));
-    const uint32_t* col = p.leaf.trellis + static_cast<int64_t>(id >> 4) * 4 * K2;
+    const uint32_t meta = pqx_pair_meta_k4(K4, 32 * (c & 7) + 4 * (c >> 3) + 8 * (pi & 3) + 2 * (pi >> 2));
+    const uint32_t* col = p.leaf.trellis + static_cast<int64_t>(id >> 4) * 2 * K4;
     const uint16_t* xr = p.x + row * p.k + 2 * pi;
     float acc = 0.0f;
     for (int kt = lane >> 3; kt < tiles_k; kt += 4)
     {
         uint32_t wa, wb;
-        pqx_ring_pair<K2>(col + static_cast<int64_t>(kt) * tiles_n * 4 * K2, meta, wa, wb);
+        pqx_pair_k4(col + static_cast<int64_t>(kt) * tiles_n * 2 * K4, meta, wa, wb);
         const __half2 h = urtq_cw2(wa, wb);
         const int64_t k = 16 * static_cast<int64_t>(kt) + 2 * pi;
         acc = fmaf(__low2float(h), pqx_bf16_fmul_hw(urtq_h2f(xr[16 * static_cast<int64_t>(kt)], p.x_bf16), urtq_h2f(p.leaf.su[k], p.leaf.scale_bf16)), acc);
@@ -83,7 +83,7 @@ void urtq_columns(UrtqColumnsParams p)
         return;
     }
     float acc = 0.0f;
-    URTQ_K2_SWITCH(p.leaf.k2, acc = urtq_column_sum<K2>(p, row, id, lane));
+    URTQ_K4_SWITCH(p.leaf.k4, acc = urtq_column_sum<K4>(p, row, id, lane));
     #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc = pqx_bf16_fadd(acc, pqx_shfl_xor(acc, o));   // the same tree on every lane
     if (lane == 0) urtq_store_f32(p.out, w, pqx_bf16_fmul(acc, urtq_h2f(p.leaf.sv[id], p.leaf.scale_bf16)), p.bias, id, p.out_fmt);

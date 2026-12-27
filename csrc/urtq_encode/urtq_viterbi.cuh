@@ -4,7 +4,7 @@
 // Kernel F (M3 optimized) of pqx_ext._urtq_encode: bit-exact canonical URTQ trellis search.
 // Preserves 100% bit-identical FP16 metric arithmetic, tie-break, cut modes, and ABI Amendment B integrity
 // status bits (0x1 nonfinite, 0x2 exact FP16 cost overflow / unreachable boundary, 0x4 ring/prev overlap, 0x8 pack)
-// on both CUDA sm_121a and ROCm gfx1201, across the 14 rates (k2..k14, k16) and the 16-kernel roster.
+// on both CUDA sm_121a and ROCm gfx1201, across the 14 rates (k2..k14, k16) and four additional PQX 1.1 rates.
 //
 // M3 throughput optimizations (all strictly bit-preserving):
 //   1. Middle-bit shared-predecessor thread layout for k4..k10:
@@ -18,7 +18,7 @@
 //      (On ROCm gfx1201 where workgroup LDS <= 64 KiB, k5..k16 fit static ping-pong <= 50 KiB; k4 uses 32 KiB in-place.)
 //      k2 and k3 have 2^15 metrics (64 KiB) after an odd slot. sm_121a: k3 ping-pongs in 96 KiB, k2 runs in place in 64 KiB.
 //      gfx1201: both run in place in the full 64 KiB of LDS, so the block's scratch is a 4 KiB slice of the workspace.
-//   4. Cold exact overflow scan (urtq_vit_overflows): __forceinline__ (0 stack frame, exact 16-kernel roster).
+//   4. Cold exact overflow scan (urtq_vit_overflows): __forceinline__ (0 stack frame, exact roster).
 //   5. Persistent grid over tiles: gridDim.x <= resident blocks, history indexed by blockIdx.x (<= ~48-64 MiB active
 //      footprint stays hot in L2 / Infinity Cache) while keeping ABI workspace contract 100% monotone and backward-compatible.
 
@@ -123,7 +123,7 @@ constexpr size_t urtq_vit_dyn_smem_bytes()
 }
 
 // Exact cold overflow scan of all 65,536 states for one slot (called ONLY when risk[r] == 1).
-// Must be __forceinline__ to preserve 0 stack frames on CUDA and the exact 16-kernel disassembly roster on ROCm.
+// Must be __forceinline__ to preserve 0 stack frames on CUDA and the exact disassembly roster on ROCm.
 // Note: m_even is initialized at step == 0 before calling this, so metric[p] already holds 0/+Inf for starting states.
 template <int IN>
 __device__ __forceinline__ bool urtq_vit_overflows(uint32_t g, __half target, __half gain, const __half* metric)
@@ -529,6 +529,33 @@ __device__ __forceinline__ uint32_t urtq_vit_cand_fast(const uint8_t* hist, int 
     }
 }
 
+template<int N_A>
+__device__ __forceinline__ uint32_t urtq_terminal(uint32_t t, const __half* m_even, uint32_t* red)
+{
+    const int lane = t & 31;
+    uint32_t best = 0xFFFFFFFFu;
+    for (int e = static_cast<int>(t); e < N_A; e += kUrtqVitThreads)
+    {
+        const uint32_t vv = static_cast<uint32_t>(e) & 1023u;
+        const uint32_t rank = (urtq_brev5(vv >> 5) << 10) | (urtq_brev5(vv & 31u) << 5) | (static_cast<uint32_t>(e) >> 10);
+        best = urtq_umin(best, (static_cast<uint32_t>(__half_as_ushort(m_even[e])) << 16) | rank);
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) best = urtq_umin(best, pqx_shfl_xor(best, o));
+    if (lane == 0) red[t >> 5] = best;
+    __syncthreads();
+    if (t < 32u)
+    {
+        uint32_t bval = red[t];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) bval = urtq_umin(bval, pqx_shfl_xor(bval, o));
+        const uint32_t rank = bval & 65535u;
+        const uint32_t vv = (urtq_brev5(rank >> 10) << 5) | urtq_brev5((rank >> 5) & 31u);
+        return ((rank & 31u) << 10) | vv;
+    }
+    return 0;
+}
+
 template <int K2>
 __device__ __forceinline__ void urtq_vit_body(const UrtqVitParams& p)
 {
@@ -693,38 +720,11 @@ __device__ __forceinline__ void urtq_vit_body(const UrtqVitParams& p)
                 }
             }
 
-            if (roll)
-            {
-                uint32_t best = 0xFFFFFFFFu;
-                for (int e = static_cast<int>(t); e < N_A; e += kUrtqVitThreads)
-                {
-                    const uint32_t vv = static_cast<uint32_t>(e) & 1023u;
-                    const uint32_t rank = (urtq_brev5(vv >> 5) << 10) | (urtq_brev5(vv & 31u) << 5) | (static_cast<uint32_t>(e) >> 10);
-                    best = urtq_umin(best, (static_cast<uint32_t>(__half_as_ushort(m_even[e])) << 16) | rank);
-                }
-                #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) best = urtq_umin(best, pqx_shfl_xor(best, o));
-                if (lane == 0) red[t >> 5] = best;
-                __syncthreads();
-                if (t < 32u)
-                {
-                    uint32_t bval = red[t];
-                    #pragma unroll
-                    for (int o = 16; o > 0; o >>= 1) bval = urtq_umin(bval, pqx_shfl_xor(bval, o));
-                    const uint32_t rank = bval & 65535u;
-                    const uint32_t vv = (urtq_brev5(rank >> 10) << 5) | urtq_brev5((rank >> 5) & 31u);
-                    if (t == 0u)
-                    {
-                        pre = static_cast<int>(((rank & 31u) << 10) | vv);
-                        if ((bval >> 16) >= kUrtqHalfInf) atomicOr(bad_bits, kUrtqEncCost);
-                    }
-                }
-                __syncthreads();
-            }
+            if (roll) pre = urtq_terminal<N_A>(t, m_even, red);
             if (t == 0u)
             {
                 uint32_t e = static_cast<uint32_t>(pre);
-                if (!roll && __half_as_ushort(m_even[p.cut ? boundary(255) : e]) >= kUrtqHalfInf) atomicOr(bad_bits, kUrtqEncCost);
+                if (__half_as_ushort(m_even[p.cut ? boundary(255) : e]) >= kUrtqHalfInf) atomicOr(bad_bits, kUrtqEncCost);
                 for (int i = 255; i >= roll; --i)
                 {
                     const int r = (i + roll) & 255;
@@ -797,4 +797,186 @@ void urtq_codeword_book(uint16_t* out)
 {
     const uint32_t z = blockIdx.x * 256 + threadIdx.x;
     if (z < 1021u) out[z] = __half_as_ushort(__low2half(urtq_cw2_a(0x6400u + z, 0x6400u + z)));
+}
+
+// One thread reduces 32 / B consecutive destinations. Only the packed winners
+// survive the read barrier. The history has one word per thread per group.
+template<int A, int B, bool Repeat>
+__device__ __forceinline__ void urtq_group(uint32_t t, __half* m, const __half* data, const __half* gain,
+                                         uint32_t* hist, uint32_t* bad)
+{
+    constexpr int N = 32 / B;
+    const __half2 g = __half2half2(gain[0]), x = __half2half2(__hneg(data[0]));
+    uint32_t held[N / 2], word = 0, overflow = 0;
+    #pragma unroll
+    for (int j = 0; j < N; j += 2)
+    {
+        // Keep the compiler from hoisting a whole codebook across the tile loop.
+        uint32_t dest = t * N + j;
+        pqx_reg_fence(dest, word);
+        uint32_t lo = ~0u, hi = ~0u;
+        #pragma unroll 1
+        for (uint32_t c = 0; c < (1u << B); ++c)
+        {
+            const uint32_t s = (c << (16 - B)) | dest;
+            const __half prev = m[s >> A];
+            __half2 d = __hfma2(urtq_cw2(s, s + 1), g, x);
+            __half2 cost = __hfma2(d, d, __half2half2(prev));
+            if constexpr (Repeat)
+            {
+                d = __hfma2(urtq_cw2(pqx_phase(s), pqx_phase(s + 1)),
+                            __half2half2(gain[1]), __half2half2(__hneg(data[1])));
+                cost = __hfma2(d, d, cost);
+            }
+            const uint32_t a = __half_as_ushort(__low2half(cost)), b = __half_as_ushort(__high2half(cost));
+            overflow |= (a >= kUrtqHalfInf || b >= kUrtqHalfInf) && __half_as_ushort(prev) < kUrtqHalfInf;
+            lo = urtq_umin(lo, (a << B) | c);
+            hi = urtq_umin(hi, (b << B) | c);
+        }
+        held[j / 2] = (lo >> B) | ((hi >> B) << 16);
+        constexpr unsigned mask = (1u << B) - 1;
+        word |= ((lo & mask) | ((hi & mask) << B)) << (j * B);
+        pqx_sched_fence(word, overflow);
+    }
+    if (overflow) atomicOr(bad, kUrtqEncCost);
+    *hist = word;
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < N / 2; ++j)
+        reinterpret_cast<uint32_t*>(m)[t * (N / 2) + j] = held[j];
+    __syncthreads();
+}
+
+constexpr int urtq_groups(int q) { return q < 4 ? q : 4; }
+constexpr int64_t urtq_quarter_bytes(int q) { return (64 * urtq_groups(q) + 1) * kUrtqVitHistStep; }
+
+template<int Q, int J>
+__device__ __forceinline__ void urtq_group_at(uint32_t t, __half* m, const __half* data, const __half* gain,
+                                            uint32_t* h, uint32_t* bad)
+{
+    constexpr int P = Q == 2 ? 2 * J : J, Next = P + 1 + (pqx_k4_width(Q, P + 1) == 0);
+    urtq_group<pqx_k4_width(Q, P), pqx_k4_width(Q, Next), Next == P + 2>(
+        t, m, data + P, gain + P, h + J * kUrtqVitThreads + t, bad);
+}
+
+template<int Q>
+__device__ __forceinline__ void urtq_quarter_search(const UrtqVitParams& p)
+{
+    constexpr int G = urtq_groups(Q), N = 1 << (16 - pqx_k4_width(Q, 0));
+    extern __shared__ __align__(16) uint32_t dyn_smem[];
+    __half* const m = reinterpret_cast<__half*>(dyn_smem);
+    const uint32_t t = threadIdx.x;
+    uint8_t* const base = p.hist + blockIdx.x * urtq_quarter_bytes(Q);
+    auto* const hist = reinterpret_cast<uint32_t*>(base);
+    auto* const data = reinterpret_cast<__half*>(base + urtq_quarter_bytes(Q) - kUrtqVitHistStep);
+    auto* const gain = data + 256;
+    auto* const ring = reinterpret_cast<uint16_t*>(gain + 256);
+    auto* const red = reinterpret_cast<uint32_t*>(ring + 256);
+    auto* const bad = red + 32;
+    auto* const start = red + 33;
+
+    for (int64_t tile = blockIdx.x; tile < p.n_tiles; tile += gridDim.x)
+    {
+        if (!t) *bad = 0;
+        __syncthreads();
+        if (t < 256)
+        {
+            const float x = p.x[tile * 256 + t];
+            const uint16_t gb = p.gain[tile * 256 + t];
+            gain[t] = __ushort_as_half(gb);
+            data[t] = __float2half_rn(p.affine ? x : x * __half2float(gain[t]));
+            if (!isfinite(x) || urtq_half_nonfinite(gb) || ((gb & 0x8000u) && (gb & 0x7fffu)))
+                atomicOr(bad, kUrtqEncNonfinite);
+            else if (urtq_half_nonfinite(__half_as_ushort(data[t]))) atomicOr(bad, kUrtqEncCost);
+        }
+        __syncthreads();
+        // Do not turn an invalid input into a metric overflow in the recurrence.
+        if (*bad)
+        {
+            if (t < 256)
+            {
+                p.codes[tile * 256 + t] = 0;
+                p.values[tile * 256 + t] = __int_as_float(0x7FC00000);
+            }
+            if (!t) atomicOr(p.status, *bad);
+            __syncthreads();
+            continue;
+        }
+        for (int roll = 128; roll >= 0; roll -= 128)
+        {
+            const uint32_t boundary = roll ? 0 : *start;
+            for (unsigned e = t; e < N; e += kUrtqVitThreads)
+                m[e] = __ushort_as_half(roll || e == boundary ? 0 : kUrtqHalfInf);
+            __syncthreads();
+            #pragma unroll 1
+            for (int i = 0; i < 256; i += Q == 2 ? 2 : 4)
+            {
+                const int r = (i + roll) & 255;
+                auto* h = hist + (r * G / 4) * kUrtqVitThreads;
+                urtq_group_at<Q, 0>(t, m, data + r, gain + r, h, bad);
+                if constexpr (G >= 3) urtq_group_at<Q, 1>(t, m, data + r, gain + r, h, bad);
+                if constexpr (G >= 3) urtq_group_at<Q, 2>(t, m, data + r, gain + r, h, bad);
+                if constexpr (G == 4) urtq_group_at<Q, 3>(t, m, data + r, gain + r, h, bad);
+            }
+            uint32_t e = roll ? urtq_terminal<N>(t, m, red) : boundary;
+            if (!t)
+            {
+                if (__half_as_ushort(m[e]) >= kUrtqHalfInf) atomicOr(bad, kUrtqEncCost);
+                for (int r = 255 - roll; r >= 0; --r)
+                {
+                    const int a = pqx_k4_width(Q, r);
+                    if (!a) continue;
+                    const bool repeat = !pqx_k4_width(Q, r + 1);
+                    const int b = pqx_k4_width(Q, r + 1 + repeat);
+                    const int group = (r / 4) * G + (Q == 2 ? (r & 3) / 2 : r & 3);
+                    const uint32_t word = hist[group * kUrtqVitThreads + e * b / 32];
+                    const uint32_t c = (word >> ((e * b) & 31)) & ((1u << b) - 1);
+                    const uint32_t s = e | (c << (16 - b));
+                    ring[r] = s;
+                    if (repeat) ring[r + 1] = s;
+                    e = s >> a;
+                }
+                if (!roll && e != boundary) atomicOr(bad, kUrtqEncRing);
+                *start = e;
+            }
+            __syncthreads();
+        }
+        if (t < 256 && !urtq_ring_link(ring[t], ring[(t + 255) & 255], pqx_k4_width(Q, t)))
+            atomicOr(bad, kUrtqEncRing);
+        __syncthreads();
+        if (t < 256)
+        {
+            const uint32_t u = pqx_emission(ring[t], pqx_k4_width(Q, t));
+            p.codes[tile * 256 + t] = static_cast<int16_t>(ring[t]);
+            p.values[tile * 256 + t] = *bad ? __int_as_float(0x7FC00000) : __low2float(urtq_cw2(u, u));
+        }
+        if (!t && *bad) atomicOr(p.status, *bad);
+        __syncthreads();
+    }
+}
+
+#define URTQ_QUARTER(Q) \
+    __global__ __launch_bounds__(kUrtqVitThreads, 1) void urtq_viterbi_k4_q##Q(UrtqVitParams p) { urtq_quarter_search<Q>(p); }
+URTQ_QUARTER(2) URTQ_QUARTER(3) URTQ_QUARTER(5) URTQ_QUARTER(7)
+#undef URTQ_QUARTER
+
+__global__ __launch_bounds__(256)
+void urtq_pack_quarter(const uint16_t* windows, uint32_t* out, uint32_t* status, int64_t w0, int64_t words, int q)
+{
+    const int64_t w = w0 + static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (w >= words) return;
+    const uint16_t* win = windows + (w / (2 * q)) * 256;
+    const int begin = 32 * (w % (2 * q)), end = begin + 32;
+    uint32_t word = 0;
+    bool ok = true;
+    for (int i = 4 * (begin / q); i < 4 * ((end + q - 1) / q); ++i)
+    {
+        const int width = pqx_k4_width(q, i), pos = pqx_k4_end(q, i);
+        ok = ok && urtq_ring_link(win[i], win[(i + 255) & 255], width);
+        for (int j = 0; j < width; ++j)
+            if (pos + j >= begin && pos + j < end)
+                word = (word << 1) | ((win[i] >> (width - 1 - j)) & 1);
+    }
+    out[w] = word;
+    if (!ok) atomicOr(status, kUrtqEncPack);
 }

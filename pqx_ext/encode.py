@@ -10,7 +10,8 @@ zeroes it, and reads it once per batch before it uses or serializes the codes. A
 With None the call waits for its own status word and raises RuntimeError on a nonzero value."""
 import importlib
 
-__all__ = ("urtq_trellis_search", "urtq_trellis_search_workspace_bytes", "urtq_pack", "urtq_codeword_table")
+__all__ = ("urtq_trellis_search", "urtq_trellis_search_workspace_bytes", "urtq_pack", "urtq_codeword_table",
+           "urtq_trellis_search_k4", "urtq_trellis_search_workspace_bytes_k4", "urtq_pack_k4")
 
 
 def __getattr__(name):

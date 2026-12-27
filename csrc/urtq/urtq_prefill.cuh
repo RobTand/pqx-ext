@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 // The dequant-once routes of pqx_ext._urtq for many rows (urtq_tile_last_m): the trellis once into row-major W_f16
 // [N_strip, lda], then a dense FP16 GEMM with FP32 sums and the exact mode H16 epilogue.
-//   - urtq_dequant_nk: packed FP16x2 ALU (urtq1_cubic), 1 N-tile (16 cols, single leaf/k2) x 8 K-tiles (128 K elems) per
+//   - urtq_dequant_nk: packed FP16x2 ALU (urtq1_cubic), 1 N-tile (16 cols, single leaf/k4) x 8 K-tiles (128 K elems) per
 //     256-thread block, 4 KB bank-conflict-free shared memory, 256 B coalesced uint4 stores.
 //   - urtq_prefill_gemm: the GEMM with the epilogue fused in (CUDA).
 //   - urtq_h16_epilogue: the epilogue of the hipBLASLt route (HIP).
@@ -60,7 +60,7 @@ __device__ __forceinline__ UrtqLeaf urtq_prefill_pick_leaf(const UrtqLeaf (&leav
         l.sv = s ? leaves[i].sv : l.sv;
         l.n = s ? leaves[i].n : l.n;
         l.col_offset = s ? leaves[i].col_offset : l.col_offset;
-        l.k2 = s ? leaves[i].k2 : l.k2;
+        l.k4 = s ? leaves[i].k4 : l.k4;
         l.su_idx = s ? leaves[i].su_idx : l.su_idx;
         l.group_begin = s ? leaves[i].group_begin : l.group_begin;
         l.scale_bf16 = s ? leaves[i].scale_bf16 : l.scale_bf16;
@@ -68,12 +68,12 @@ __device__ __forceinline__ UrtqLeaf urtq_prefill_pick_leaf(const UrtqLeaf (&leav
     return l;
 }
 
-template <int K2>
+template <int K4>
 __device__ __forceinline__ void urtq_dequant_tile_to_smem(const uint32_t* tile, int lane, int kt_loc,
                                                          uint32_t (&s_w)[16][64])
 {
     __half2 cw[4];
-    urtq_lane_cw<K2>(tile, lane, cw);
+    urtq_lane_cw_k4<K4>(tile, lane, cw);
     const int c = lane >> 2;        // 0..7 -> rows c and c + 8
     const int r = lane & 3;         // 0..3 -> 4 half2 words per 8-elem chunk
     const int v0 = 2 * kt_loc;      // 8-elem chunk for k = 0..7
@@ -85,7 +85,7 @@ __device__ __forceinline__ void urtq_dequant_tile_to_smem(const uint32_t* tile, 
     s_w[c8][((v1 ^ c8) << 2) + r] = urtq_h2bits(cw[3]);
 }
 
-// Each 256-thread block decodes 1 N-tile (16 rows of W_f16, guaranteed single leaf & uniform k2) x 8 K-tiles
+// Each 256-thread block decodes 1 N-tile (16 rows of W_f16, guaranteed single leaf & uniform k4) x 8 K-tiles
 // (128 consecutive FP16 elements = 256 B per row) into bank-conflict-free 4 KB smem, then writes coalesced uint4s.
 __global__ __launch_bounds__(kUrtqThreads)
 void urtq_dequant_nk(UrtqPrefillDeqParams p)
@@ -108,8 +108,8 @@ void urtq_dequant_nk(UrtqPrefillDeqParams p)
         const int kt = kb_idx * 8 + warp;
         if (kt < p.tiles_k)
         {
-            const uint32_t* tile = L.trellis + (static_cast<int64_t>(kt) * tiles_n + nt_leaf) * 4 * L.k2;
-            URTQ_K2_SWITCH(L.k2, (urtq_dequant_tile_to_smem<K2>(tile, lane, warp, s_w)));
+            const uint32_t* tile = L.trellis + (static_cast<int64_t>(kt) * tiles_n + nt_leaf) * 2 * L.k4;
+            URTQ_K4_SWITCH(L.k4, (urtq_dequant_tile_to_smem<K4>(tile, lane, warp, s_w)));
         }
         __syncthreads();
         const int k_col = kb_idx * 128 + vec * 8;

@@ -223,7 +223,7 @@ union UrtqMmaSmem
     struct
     {
         __half a[PQX_HIP ? 2 : 3][BM][kUrtqMmaLd];  // RN16(q * 2^-e), [row][k] of a k step
-        uint4 tw[PQX_HIP ? 1 : 3][16][16];         // CUDA ring: tile wn + 4 kk of a k step, 16 B chunks (k2 <= 16)
+        uint4 tw[PQX_HIP ? 1 : 3][16][16];         // CUDA ring: tile wn + 4 kk of a k step, 16 B chunks (k4 <= 32)
     } s;
     float red[BM][kUrtqGroupCols];                  // the k-half 1 sums, after the K loop
 };
@@ -246,13 +246,13 @@ __device__ __forceinline__ void urtq_acc_pos(int lane, int j, int& r, int& c)
 #if PQX_HIP
 // gfx12 WMMA B: lane L holds column n = L % 16, k rows 8 (L / 16) .. + 7: the window pairs (2 pi, 2 pi + 1), pi = 4 (L / 16)
 // .. + 3, at stream positions 32 (n % 8) + 4 (n / 8) + 8 (pi % 4) + 2 (pi / 4) (two words and a funnel shift each)
-template <int K2>
+template <int K4>
 struct UrtqMmaWords
 {
     uint32_t u[8];
 };
 
-template <int K2>
+template <int K4>
 struct UrtqMmaMeta
 {
     uint32_t m[4];
@@ -260,26 +260,26 @@ struct UrtqMmaMeta
     {
         #pragma unroll
         for (int j = 0; j < 4; ++j)
-            m[j] = pqx_ring_pair_meta(K2, urtq_hip_wmma_b_stream_pos(lane, j));
+            m[j] = pqx_pair_meta_k4(K4, urtq_hip_wmma_b_stream_pos(lane, j));
     }
 };
 
-template <int K2>
-__device__ __forceinline__ void urtq_mma_load_b(const uint32_t* tile, const UrtqMmaMeta<K2>& mt, UrtqMmaWords<K2>& w)
+template <int K4>
+__device__ __forceinline__ void urtq_mma_load_b(const uint32_t* tile, const UrtqMmaMeta<K4>& mt, UrtqMmaWords<K4>& w)
 {
     #pragma unroll
     for (int j = 0; j < 4; ++j) { w.u[2 * j] = tile[mt.m[j] & 63u]; w.u[2 * j + 1] = tile[(mt.m[j] >> 6) & 63u]; }
 }
 
-template <int K2>
-__device__ __forceinline__ pqx_v8h urtq_mma_decode_b(const UrtqMmaWords<K2>& w, const UrtqMmaMeta<K2>& mt)
+template <int K4>
+__device__ __forceinline__ pqx_v8h urtq_mma_decode_b(const UrtqMmaWords<K4>& w, const UrtqMmaMeta<K4>& mt)
 {
     uint32_t h[4];
     #pragma unroll
     for (int j = 0; j < 4; ++j)
     {
         uint32_t wa, wb;
-        pqx_ring_pair_words<K2>(w.u[2 * j], w.u[2 * j + 1], mt.m[j], wa, wb);
+        pqx_pair_words_k4(w.u[2 * j], w.u[2 * j + 1], mt.m[j], wa, wb);
         h[j] = urtq_h2bits(urtq_cw2(wa, wb));
     }
     pqx_v8h b;
@@ -287,56 +287,56 @@ __device__ __forceinline__ pqx_v8h urtq_mma_decode_b(const UrtqMmaWords<K2>& w, 
     return b;
 }
 #else
-// m16n8k16 B: lane L = 4 g + t decodes its own 8 windows (urtq_lane_cw order): b0, b1 of n8 half 0, then of half 1
-template <int K2>
+// m16n8k16 B: lane L = 4 g + t decodes its own 8 windows (urtq_lane_cw_k4 order): b0, b1 of n8 half 0, then of half 1
+template <int K4>
 struct UrtqMmaWords
 {
-    PqxRingWords<K2> r;
+    PqxLaneWords<K4> r;
 };
 
-template <int K2>
+template <int K4>
 struct UrtqMmaMeta
 {
     uint32_t m, m3;
     __device__ __forceinline__ explicit UrtqMmaMeta(int lane)
-        : m(pqx_ring_lane_meta(K2, lane)), m3(K2 >= 14 ? pqx_ring_lane_meta(K2, lane, 3) : 0u) {}
+        : m(pqx_lane_meta_k4<K4>(lane)), m3(K4 >= 28 ? pqx_lane_meta_k4<K4>(lane, 3) : 0u) {}
 };
 
-template <int K2>
-__device__ __forceinline__ void urtq_mma_load_b(const uint32_t* tile, const UrtqMmaMeta<K2>& mt, UrtqMmaWords<K2>& w)
+template <int K4>
+__device__ __forceinline__ void urtq_mma_load_b(const uint32_t* tile, const UrtqMmaMeta<K4>& mt, UrtqMmaWords<K4>& w)
 {
-    pqx_ring_load<K2>(tile, mt.m, mt.m3, w.r);
+    pqx_load_k4<K4>(tile, mt.m, mt.m3, w.r);
 }
 
-template <int K2>
-__device__ __forceinline__ void urtq_mma_decode_b(const UrtqMmaWords<K2>& w, const UrtqMmaMeta<K2>& mt, uint32_t (&b)[4])
+template <int K4>
+__device__ __forceinline__ void urtq_mma_decode_b(const UrtqMmaWords<K4>& w, const UrtqMmaMeta<K4>& mt, uint32_t (&b)[4])
 {
     uint32_t win[8];
-    pqx_ring_extract8_words<K2>(w.r, mt.m, win, mt.m3);
+    pqx_words_k4<K4>(w.r, mt.m, win, mt.m3);
     #pragma unroll
     for (int i = 0; i < 4; ++i) b[i] = urtq_h2bits(urtq_cw2(win[2 * i], win[2 * i + 1]));
 }
 #endif
 
 // What a thread stages into shared memory per k step: A rows (16 B of 8 inputs each), and its warp's 2 tiles' words
-template <int BM, int K2>
+template <int BM, int K4>
 struct UrtqMmaStage
 {
     static constexpr int kRowsPerThread = (BM * 8 + kUrtqThreads - 1) / kUrtqThreads;   // 16 B loads of the BM x 64 step
     uint4 a[kRowsPerThread];
-    UrtqMmaWords<K2> w[2];
+    UrtqMmaWords<K4> w[2];
 };
 
 // Issue the global loads of k step kt0: A rows of urtq_row_exp, and the words of tiles (kt0 + 2 wk + h, wn)
-template <int BM, int K2>
+template <int BM, int K4>
 __device__ __forceinline__ void urtq_mma_fetch(const UrtqLinearParams& p, const UrtqLeaf& L, int64_t row0, int col0, int ntiles,
-                                               int tiles_n, int kt0, int kt_end, int wn, int wk, const UrtqMmaMeta<K2>& mt,
-                                               UrtqMmaStage<BM, K2>& st)
+                                               int tiles_n, int kt0, int kt_end, int wn, int wk, const UrtqMmaMeta<K4>& mt,
+                                               UrtqMmaStage<BM, K4>& st)
 {
     const int64_t kbase = 16 * static_cast<int64_t>(kt0) + 8 * (threadIdx.x & 7);
     const uint16_t* arow = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.lda + kbase;
     #pragma unroll
-    for (int i = 0; i < UrtqMmaStage<BM, K2>::kRowsPerThread; ++i)
+    for (int i = 0; i < UrtqMmaStage<BM, K4>::kRowsPerThread; ++i)
     {
         const int r = (threadIdx.x >> 3) + (kUrtqThreads / 8) * i;
         st.a[i] = make_uint4(0, 0, 0, 0);
@@ -349,15 +349,15 @@ __device__ __forceinline__ void urtq_mma_fetch(const UrtqLinearParams& p, const 
         {
             const int kt = kt0 + 2 * wk + h;
             if (kt < kt_end)
-                urtq_mma_load_b<K2>(L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + wn) * 4 * K2, mt, st.w[h]);
+                urtq_mma_load_b<K4>(L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + wn) * 2 * K4, mt, st.w[h]);
         }
 }
 
-template <int BM, int K2>
-__device__ __forceinline__ void urtq_mma_stage_a(UrtqMmaSmem<BM>& sm, int buf, const UrtqMmaStage<BM, K2>& st)
+template <int BM, int K4>
+__device__ __forceinline__ void urtq_mma_stage_a(UrtqMmaSmem<BM>& sm, int buf, const UrtqMmaStage<BM, K4>& st)
 {
     #pragma unroll
-    for (int i = 0; i < UrtqMmaStage<BM, K2>::kRowsPerThread; ++i)
+    for (int i = 0; i < UrtqMmaStage<BM, K4>::kRowsPerThread; ++i)
     {
         const int r = (threadIdx.x >> 3) + (kUrtqThreads / 8) * i;
         if (r < BM) *reinterpret_cast<uint4*>(&sm.s.a[buf][r][8 * (threadIdx.x & 7)]) = st.a[i];
@@ -373,8 +373,8 @@ template <int BM>
 constexpr int urtq_mma_stages() { return PQX_HIP ? 2 : 3; }
 
 // The MMAs of k tile kt0 + ks (ks = 2 wk + h) of one warp: B decoded from the tile words w, A from shared buffer abuf
-template <int BM, int K2>
-__device__ __forceinline__ void urtq_mma_ktile(const UrtqMmaWords<K2>& w, const UrtqMmaMeta<K2>& mt, const __half (&abuf)[BM][kUrtqMmaLd],
+template <int BM, int K4>
+__device__ __forceinline__ void urtq_mma_ktile(const UrtqMmaWords<K4>& w, const UrtqMmaMeta<K4>& mt, const __half (&abuf)[BM][kUrtqMmaLd],
                                                int ks, int lane, float (&acc)[BM / 16][8])
 {
     constexpr int MT = BM / 16;
@@ -382,7 +382,7 @@ __device__ __forceinline__ void urtq_mma_ktile(const UrtqMmaWords<K2>& w, const 
 #if defined(__GFX11__)
     // RDNA 3 / 3.5 (gfx11): each lane decodes half of K (k = 0..7 on lanes 0..15, k = 8..15 on lanes 16..31), then
     // exchanges with lane ^ 16 (same column lane & 15, warp-uniform active mask) to form the full half16 B operand.
-    const pqx_v8h b8 = urtq_mma_decode_b<K2>(w, mt);
+    const pqx_v8h b8 = urtq_mma_decode_b<K4>(w, mt);
     uint32_t bh[4], peer[4], b16[8];
     __builtin_memcpy(bh, &b8, sizeof bh);
     #pragma unroll
@@ -406,7 +406,7 @@ __device__ __forceinline__ void urtq_mma_ktile(const UrtqMmaWords<K2>& w, const 
         for (int i = 0; i < 8; ++i) acc[m][i] = c[i];
     }
 #else
-    const pqx_v8h b = urtq_mma_decode_b<K2>(w, mt);
+    const pqx_v8h b = urtq_mma_decode_b<K4>(w, mt);
     #pragma unroll
     for (int m = 0; m < MT; ++m)
     {
@@ -421,7 +421,7 @@ __device__ __forceinline__ void urtq_mma_ktile(const UrtqMmaWords<K2>& w, const 
 #endif
 #else
     uint32_t b[4];
-    urtq_mma_decode_b<K2>(w, mt, b);
+    urtq_mma_decode_b<K4>(w, mt, b);
     const int g = lane >> 2, t = lane & 3;
     #pragma unroll
     for (int m = 0; m < MT; ++m)
@@ -439,14 +439,14 @@ __device__ __forceinline__ void urtq_mma_ktile(const UrtqMmaWords<K2>& w, const 
 // The K loop at 16 rows on CUDA: k step j's A rows (BM x 8 chunks of 16 B) and the 16 tiles (wn, kk) are copied
 // by cp.async into ring slot j % 3, two steps ahead; zero chunks past M and past the slice. One barrier per step: the
 // copies of step j have landed and slot (j - 1) % S is read.
-template <int BM, int K2>
+template <int BM, int K4>
 __device__ __forceinline__ void urtq_mma_kloop(const UrtqLinearParams& p, const UrtqLeaf& L, UrtqMmaSmem<BM>& sm, int64_t row0,
                                                int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
                                                float (&acc)[BM / 16][8])
 {
     constexpr int S = 3;
     const int lane = threadIdx.x & 31;
-    const UrtqMmaMeta<K2> mt(lane);
+    const UrtqMmaMeta<K4> mt(lane);
     const int steps = (kt_end - kt_beg + 3) / 4;
     const uint16_t* arows = p.a16 + (static_cast<int64_t>(L.su_idx) * p.m + row0) * p.lda;
     const auto issue = [&](int j)
@@ -460,12 +460,14 @@ __device__ __forceinline__ void urtq_mma_kloop(const UrtqLinearParams& p, const 
             const bool ok = row0 + r < p.m && k < 16 * static_cast<int64_t>(kt_end);
             pqx_cp16z(&sm.s.a[slot][r][8 * (c & 7)], ok ? arows + urtq_a16_row_offset(r, p.lda) + k : p.a16, ok);
         }
-        if (threadIdx.x < 16 * K2)
+        constexpr int C = urtq_chunks<K4>;
+        if (threadIdx.x < 16 * C)
         {
-            const int t = threadIdx.x / K2, ch = threadIdx.x % K2, kt = kt0 + (t >> 2);
+            const int t = threadIdx.x / C, ch = threadIdx.x % C, kt = kt0 + (t >> 2);
             const bool ok = (t & 3) < ntiles && kt < kt_end;
-            const uint32_t* src = L.trellis + (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + (t & 3)) * 4 * K2 + 4 * ch;
-            pqx_cp16z(&sm.s.tw[slot][t][ch], ok ? src : L.trellis, ok);
+            const auto offset = (static_cast<int64_t>(kt) * tiles_n + col0 / 16 + (t & 3)) * C + ch;
+            urtq_copy_chunk<K4>(reinterpret_cast<UrtqChunk<K4>*>(sm.s.tw[slot][t]) + ch,
+                                reinterpret_cast<const UrtqChunk<K4>*>(L.trellis) + (ok ? offset : 0), ok);
         }
         pqx_cp_commit();
     };
@@ -483,40 +485,40 @@ __device__ __forceinline__ void urtq_mma_kloop(const UrtqLinearParams& p, const 
             {
                 const int ks = 2 * wk + h;
                 if (kt0 + ks >= kt_end) continue;
-                UrtqMmaWords<K2> w;
-                urtq_mma_load_b<K2>(reinterpret_cast<const uint32_t*>(sm.s.tw[slot][wn + 4 * ks]), mt, w);
-                urtq_mma_ktile<BM, K2>(w, mt, sm.s.a[slot], ks, lane, acc);
+                UrtqMmaWords<K4> w;
+                urtq_mma_load_b<K4>(reinterpret_cast<const uint32_t*>(sm.s.tw[slot][wn + 4 * ks]), mt, w);
+                urtq_mma_ktile<BM, K4>(w, mt, sm.s.a[slot], ks, lane, acc);
             }
     }
     pqx_cp_wait<0>();                                                 // no copy in flight when red reuses the ring
 }
 #else
-template <int BM, int K2>
+template <int BM, int K4>
 __device__ __forceinline__ void urtq_mma_kloop(const UrtqLinearParams& p, const UrtqLeaf& L, UrtqMmaSmem<BM>& sm, int64_t row0,
                                                int col0, int ntiles, int tiles_n, int kt_beg, int kt_end, int wn, int wk,
                                                float (&acc)[BM / 16][8])
 {
     const int lane = threadIdx.x & 31;
-    const UrtqMmaMeta<K2> mt(lane);
+    const UrtqMmaMeta<K4> mt(lane);
     if (kt_beg >= kt_end) return;
-    const auto step = [&](int kt0, int buf, UrtqMmaStage<BM, K2>& cur, UrtqMmaStage<BM, K2>& nxt) -> bool
+    const auto step = [&](int kt0, int buf, UrtqMmaStage<BM, K4>& cur, UrtqMmaStage<BM, K4>& nxt) -> bool
     {
         const bool more = kt0 + 4 < kt_end;
-        if (more) urtq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt0 + 4, kt_end, wn, wk, mt, nxt);
+        if (more) urtq_mma_fetch<BM, K4>(p, L, row0, col0, ntiles, tiles_n, kt0 + 4, kt_end, wn, wk, mt, nxt);
         if (wn < ntiles)
             #pragma unroll
             for (int h = 0; h < 2; ++h)
             {
                 const int ks = 2 * wk + h;
-                if (kt0 + ks < kt_end) urtq_mma_ktile<BM, K2>(cur.w[h], mt, sm.s.a[buf], ks, lane, acc);
+                if (kt0 + ks < kt_end) urtq_mma_ktile<BM, K4>(cur.w[h], mt, sm.s.a[buf], ks, lane, acc);
             }
-        if (more) urtq_mma_stage_a<BM, K2>(sm, buf ^ 1, nxt);
+        if (more) urtq_mma_stage_a<BM, K4>(sm, buf ^ 1, nxt);
         __syncthreads();                                              // the next buffer is staged; this one is read
         return more;
     };
-    UrtqMmaStage<BM, K2> s0{}, s1{};
-    urtq_mma_fetch<BM, K2>(p, L, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, mt, s0);
-    urtq_mma_stage_a<BM, K2>(sm, 0, s0);
+    UrtqMmaStage<BM, K4> s0{}, s1{};
+    urtq_mma_fetch<BM, K4>(p, L, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, mt, s0);
+    urtq_mma_stage_a<BM, K4>(sm, 0, s0);
     __syncthreads();
     for (int kt0 = kt_beg; ; kt0 += 8)
     {
@@ -548,7 +550,7 @@ __device__ __forceinline__ void urtq_mma_body(const UrtqLinearParams& p, int64_t
     for (int m = 0; m < MT; ++m)
         #pragma unroll
         for (int j = 0; j < 8; ++j) acc[m][j] = 0.0f;
-    URTQ_K2_SWITCH(L.k2, (urtq_mma_kloop<BM, K2>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, acc)));
+    URTQ_K4_SWITCH(L.k4, (urtq_mma_kloop<BM, K4>(p, L, sm, row0, col0, ntiles, tiles_n, kt_beg, kt_end, wn, wk, acc)));
     __syncthreads();                                                  // the K loop's A reads are done: red reuses a
     if (wk == 1)
         #pragma unroll
