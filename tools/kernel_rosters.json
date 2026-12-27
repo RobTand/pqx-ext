@@ -30,8 +30,6 @@
   "_Z15urtq_moe_gu_mma13UrtqMoeParams",
   "_Z15urtq_moe_reduce13UrtqMoeParams",
   "_Z15urtq_moe_rowexp13UrtqMoeParams",
-  "_Z16urtq_act_weightsILi1EEv13UrtqActParams",
-  "_Z16urtq_act_weightsILi2EEv13UrtqActParams",
   "_Z16urtq_act_weightsILi3EEv13UrtqActParams",
   "_Z16urtq_moe_down_lo13UrtqMoeParams",
   "_Z17urtq_decode_tiles15UrtqTilesParams",

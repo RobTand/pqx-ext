@@ -20,19 +20,19 @@
 // [tile of 128 rows][K step of 128][row][8]: a row-major layout costs one uncoalesced access per row and step (+37 ms of
 // 117 ms on the Qwen3-4B shapes). Needs urtq/urtq_prefill.cuh first.
 
+#include "urtq/urtq_act_decode.cuh"
+
 constexpr int kActTile = kUrtqActTile, kActGroup = kUrtqActGroup;
 static_assert(kActTile == 128 && kActGroup == 128, "the activation kernels require 128 channels per tile and scale group");
 constexpr int kActBadRow = 1 << 20;
 constexpr int kActWideRow = (1 << 20) + 1;
-__host__ __device__ constexpr float urtq_act_int_max(bool i4) { return i4 ? 7.0f : 127.0f; }
-__host__ __device__ constexpr float urtq_act_int_step(bool i4) { return i4 ? 0.8165f / 7.0f : 1.5068359375f / 127.0f; }   // d
 
 struct UrtqActParams
 {
     UrtqLeaf leaf[kUrtqMaxLeaves];                   // group_begin: first 128-column tile of the leaf
     int32_t leaf_exp[kUrtqMaxLeaves];               // el
     const uint16_t* x;                             // [m, k] BF16 or FP16
-    uint8_t *a, *w, *sa, *sw;                      // 8 bits: [num_a, m, ld], [tiles 128, ld]; 4 bits: half the bytes. NVFP4: num_a = 1
+    uint8_t *a, *w, *sa, *sw;                      // A: [num_a, m, ld]. Only 4-bit modes store W: [tiles 128, ld / 2].
                                                    // sa: INT8, INT4 FP32 s d [num_a, groups, urtq_act_rows_pad(m)]; sa, sw: NVFP4 block scales
     int16_t* sa_exp;                               // INT8, INT4 per-group exponent eg [num_a, groups, urtq_act_rows_pad(m)] for wide rows
     uint32_t* wide_flag;                           // INT8, INT4 device flag: nonzero iff any row took the exponent-safe wide path
@@ -43,13 +43,6 @@ struct UrtqActParams
 };
 
 // ---------------------------------------------------------------- number formats
-template <bool I4>
-__device__ __forceinline__ uint32_t urtq_act_int(float v)              // FP32 -> INT8 or INT4 bits, one RNE, saturating
-{
-    constexpr float top = urtq_act_int_max(I4);
-    return static_cast<uint32_t>(static_cast<int>(rintf(fminf(fmaxf(v, -top), top)))) & (I4 ? 15u : 255u);
-}
-
 __device__ __forceinline__ int urtq_ceil_log2(uint32_t b)               // of the bits of a finite FP32 > 0, subnormals too
 {
     return urtq_floor_log2(b) + ((b & (b >= 0x00800000u ? 0x7FFFFFu : b - 1u)) != 0u);
@@ -247,7 +240,8 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_weights(UrtqActParams p
 {
     constexpr int MODE = urtq_act_kernel_mode(SLOT, PQX_HIP != 0);
     constexpr bool FP4 = MODE == kActNvfp4, INT = urtq_act_is_int(MODE), I4 = MODE == kActInt4;
-    constexpr int KB = FP4 || I4 ? 8 : 16;                                   // bytes of a k tile in one operand row
+    static_assert(SLOT == 3);
+    constexpr int KB = 8;
     __shared__ __align__(16) uint8_t s_w[16][16 * KB];
     __shared__ __align__(16) uint8_t s_s[16][16];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, c = lane >> 2, t = lane & 3, tiles_k = p.k / 16, kbs = p.ld / 16;
@@ -311,13 +305,8 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_weights(UrtqActParams p
                 }
                 else
                 {
-                    const auto two = [](float a, float b) { return INT ? urtq_act_int<I4>(a) | (urtq_act_int<I4>(b) << (I4 ? 4 : 8)) : pqx_cvt_fp8x2(a, b); };
-                    if constexpr (I4) { row[t] = static_cast<uint8_t>(two(f[0], f[1])); row[t + 4] = static_cast<uint8_t>(two(f[2], f[3])); }
-                    else
-                    {
-                        *reinterpret_cast<uint16_t*>(row + 2 * t) = static_cast<uint16_t>(two(f[0], f[1]));
-                        *reinterpret_cast<uint16_t*>(row + 2 * t + 8) = static_cast<uint16_t>(two(f[2], f[3]));
-                    }
+                    row[t] = static_cast<uint8_t>(urtq_act_int<true>(f[0]) | (urtq_act_int<true>(f[1]) << 4));
+                    row[t + 4] = static_cast<uint8_t>(urtq_act_int<true>(f[2]) | (urtq_act_int<true>(f[3]) << 4));
                 }
             }
         }
@@ -401,8 +390,10 @@ struct UrtqActTile
     static constexpr int A_BYTES = BM * ROW, B_BYTES = BN * ROW, LD = BN + 8, MI = 4;
 #if !PQX_HIP
     static constexpr int NI = WN / 8, HR = 64, RS = THR / 4, MINB = MODE == kActInt8 && BN == 128 ? 1 : 2, SPLIT = kActTile / BN;
-    static constexpr int SLOTS = MODE == kActNvfp4 ? 2 : 3, STAGE_BYTES = A_BYTES + B_BYTES + (MODE == kActNvfp4 ? (BM + BN) * 8 : 0);
-    static constexpr int SMEM = SLOTS * STAGE_BYTES > HR * LD * 4 ? SLOTS * STAGE_BYTES : HR * LD * 4;
+    static constexpr int STAGE_BYTES = A_BYTES + B_BYTES + (MODE == kActNvfp4 ? (BM + BN) * 8 : 0);
+    static constexpr int PIPE = 2 * STAGE_BYTES + (MODE == kActNvfp4 ? 0 : B_BYTES);
+    static constexpr int SMEM = PIPE > HR * LD * 4 ? PIPE : HR * LD * 4;
+    static_assert(SMEM <= 48 * 1024);
 #else
     static constexpr int NI = WN / 16, HR = BN > 128 ? 16 : 32, SMEM = 0;
 #endif
@@ -410,7 +401,7 @@ struct UrtqActTile
 
 #if !PQX_HIP
 // CUDA uses the same swizzle and ldmatrix addresses for 64 8-bit or 128 E2M1 values per K step.
-// FP8 and NVFP4 use two blocks per SM (48 and 36 KiB). INT8 keeps both INT32 and FP32 sums.
+// Two stages hold A and the compressed words. The warps share one decoded B tile.
 template <int MODE>
 __device__ __forceinline__ void urtq_act_mma(uint32_t (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sa, uint32_t sb)
 {
@@ -433,7 +424,7 @@ __global__ __launch_bounds__(UrtqActTile<SLOT>::THR, UrtqActTile<SLOT>::MINB) vo
     using G = UrtqActTile<SLOT>;
     extern __shared__ __align__(128) uint8_t smem[];
     constexpr bool FP4 = MODE == kActNvfp4, I8 = MODE == kActInt8;
-    constexpr int BM = G::BM, BN = G::BN, THR = G::THR, ROW = G::ROW, SLOTS = G::SLOTS, MI = G::MI, NI = G::NI, RS = G::RS, LD = G::LD, HR = G::HR, SPLIT = G::SPLIT;
+    constexpr int BM = G::BM, BN = G::BN, THR = G::THR, ROW = G::ROW, MI = G::MI, NI = G::NI, RS = G::RS, LD = G::LD, HR = G::HR, SPLIT = G::SPLIT;
     constexpr int GM = 1024 / BM;  // Keep about 1,024 operand rows in L2 across columns.
     const int grid_m = (p.m + BM - 1) / BM, bid = blockIdx.x, gb = GM * SPLIT * p.tiles_n, first_m = bid / gb * GM, cur_gm = min(grid_m - first_m, GM);
     const int m0 = (first_m + bid % gb % cur_gm) * BM, tc = bid % gb / cur_gm, tn = tc / SPLIT, li = urtq_act_leaf_of_tile(p, tn);
@@ -443,8 +434,6 @@ __global__ __launch_bounds__(UrtqActTile<SLOT>::THR, UrtqActTile<SLOT>::MINB) vo
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(smem)), dst = sbase + r_t * ROW + ((ch ^ ((r_t >> 1) & 3)) << 4);
     const int64_t a_first = FP4 ? 0 : static_cast<int64_t>(L.su_idx) * p.m;
     const uint8_t* pa = p.a + (a_first + min(m0 + r_t, p.m - 1)) * rb + ch * 16;
-    const uint8_t* pb = p.w + (static_cast<int64_t>(tn) * kActTile + cs + min(r_t, max(L.n - n0, 1) - 1)) * rb + ch * 16;
-    const uint8_t* ps = (tid < BM / 2 ? p.sa + static_cast<int64_t>(m0) * (p.ld / 16) : p.sw + static_cast<int64_t>(tn) * kActTile * (p.ld / 16)) + tid % (BM / 2) * 16;
     const auto issue = [&](int j, uint32_t slot)
     {
         if (j >= steps) return;
@@ -454,32 +443,51 @@ __global__ __launch_bounds__(UrtqActTile<SLOT>::THR, UrtqActTile<SLOT>::MINB) vo
             const bool oa = m0 + r_t + RS * i < p.m;
             pqx_cp16z_u32(dst + slot + RS * i * ROW, pa + (oa ? static_cast<int64_t>(RS * i) * rb : 0) + j * ROW, oa);
         }
-        #pragma unroll
-        for (int i = 0; i < (BN + RS - 1) / RS; ++i)
-        {
-            const bool ob = n0 + r_t + RS * i < L.n;
-            pqx_cp16z_u32(dst + slot + G::A_BYTES + RS * i * ROW, pb + (ob ? static_cast<int64_t>(RS * i) * rb : 0) + j * ROW, ob);
-        }
         if constexpr (FP4)
+        {
+            #pragma unroll
+            for (int i = 0; i < BN / RS; ++i)
+            {
+                const int r = r_t + RS * i;
+                const bool ob = n0 + r < L.n;
+                const auto* pb = p.w + (static_cast<int64_t>(tn) * kActTile + (ob ? r : 0)) * rb;
+                pqx_cp16z_u32(dst + slot + G::A_BYTES + RS * i * ROW, pb + ch * 16 + j * ROW, ob);
+            }
+            const uint8_t* ps = (tid < BM / 2 ? p.sa + static_cast<int64_t>(m0) * (p.ld / 16) : p.sw + static_cast<int64_t>(tn) * kActTile * (p.ld / 16)) + tid % (BM / 2) * 16;
             if (tid < (BM + BN) / 2) pqx_cp16z_u32(sbase + slot + G::A_BYTES + G::B_BYTES + tid * 16, ps + j * (kActTile * 8), true);
+        }
+        else
+        {
+            #pragma unroll
+            for (int x = tid; x < G::B_BYTES / 16; x += THR)
+            {
+                const auto* src = urtq_act_chunk<BN>(L, n0, p.k, j, x);
+                if (src) pqx_cp16z_u32(sbase + slot + G::A_BYTES + x * 16, src, true);
+            }
+        }
     };
 
     uint32_t acc[MI][NI][4];                                           // FP32 bits, or INT32
     float sum[I8 ? MI : 1][I8 ? NI : 1][4];                            // INT8: the finished groups
     #pragma unroll
     for (int i = 0; i < MI * NI * 4; ++i) { acc[i / (NI * 4)][i / 4 % NI][i & 3] = 0u; if constexpr (I8) sum[i / (NI * 4)][i / 4 % NI][i & 3] = 0.0f; }
-    #pragma unroll
-    for (int j = 0; j < SLOTS - 1; ++j) { issue(j, j * G::STAGE_BYTES); pqx_cp_commit(); }
-    pqx_cp_wait<SLOTS - 2>();
+    issue(0, 0); pqx_cp_commit();
+    pqx_cp_wait<0>();
     __syncthreads();
     const int sw = (lane >> 1) & 3, ya = (lane >> 4) ^ sw, yb = ((lane >> 3) & 1) ^ sw, g = lane >> 2, t = lane & 3;
-    uint32_t cur = 0, next = (SLOTS - 1) * G::STAGE_BYTES;
     #pragma unroll 1
-    for (int j = 0; j < steps; ++j, next = cur, cur = cur == (SLOTS - 1) * G::STAGE_BYTES ? 0 : cur + G::STAGE_BYTES)
+    for (int j = 0; j < steps; ++j)
     {
-        issue(j + SLOTS - 1, next); pqx_cp_commit();                   // the slot of step j - 1, last read before the barrier
+        const uint32_t cur = (j & 1) * G::STAGE_BYTES;
+        issue(j + 1, G::STAGE_BYTES - cur); pqx_cp_commit();
+        const uint32_t b = FP4 ? cur + G::A_BYTES : 2 * G::STAGE_BYTES;
+        if constexpr (!FP4)
+        {
+            urtq_act_decode_b<BN, I8>(L, n0, p.k, j, tid, reinterpret_cast<const uint32_t*>(smem + cur + G::A_BYTES), smem + b);
+            __syncthreads();
+        }
         const uint32_t a_off = sbase + cur + (wm * G::WM + (lane & 15)) * ROW;
-        const uint32_t b_off = sbase + cur + G::A_BYTES + (wn * G::WN + ((lane >> 4) << 3) + (lane & 7)) * ROW;
+        const uint32_t b_off = sbase + b + (wn * G::WN + ((lane >> 4) << 3) + (lane & 7)) * ROW;
         const uint32_t* s = reinterpret_cast<const uint32_t*>(smem + cur + G::A_BYTES + G::B_BYTES);
         #pragma unroll
         for (int kh = 0; kh < 2; ++kh)
@@ -520,10 +528,9 @@ __global__ __launch_bounds__(UrtqActTile<SLOT>::THR, UrtqActTile<SLOT>::MINB) vo
                         }
                     }
             }
-        pqx_cp_wait<SLOTS - 2>();
+        pqx_cp_wait<0>();
         __syncthreads();
     }
-    pqx_cp_wait<0>();
     const auto value = [&](int mi, int n, int i) { if constexpr (I8) return sum[mi][n][i]; else return __uint_as_float(acc[mi][n][i]); };
 
     // epilogue: warp row wm owns 64 rows, so the FP32 sums go through shared memory in BM / 64 passes
@@ -571,7 +578,8 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_gemm(UrtqActParams p)
     using G = UrtqActTile<SLOT>;
     constexpr bool INT = urtq_act_is_int(MODE), I4 = MODE == kActInt4;
     constexpr int BM = G::BM, BN = G::BN, ROW = G::ROW, MI = G::MI, NI = G::NI, LD = G::LD, HR = G::HR, NA = BM * 4 / G::THR, NW = BN * 4 / G::THR;
-    __shared__ __align__(16) union { struct { uint8_t a[BM * ROW], b[BN * ROW]; } o; float s[HR * LD]; } lds;
+    __shared__ __align__(16) union { struct { uint8_t a[BM * ROW], b[BN * ROW]; uint32_t raw[I4 ? 1 : BN * ROW / 4]; } o; float s[HR * LD]; } lds;
+    static_assert(sizeof(lds) <= 64 * 1024);
     constexpr int GM = 1024 / BM;
     const int cols = p.tiles_n * kActTile / 128, grid_n = BN == 256 ? (cols + 1) / 2 : cols;      // 256 columns: two neighbour 128-column tiles
     const int grid_m = (p.m + BM - 1) / BM, bid = blockIdx.x, gb = GM * grid_n, first_m = bid / gb * GM, cur_gm = min(grid_m - first_m, GM);
@@ -585,7 +593,6 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_gemm(UrtqActParams p)
     const int n0 = (tn - L.group_begin) * kActTile;
     const int64_t a_first = static_cast<int64_t>(L.su_idx) * p.m;
     const uint8_t* ga = p.a + (a_first + m0) * rb;
-    const uint8_t* gw = p.w + static_cast<int64_t>(tn) * kActTile * rb;
     urtq_v4u va[NA], vb[NW];
     const auto fetch = [&](int j)
     {
@@ -597,14 +604,27 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_gemm(UrtqActParams p)
         #pragma unroll
         for (int i = 0; i < NA; ++i) { const int r = r_t + G::THR / 4 * i; va[i] = load(ga, i, m0 + r < p.m); }
         #pragma unroll
-        for (int i = 0; i < NW; ++i) { const int r = r_t + G::THR / 4 * i; vb[i] = load(gw, i, n0 + r < L.n); }
+        for (int i = 0; i < NW; ++i)
+        {
+            if constexpr (I4) vb[i] = load(p.w + static_cast<int64_t>(tn) * kActTile * rb, i, n0 + r_t + G::THR / 4 * i < L.n);
+            else
+            {
+                const auto* src = urtq_act_chunk<BN>(L, n0, p.k, j, tid + G::THR * i);
+                vb[i] = src ? *reinterpret_cast<const urtq_v4u*>(src) : urtq_v4u{};
+            }
+        }
     };
     const auto stage = [&]()                                           // the swizzle spreads the 16 rows of a WMMA over the LDS banks
     {
         #pragma unroll
         for (int i = 0; i < NA; ++i) { const int r = r_t + G::THR / 4 * i; *reinterpret_cast<urtq_v4u*>(lds.o.a + r * ROW + urtq_tile_slot(r, ch) * 16) = va[i]; }
         #pragma unroll
-        for (int i = 0; i < NW; ++i) { const int r = r_t + G::THR / 4 * i; *reinterpret_cast<urtq_v4u*>(lds.o.b + r * ROW + urtq_tile_slot(r, ch) * 16) = vb[i]; }
+        for (int i = 0; i < NW; ++i)
+        {
+            const int r = r_t + G::THR / 4 * i;
+            if constexpr (I4) *reinterpret_cast<urtq_v4u*>(lds.o.b + r * ROW + urtq_tile_slot(r, ch) * 16) = vb[i];
+            else reinterpret_cast<urtq_v4u*>(lds.o.raw)[tid + G::THR * i] = vb[i];
+        }
     };
     UrtqActAcc<SLOT> acc[MI][NI];
     pqx_v8f sum[INT ? MI : 1][INT ? NI : 1];
@@ -617,6 +637,11 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_gemm(UrtqActParams p)
     for (int j = 0; j < steps; ++j)
     {
         if (!I4 && j + 1 < steps) fetch(j + 1);                        // INT4: after the WMMAs, which need its 16 VGPRs
+        if constexpr (!I4)
+        {
+            urtq_act_decode_b<BN, INT>(L, n0, p.k, j, tid, lds.o.raw, lds.o.b);
+            __syncthreads();
+        }
         pqx_sched_barrier();
         #pragma unroll
         for (int kt = 0; kt < 4; ++kt)
@@ -689,19 +714,18 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_wide_fixup(UrtqActParam
     const int groups = urtq_act_groups(p.ld);
     const int64_t rows_pad = urtq_act_rows_pad(p.m);
     const int64_t row_bytes = i4 ? p.ld / 2 : p.ld;
-    const int64_t total = static_cast<int64_t>(p.num_leaves) * p.m;
     const bool f32 = p.out_fmt == kUrtqOutF32, bf = p.out_fmt == kUrtqOutBF16;
-    for (int64_t b = blockIdx.x; b < total; b += gridDim.x)
+    // A separate grid dimension keeps leaf selection outside the row loop and avoids scalar spills on RDNA.
+    const int li = blockIdx.y;
+    const UrtqLeaf L = urtq_act_leaf(p, li);
+    for (int row = blockIdx.x; row < p.m; row += gridDim.x)
     {
-        const int li = static_cast<int>(b / p.m), row = static_cast<int>(b % p.m);
         if (p.row_exp[static_cast<int64_t>(li) * p.m + row] != kActWideRow) continue;
-        const UrtqLeaf L = urtq_act_leaf(p, li);
         const uint8_t* a_row = p.a + (static_cast<int64_t>(L.su_idx) * p.m + row) * row_bytes;
         const float* sa_base = reinterpret_cast<const float*>(p.sa) + static_cast<int64_t>(L.su_idx) * groups * rows_pad + row;
         const int16_t* se_base = p.sa_exp + static_cast<int64_t>(L.su_idx) * groups * rows_pad + row;
         for (int col = threadIdx.x; col < L.n; col += kUrtqThreads)
         {
-            const uint8_t* w_row = p.w + (static_cast<int64_t>(L.group_begin) * kActTile + col) * row_bytes;
             double acc = 0.0;
             for (int g = 0; g < groups; ++g)
             {
@@ -712,7 +736,7 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_wide_fixup(UrtqActParam
                 if (i4)
                 {
                     const uint8_t* ag = a_row + g * (kActGroup / 2);
-                    const uint8_t* wg = w_row + g * (kActGroup / 2);
+                    const uint8_t* wg = p.w + (static_cast<int64_t>(L.group_begin) * kActTile + col) * row_bytes + g * (kActGroup / 2);
                     for (int t = 0; t < kActGroup / 2; ++t)
                     {
                         const uint32_t av = ag[t], wv = wg[t];
@@ -724,9 +748,7 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_wide_fixup(UrtqActParam
                 else
                 {
                     const int8_t* ag = reinterpret_cast<const int8_t*>(a_row + g * kActGroup);
-                    const int8_t* wg = reinterpret_cast<const int8_t*>(w_row + g * kActGroup);
-                    for (int t = 0; t < kActGroup; ++t)
-                        dot += static_cast<int32_t>(ag[t]) * static_cast<int32_t>(wg[t]);
+                    dot = urtq_act_wide_dot(L, p.k, col, g, ag);
                 }
                 if (dot != 0) acc += ldexp(static_cast<double>(dot) * static_cast<double>(mant), eg);
             }

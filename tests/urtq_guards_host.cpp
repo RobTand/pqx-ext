@@ -155,10 +155,10 @@ static void qkv_workspace()
     leaf[1].su_idx = 1;
     leaf[2].su_idx = 2;
     const struct { int target, m, a16, fp8, i8, four; } cases[] = {
-        {kUrtqTargetSm121a, 2048, 26763264, 31481856, 32071936, 13000704},
-        {kUrtqTargetSm121a, 4096, 93634560, 44089344, 45269248, 15384576},
-        {kUrtqTargetGfx1201, 2048, 142368768, 31481856, 32071936, 16343296},
-        {kUrtqTargetGfx1201, 4096, 169132032, 44089344, 45269248, 23249152}};
+        {kUrtqTargetSm121a, 2048, 26763264, 12607488, 13197568, 13000704},
+        {kUrtqTargetSm121a, 4096, 93634560, 25214976, 26394880, 15384576},
+        {kUrtqTargetGfx1201, 2048, 142368768, 12607488, 13197568, 16343296},
+        {kUrtqTargetGfx1201, 4096, 169132032, 25214976, 26394880, 23249152}};
     for (const auto& c : cases)
     {
         const bool hip = c.target == kUrtqTargetGfx1201;
@@ -179,11 +179,9 @@ static void qkv_workspace()
         for (const auto& [mode, bytes] : {std::pair<int, int>{kActFp8, c.fp8}, {kActInt8, c.i8}, {four, c.four}})
         {
             const UrtqLinearRun r{mode, ids, 3};
-            // At M == K the CUDA A16 tile needs no decoded weights. A single FP8 or INT8 run holds all three weights.
-            const bool smaller = hip || c.m > s.K || mode == four;
             std::printf("#25 target=%d M=%d %s ", c.target, c.m, kActNames[mode]);
             expect(!urtq_linear_workspace_bytes(s, slots, leaf, &r, 1, c.m, -1, low) && low == bytes &&
-                   (low < a16) == smaller && pool_ok(low), "exact QKV bytes and 2048 rows per MoE pass");
+                   low < a16 && pool_ok(low), "exact QKV bytes and 2048 rows per MoE pass");
         }
     }
 }
@@ -208,14 +206,17 @@ static void activation_workspace()
             const UrtqLinearRun r{mode, ids, 3};
             const bool nv = mode == kActNvfp4, integer = mode == kActInt8 || mode == kActInt4;
             const int tiles = hip ? 8 : 6, grid = hip ? (integer ? 24 : 12) : mode == kActInt8 ? 36 : 18;
-            const int w = nv ? 36352 : mode == kActInt4 ? 69120 : 134912;
-            const int sa = w + tiles * (mode == four ? 16384 : 32768), sw = sa + (nv || integer ? 6144 : 0);
+            const int w = nv ? 36352 : mode == kActInt4 ? 69120 : 0;
+            const int sa = w ? w + tiles * 16384 : 134912, sw = sa + (nv || integer ? 6144 : 0);
             const int exp = sw + (nv ? 12288 : 0), flag = exp + (integer ? 3072 : 0);
             expect(!urtq_act_layout(s, leaf, r, slots.target, 257, l) && l.ld == 256 && l.tiles_n == tiles && l.grid == grid &&
                    l.tile[0] == 0 && l.tile[1] == (hip ? 2 : 1) && l.tile[2] == (hip ? 4 : 3) && l.num_a == (nv ? 1 : 2) &&
                    !l.su[0] && l.su[1] == !nv && !l.su[2] && l.a == 3328 && l.w == w && l.sa == sa && l.sw == sw &&
                    l.sa_exp == exp && l.wide_flag == flag && l.total == flag + (integer ? 256 : 0),
                    "257 rows: exact padded operand, tile, group scale, exponent and flag offsets");
+            const int old_total = mode == kActFp8 ? (hip ? 397056 : 331520) : (hip ? 406528 : 340992);
+            expect(mode == four ? l.w > 0 : l.w == 0 && old_total - l.total == (hip ? 262144 : 196608),
+                   "only 4-bit modes reserve W. FP8 and INT8 remove the whole padded matrix");
             const char* why;
             int64_t prev = 0, floor = 0;
             bool ok = true;

@@ -55,6 +55,7 @@ and one cubic polynomial without reading any codebook table.
   - `run_into(x, out, work, bias=None)`: `M <= 8` rows use mode F32; larger batches use mode H16 (fused tiles up to
     `info()["tile_last_m"]`, then dequant-once dense/BLAS strips) or optional low-bit prefill activation formats
     (`bf16`, `fp8_e4m3`, `int8`, `nvfp4`, `iu4`) above 256 rows on native targets (`sm_121a`, `gfx1201`).
+    FP8 and INT8 prefill decode weights in the matrix tile. Only the 4-bit formats need a separate weight buffer.
   - `columns_into(x, ids, out, work, bias=None)` selects output columns in mode F32. Invalid IDs give `-inf`.
     This call and `workspace_bytes(rows, selected)` with `selected >= 0` require one leaf and `grouped=False`.
   - `decode_tiles_into(tile_ids, out)`: unscaled FP16 codewords `[G, K, 16]`, bit-exact (invalid id yields zeros).

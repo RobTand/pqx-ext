@@ -922,7 +922,7 @@ void Urtq1LinearPlan::run_low(const Run& r, const Call& c, uint8_t* wb, const Ur
     p.num_a = l.num_a;
     p.x = c.p.x; p.x_bf16 = c.p.x_bf16; p.bias = c.p.bias; p.out = c.p.out; p.out_fmt = c.p.out_fmt; p.n_total = c.p.n_total;
     p.m = c.p.m; p.k = c.p.k; p.ld = l.ld;
-    p.row_exp = reinterpret_cast<int32_t*>(wb); p.a = wb + l.a; p.w = wb + l.w; p.sa = wb + l.sa; p.sw = wb + l.sw;
+    p.row_exp = reinterpret_cast<int32_t*>(wb); p.a = wb + l.a; p.w = l.w ? wb + l.w : nullptr; p.sa = wb + l.sa; p.sw = wb + l.sw;
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = urtq_stream(device_);
     if (urtq_act_is_int(r.mode))
@@ -936,14 +936,18 @@ void Urtq1LinearPlan::run_low(const Run& r, const Call& c, uint8_t* wb, const Ur
 #endif
     }
     const unsigned rows = static_cast<unsigned>(urtq_grid1d(static_cast<int64_t>(p.num_a) * p.m));
-    const unsigned decodes = static_cast<unsigned>(urtq_grid1d(static_cast<int64_t>(p.tiles_n) * (kActTile / 16) * urtq_cdiv(l.ld / 16, 16)));
-    const unsigned fixups = static_cast<unsigned>(urtq_grid1d(static_cast<int64_t>(p.num_leaves) * p.m));
+    if (urtq_act_is4(r.mode))
+    {
+        const unsigned decodes = static_cast<unsigned>(urtq_grid1d(static_cast<int64_t>(p.tiles_n) * (kActTile / 16) * urtq_cdiv(l.ld / 16, 16)));
+        const auto weights_fn = urtq_act_weights<3>;
+        weights_fn<<<decodes, kUrtqThreads, 0, st>>>(p); urtq_launched(who);
+    }
+    const dim3 fixups(static_cast<unsigned>(urtq_grid1d(p.m)), p.num_leaves);
     const auto launch = [&](auto m)
     {
         constexpr int SLOT = decltype(m)::value, MODE = urtq_act_kernel_mode(SLOT, PQX_HIP != 0);
         using G = UrtqActTile<SLOT>;
-        const auto weights_fn = urtq_act_weights<SLOT>, rows_fn = urtq_act_rows<SLOT>, gemm_fn = urtq_act_gemm<SLOT>;
-        weights_fn<<<decodes, kUrtqThreads, 0, st>>>(p); urtq_launched(who);
+        const auto rows_fn = urtq_act_rows<SLOT>, gemm_fn = urtq_act_gemm<SLOT>;
         rows_fn<<<rows, kUrtqThreads, 0, st>>>(p); urtq_launched(who);
         gemm_fn<<<static_cast<unsigned>(l.grid), G::THR, G::SMEM, st>>>(p);
         if constexpr (urtq_act_is_int(MODE))

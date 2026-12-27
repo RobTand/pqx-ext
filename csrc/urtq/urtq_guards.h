@@ -671,8 +671,9 @@ static inline const char* urtq_act_layout(const UrtqShape& s, const UrtqLeaf* le
     const int64_t div = urtq_act_is4(r.mode) ? 2 : 1, padded = urtq_act_rows_pad(M);
     const int64_t scales = l.num_a * padded * urtq_act_groups(l.ld);
     l.a = urtq_align(r.count * M * 4);
-    l.w = l.a + urtq_align(l.num_a * M * l.ld / div);
-    l.sa = l.w + urtq_align(cols * l.ld / div);
+    const int64_t end_a = l.a + urtq_align(l.num_a * M * l.ld / div);
+    l.w = urtq_act_is4(r.mode) ? end_a : 0;
+    l.sa = l.w ? end_a + urtq_align(cols * l.ld / 2) : end_a;
     l.sw = l.sa + (nv ? urtq_align(padded * l.ld / 16) : is_int ? urtq_align(scales * 4) : 0);
     l.sa_exp = l.sw + (nv ? urtq_align(cols * l.ld / 16) : 0);
     l.wide_flag = l.sa_exp + (is_int ? urtq_align(scales * 2) : 0);
