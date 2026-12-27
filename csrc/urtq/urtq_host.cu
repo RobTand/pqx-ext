@@ -889,7 +889,7 @@ void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
             if (i == 0 || !a16[i - 1]) runs_.push_back(Run{{}, kActA16, {}});
             runs_.back().leaves.push_back(i);
         }
-    for (int i = 0; i < J; ++i)                                // one activation pass, weight pass and GEMM per low-bit format
+    for (int i = 0; i < J; ++i)                                // One activation pass and GEMM per format. Only 4-bit formats need a weight pass.
     {
         if (act_[i] == kActA16) continue;
         Run* r = nullptr;
