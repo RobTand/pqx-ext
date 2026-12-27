@@ -60,6 +60,11 @@
   "_Z16urtq_viterbi_k1313UrtqVitParams",
   "_Z16urtq_viterbi_k1413UrtqVitParams",
   "_Z16urtq_viterbi_k1613UrtqVitParams",
+  "_Z17urtq_pack_quarterPKtPjS1_lli",
+  "_Z18urtq_viterbi_k4_q213UrtqVitParams",
+  "_Z18urtq_viterbi_k4_q313UrtqVitParams",
+  "_Z18urtq_viterbi_k4_q513UrtqVitParams",
+  "_Z18urtq_viterbi_k4_q713UrtqVitParams",
   "_Z18urtq_codeword_bookPt"
  ],
  "native_fp": [

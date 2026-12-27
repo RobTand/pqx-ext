@@ -265,14 +265,13 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_weights(UrtqActParams p
         const float el2 = INT ? 1.0f : urtq_pow2(-le < 127 ? 0 : -le - 127);
         uint32_t meta[4];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) meta[j] = pqx_ring_pair_meta(L.k2, 8 * lane + 2 * j);
-        const uint32_t gap = static_cast<uint32_t>(L.k2 + 1) >> 1;
+        for (int j = 0; j < 4; ++j) meta[j] = pqx_pair_meta_k4(L.k4, 8 * lane + 2 * j);
         #pragma unroll 1
         for (int i = 0; i < 2; ++i)
         {
             const int kk = 2 * warp + i, kt = kb * 16 + kk;
             const bool ok = kt < tiles_k;
-            const uint32_t* tl = L.trellis + (static_cast<int64_t>(ok ? kt : 0) * (L.n / 16) + ln) * 4 * L.k2;
+            const uint32_t* tl = L.trellis + (static_cast<int64_t>(ok ? kt : 0) * (L.n / 16) + ln) * 2 * L.k4;
             #pragma unroll
             for (int h = 0; h < 2; ++h)                                 // column c + 8 h; k rows 2 t, 2 t + 1, 2 t + 8, 2 t + 9
             {
@@ -280,8 +279,7 @@ __global__ __launch_bounds__(kUrtqThreads) void urtq_act_weights(UrtqActParams p
                 #pragma unroll
                 for (int j = 0; j < 2; ++j)
                 {
-                    const uint32_t m = meta[2 * h + j], v = pqx_ring_fshr(tl[(m >> 6) & 63u], tl[m & 63u], m >> 12);
-                    const __half2 cw = urtq_cw2((v >> gap) & 0xFFFFu, v & 0xFFFFu);
+                    const __half2 cw = urtq_pair_cw(tl, meta[2 * h + j]);
                     f[2 * j] = __low2float(cw); f[2 * j + 1] = __high2float(cw);
                 }
                 #pragma unroll

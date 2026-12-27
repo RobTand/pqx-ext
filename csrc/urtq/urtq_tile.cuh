@@ -168,9 +168,9 @@ struct UrtqTileShared
     static constexpr int NT = kUrtqTileBN / 16, ROW = 64, NR = BM / 64, HR = 64;
     static constexpr int OFF_B = 3 * BM * ROW, OFF_W = OFF_B + 2 * kUrtqTileBN * ROW;
 
-    __host__ static constexpr int smem_bytes(int k2)
+    __host__ static constexpr int smem_bytes(int k4)
     {
-        const int pipe = OFF_W + 3 * 2 * NT * 16 * k2, epi = HR * kUrtqTileLd * 4;
+        const int pipe = OFF_W + 3 * 2 * NT * 8 * k4, epi = HR * kUrtqTileLd * 4;
         return pipe > epi ? pipe : epi;
     }
 
@@ -178,7 +178,7 @@ struct UrtqTileShared
                                                     float (&acc)[MI][NI][4])
     {
         const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp / WNs, wn = warp % WNs, ch = tid & 3, r_t = tid >> 2;
-        const int k2 = L.k2, tiles_n = L.n / 16;
+        const int k4 = L.k4, tiles_n = L.n / 16;
         int s0, s1;
         urtq_slice((p.k - 1) / 32 + 1, blockIdx.z, p.ksplit, s0, s1);
         const int steps = s1 - s0;
@@ -192,30 +192,30 @@ struct UrtqTileShared
             const bool ok = j < steps && row0 + r < p.m && k + 8 * ch < p.k;
             pqx_cp16z_u32(sb + j % 3 * BM * ROW + r * ROW + ((ch ^ ((r_t >> 1) & 3)) << 4), ok ? abase + static_cast<int64_t>(r) * p.lda + k + 8 * ch : p.a16, ok);
         };
-        // the thread's 16 B of the 16 trellis tiles of step 0: tile tt, words t0 .. t0 + 3 of the leaf (its words fit int32)
-        const int tt = tid / k2, tn = n0 / 16 + tt % NT, tk = 2 * s0 + tt / NT;
-        const uint32_t t0 = ((static_cast<uint32_t>(tk) * tiles_n + tn) * k2 + tid % k2) * 4u;
-        const bool t_on = tid < 2 * NT * k2, t_col = t_on && tn < tiles_n;
+        const int bytes = (k4 & 1) ? 8 : 16, chunks = (k4 & 1) ? k4 : k4 / 2;
+        const int tt = tid / chunks, tn = n0 / 16 + tt % NT, tk = 2 * s0 + tt / NT;
+        const uint32_t t0 = (static_cast<uint32_t>(tk) * tiles_n + tn) * (2 * k4) + tid % chunks * (bytes / 4);
+        const bool t_on = tid < 2 * NT * chunks, t_col = t_on && tn < tiles_n;
         const auto issue_t = [&](int j)
         {
             const bool ok = t_col && j < steps && static_cast<int64_t>(tk) + 2 * static_cast<int64_t>(j) < p.k / 16;
-            pqx_cp16z_if(sb + OFF_W + j % 3 * 2 * NT * 16 * k2 + 16 * tid,
-                         L.trellis + (ok ? t0 + static_cast<uint32_t>(j) * tiles_n * 8u * k2 : 0u), ok, t_on);
+            const uint32_t dst = sb + OFF_W + j % 3 * 2 * NT * 8 * k4 + bytes * tid;
+            const uint32_t* src = L.trellis + (ok ? t0 + static_cast<uint32_t>(j) * tiles_n * 4u * k4 : 0u);
+            if (bytes == 16) pqx_cp16z_if(dst, src, ok, t_on);
+            else if (t_on) pqx_cp8z_u32(dst, src, ok);
         };
 
         // Piece q = 4 kk + i of the B tile of step j: warp w has n tile w of k tile kk; pair i: column half i >> 1, k half i & 1.
         // Past the last step it writes a slot that nobody reads
         uint32_t pm[4];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) pm[i] = pqx_ring_pair_meta(k2, 8 * lane + 2 * i);
-        const uint32_t gap = static_cast<uint32_t>(k2 + 1) >> 1;
+        for (int i = 0; i < 4; ++i) pm[i] = pqx_pair_meta_k4(k4, 8 * lane + 2 * i);
         const auto decode = [&](int j, int q)
         {
             const int kk = q >> 2, i = q & 3, c = lane >> 2;
-            const uint32_t* t = reinterpret_cast<const uint32_t*>(smem + OFF_W + (j % 3 * 2 * NT + kk * NT + warp) * 16 * k2);
-            const uint32_t v = pqx_ring_fshr(t[(pm[i] >> 6) & 63u], t[pm[i] & 63u], pm[i] >> 12);
+            const uint32_t* t = reinterpret_cast<const uint32_t*>(smem + OFF_W + (j % 3 * 2 * NT + kk * NT + warp) * 8 * k4);
             uint8_t* row = smem + OFF_B + ((j & 1) * kUrtqTileBN + warp * 16 + (i >> 1) * 8 + c) * ROW + 4 * (lane & 3);
-            *reinterpret_cast<uint32_t*>(row + (((2 * kk + (i & 1)) ^ ((c >> 1) & 3)) << 4)) = urtq_h2bits(urtq_cw2((v >> gap) & 0xFFFFu, v & 0xFFFFu));
+            *reinterpret_cast<uint32_t*>(row + (((2 * kk + (i & 1)) ^ ((c >> 1) & 3)) << 4)) = urtq_h2bits(urtq_pair_cw(t, pm[i]));
         };
 
         const int sw = (lane >> 1) & 3, ya = (lane >> 4) ^ sw, yb = ((lane >> 3) & 1) ^ sw;
@@ -298,13 +298,13 @@ struct UrtqTileRegs
     static constexpr int BM = 32, WNs = kUrtqWarps, MI = 2, NI = 2, NT = kUrtqTileBN / 16, ROW = 64, SA = XSU ? 4 : 3, HR = BM;
     static constexpr int OFF_W = SA * BM * ROW;
 
-    __host__ static constexpr int smem_bytes(int k2)
+    __host__ static constexpr int smem_bytes(int k4)
     {
-        const int pipe = OFF_W + 3 * 2 * NT * 16 * k2, epi = HR * kUrtqTileLd * 4;
+        const int pipe = OFF_W + 3 * 2 * NT * 8 * k4, epi = HR * kUrtqTileLd * 4;
         return pipe > epi ? pipe : epi;
     }
 
-    template <int K2>
+    template <int K4>
     __device__ __forceinline__ static void contract_k(const UrtqLinearParams& p, const UrtqLeaf& L, int row0, int n0, uint8_t* smem,
                                                       float (&acc)[MI][NI][4])
     {
@@ -313,7 +313,7 @@ struct UrtqTileRegs
         urtq_slice((p.k - 1) / 32 + 1, blockIdx.z, p.ksplit, s0, s1);
         const int steps = s1 - s0;
         const uint32_t sb = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-        const UrtqMmaMeta<K2> mt(lane);
+        const UrtqMmaMeta<K4> mt(lane);
         const int lda = XSU ? p.ldx : p.lda, m = p.m - row0 < BM ? p.m - row0 : BM, a_chunk = r_t * ROW + ((ch ^ ((r_t >> 1) & 3)) << 4);
         const int r_safe = r_t < m ? r_t : 0;
         const uint16_t* arow = (XSU ? p.x + static_cast<int64_t>(L.su_idx) * p.x_group : p.a16 + static_cast<int64_t>(L.su_idx) * p.m * lda)
@@ -328,12 +328,15 @@ struct UrtqTileRegs
         };
         const auto issue_t = [&](int j)                                  // 16 B of the 16 trellis tiles of the step
         {
-            if (j >= steps || tid >= 2 * NT * K2) return;
-            const int t = tid / K2, tn = n0 / 16 + t % NT;
+            constexpr int C = urtq_chunks<K4>;
+            if (j >= steps || tid >= 2 * NT * C) return;
+            const int t = tid / C, tn = n0 / 16 + t % NT;
             const int64_t kt = 2 * static_cast<int64_t>(s0 + j) + t / NT;
             const bool ok = tn < tiles_n && kt < p.k / 16;
-            pqx_cp16z_u32(sb + OFF_W + j % 3 * 2 * NT * 16 * K2 + 16 * tid,
-                          ok ? L.trellis + (kt * tiles_n + tn) * 4 * K2 + 4 * (tid % K2) : L.trellis, ok);
+            const uint32_t dst = sb + OFF_W + j % 3 * 2 * NT * 8 * K4 + sizeof(UrtqChunk<K4>) * tid;
+            const auto* src = ok ? L.trellis + (kt * tiles_n + tn) * 2 * K4 + (2 * K4 / C) * (tid % C) : L.trellis;
+            if constexpr (K4 & 1) pqx_cp8z_u32(dst, src, ok);
+            else pqx_cp16z_u32(dst, src, ok);
         };
 
         uint4 su = make_uint4(0u, 0u, 0u, 0u);
@@ -357,10 +360,10 @@ struct UrtqTileRegs
         const int ya = (lane >> 4) ^ ((lane >> 1) & 3);
         const auto step_half = [&](int j, int kh)                        // warp w: n tile w, all rows
         {
-            UrtqMmaWords<K2> w;
+            UrtqMmaWords<K4> w;
             uint32_t b[4], af[MI][4];
-            urtq_mma_load_b<K2>(reinterpret_cast<const uint32_t*>(smem + OFF_W + (j % 3 * 2 * NT + kh * NT + warp) * 16 * K2), mt, w);
-            urtq_mma_decode_b<K2>(w, mt, b);
+            urtq_mma_load_b<K4>(reinterpret_cast<const uint32_t*>(smem + OFF_W + (j % 3 * 2 * NT + kh * NT + warp) * 8 * K4), mt, w);
+            urtq_mma_decode_b<K4>(w, mt, b);
             #pragma unroll
             for (int mi = 0; mi < MI; ++mi)
                 pqx_ldmatrix_x4_u32(af[mi][0], af[mi][1], af[mi][2], af[mi][3],
@@ -397,7 +400,7 @@ struct UrtqTileRegs
     __device__ __forceinline__ static void contract(const UrtqLinearParams& p, const UrtqLeaf& L, int row0, int n0, uint8_t* smem,
                                                     float (&acc)[MI][NI][4])
     {
-        URTQ_K2_SWITCH(L.k2, (contract_k<K2>(p, L, row0, n0, smem, acc)));
+        URTQ_K4_SWITCH(L.k4, (contract_k<K4>(p, L, row0, n0, smem, acc)));
     }
 };
 
@@ -428,7 +431,7 @@ __device__ __forceinline__ void urtq_tile_body(const UrtqLinearParams& p)
 // rows 8 (l / 16) .. + 7. Separate scalars and named locals: a struct of stages by reference went to scratch.
 struct UrtqTileWords { uint32_t u[8]; };
 
-// The word pairs of one trellis tile that a lane decodes into its fragment (pqx_ring_pair_meta constants, any rate)
+// The word pairs of one trellis tile that a lane decodes into its fragment (pqx_pair_meta_k4 constants, any rate)
 __device__ __forceinline__ void urtq_tile_load_b(const uint32_t* t, bool ok, uint32_t m0, uint32_t m1, uint32_t m2, uint32_t m3, UrtqTileWords& w)
 {
     #pragma unroll
@@ -438,16 +441,17 @@ __device__ __forceinline__ void urtq_tile_load_b(const uint32_t* t, bool ok, uin
     w.u[4] = t[m2 & 63u]; w.u[5] = t[(m2 >> 6) & 63u]; w.u[6] = t[m3 & 63u]; w.u[7] = t[(m3 >> 6) & 63u];
 }
 
-__device__ __forceinline__ uint32_t urtq_tile_pair(uint32_t lo, uint32_t hi, uint32_t meta, uint32_t gap)
+__device__ __forceinline__ uint32_t urtq_tile_pair(uint32_t lo, uint32_t hi, uint32_t meta)
 {
-    const uint32_t v = pqx_ring_fshr(hi, lo, meta >> 12);                // window p ends gap = ceil(k2 / 2) bits before p + 1
-    return urtq_h2bits(urtq_cw2((v >> gap) & 0xFFFFu, v & 0xFFFFu));
+    uint32_t a, b;
+    pqx_pair_words_k4(lo, hi, meta, a, b);
+    return urtq_h2bits(urtq_cw2(a, b));
 }
 
-__device__ __forceinline__ pqx_v8h urtq_tile_decode_b(const UrtqTileWords& w, uint32_t m0, uint32_t m1, uint32_t m2, uint32_t m3, uint32_t gap)
+__device__ __forceinline__ pqx_v8h urtq_tile_decode_b(const UrtqTileWords& w, uint32_t m0, uint32_t m1, uint32_t m2, uint32_t m3)
 {
-    const uint32_t h[4] = {urtq_tile_pair(w.u[0], w.u[1], m0, gap), urtq_tile_pair(w.u[2], w.u[3], m1, gap),
-                           urtq_tile_pair(w.u[4], w.u[5], m2, gap), urtq_tile_pair(w.u[6], w.u[7], m3, gap)};
+    const uint32_t h[4] = {urtq_tile_pair(w.u[0], w.u[1], m0), urtq_tile_pair(w.u[2], w.u[3], m1),
+                           urtq_tile_pair(w.u[4], w.u[5], m2), urtq_tile_pair(w.u[6], w.u[7], m3)};
     pqx_v8h b;
     __builtin_memcpy(&b, h, sizeof b);
     return b;
@@ -522,9 +526,9 @@ __device__ __forceinline__ void urtq_tile_body(const UrtqLinearParams& p)
     urtq_slice((p.k - 1) / 32 + 1, blockIdx.z, p.ksplit, s0, s1);
 
     const int pp = 32 * (c & 7) + 4 * (c >> 3) + 2 * kh;                 // window pairs of the lane at pp + 8 i
-    const uint32_t m0 = pqx_ring_pair_meta(L.k2, pp), m1 = pqx_ring_pair_meta(L.k2, pp + 8), m2 = pqx_ring_pair_meta(L.k2, pp + 16),
-                   m3 = pqx_ring_pair_meta(L.k2, pp + 24), gap = static_cast<uint32_t>(L.k2 + 1) >> 1;
-    const auto words = [&](int64_t kt, bool ok) { return ok ? L.trellis + (kt * tiles_n + tn) * 4 * L.k2 : L.trellis; };
+    const uint32_t m0 = pqx_pair_meta_k4(L.k4, pp), m1 = pqx_pair_meta_k4(L.k4, pp + 8), m2 = pqx_pair_meta_k4(L.k4, pp + 16),
+                   m3 = pqx_pair_meta_k4(L.k4, pp + 24);
+    const auto words = [&](int64_t kt, bool ok) { return ok ? L.trellis + (kt * tiles_n + tn) * 2 * L.k4 : L.trellis; };
 
     const int r_t = threadIdx.x >> 2;
     const int e = XSU && r_t < BM && row0 + r_t < p.m ? row_exp[row0 + r_t] : 0, e1 = -e < 127 ? -e : 127;
@@ -549,7 +553,7 @@ __device__ __forceinline__ void urtq_tile_body(const UrtqLinearParams& p)
     for (int j = s0, buf = 0; j < s1; ++j, buf ^= 1)
     {
         // the fragments of this step leave b0, b1 before the loads of the next step reuse them
-        const pqx_v8h g0 = urtq_tile_decode_b(b0, m0, m1, m2, m3, gap), g1 = urtq_tile_decode_b(b1, m0, m1, m2, m3, gap);
+        const pqx_v8h g0 = urtq_tile_decode_b(b0, m0, m1, m2, m3), g1 = urtq_tile_decode_b(b1, m0, m1, m2, m3);
         if (j + 1 < s1)
         {
             const int64_t kt_next = 2 * static_cast<int64_t>(j) + 2;
@@ -631,14 +635,14 @@ __global__ __launch_bounds__(kUrtqThreads, 2) void urtq_tile_m(UrtqLinearParams 
 #endif
 __global__ __launch_bounds__(kUrtqThreads, 1) void urtq_tile_l(UrtqLinearParams p) { urtq_tile_body<kUrtqTile[3].bm, false>(p); }
 
-// Dynamic shared memory of tile kernel t for rates up to k2 (HIP: static)
-__host__ inline int urtq_tile_smem(int t, int k2)
+// Dynamic shared memory of tile kernel t for rates up to k4 (HIP: static)
+__host__ inline int urtq_tile_smem(int t, int k4)
 {
 #if PQX_HIP
-    (void) t; (void) k2;
+    (void) t; (void) k4;
     return 0;
 #else
-    return t == 0 ? UrtqTile<kUrtqTile[0].bm, true>::smem_bytes(k2) : t == 1 ? UrtqTile<kUrtqTile[1].bm, false>::smem_bytes(k2)
-         : t == 2 ? UrtqTile<kUrtqTile[2].bm, false>::smem_bytes(k2) : UrtqTile<kUrtqTile[3].bm, false>::smem_bytes(k2);
+    return t == 0 ? UrtqTile<kUrtqTile[0].bm, true>::smem_bytes(k4) : t == 1 ? UrtqTile<kUrtqTile[1].bm, false>::smem_bytes(k4)
+         : t == 2 ? UrtqTile<kUrtqTile[2].bm, false>::smem_bytes(k4) : UrtqTile<kUrtqTile[3].bm, false>::smem_bytes(k4);
 #endif
 }

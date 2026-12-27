@@ -222,7 +222,7 @@ static void urtq_blas_prepare_device(int device)
 #if !PQX_HIP
     // Opt in the dynamic shared memory of the fused tiles, the prefill GEMM and the large-K single-pass row_exp once outside capture.
     for (int t = 0; t < kUrtqTiles; ++t)
-        URTQ_CUDA(cudaFuncSetAttribute(kUrtqTileKernels[t], cudaFuncAttributeMaxDynamicSharedMemorySize, urtq_tile_smem(t, 16)));
+        URTQ_CUDA(cudaFuncSetAttribute(kUrtqTileKernels[t], cudaFuncAttributeMaxDynamicSharedMemorySize, urtq_tile_smem(t, 32)));
     URTQ_CUDA(cudaFuncSetAttribute(urtq_prefill_gemm, cudaFuncAttributeMaxDynamicSharedMemorySize, kUrtqPrefillGemmSmem));
     URTQ_CUDA(cudaFuncSetAttribute(urtq_row_exp, cudaFuncAttributeMaxDynamicSharedMemorySize, 49152));
     slot.prepared = true;
@@ -445,14 +445,43 @@ static UrtqSlots urtq_query_slots(int num_sms, int target, bool lo_gemv)
     return slots;
 }
 
+static int checked_k4(const at::Tensor& t, int64_t rate, bool v2, int64_t codec, const char* who)
+{
+    const int q = urtq_leaf_k4(rate, v2, codec, t.defined() && t.dim() == 3 ? t.size(2) : -1);
+    if (!q)
+    {
+        TORCH_CHECK(v2 || urtq_valid_k2(rate), who, ": k2 must be in 2..14 or 16");
+        TORCH_CHECK(!v2 || urtq_valid_k4(rate), who, ": invalid k4");
+        TORCH_CHECK(codec == 1 || (codec == 0 && (!v2 || urtq_old_k4(rate))), who, ": invalid codec for rate");
+        TORCH_CHECK(t.defined() && t.dim() == 3, who, ": trellis must have 3 dims");
+        TORCH_CHECK(false, who, ": trellis dim 2 is ", t.size(2), ", want ", (v2 ? 4 : 8) * rate);
+    }
+    return q;
+}
+
 Urtq1LinearPlan::Urtq1LinearPlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su,
                                  const std::vector<at::Tensor>& sv, const std::vector<int64_t>& k2, const std::vector<std::string>& act, bool grouped)
-    : grouped_(grouped)
+    : Urtq1LinearPlan(false, trellises, su, sv, k2, act, grouped) {}
+
+Urtq1LinearPlan::Urtq1LinearPlan(bool v2, const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su,
+                                 const std::vector<at::Tensor>& sv, const std::vector<int64_t>& rates, const std::vector<std::string>& act, bool grouped)
+    : v2_(v2), grouped_(grouped)
 {
-    const char* who = "Urtq1LinearPlan";
+    const char* who = v2 ? "Urtq1LinearPlanV2" : "Urtq1LinearPlan";
     const size_t J = trellises.size();
-    TORCH_CHECK(J >= 1 && J <= kUrtqMaxLeaves && su.size() == J && sv.size() == J && k2.size() == J,
-                who, ": give 1 to 4 (trellis, su, sv, k2) leaves");
+    TORCH_CHECK(J >= 1 && J <= kUrtqMaxLeaves && su.size() == J && sv.size() == J && rates.size() == J,
+                who, ": give 1 to 4 (trellis, su, sv, rate) leaves");
+    shape_.num_leaves = static_cast<int>(J);
+    shape_.K = su[0].defined() ? su[0].numel() : 0;
+    for (size_t i = 0; i < J; ++i)
+    {
+        shape_.k4[i] = checked_k4(trellises[i], rates[i], v2, 1, who);
+        shape_.n[i] = sv[i].defined() ? sv[i].numel() : 0;
+    }
+    const char* why = urtq_check_shape(shape_);
+    TORCH_CHECK(why == nullptr, who, ": ", why);
+    for (size_t i = 0; i < J; ++i)
+        k4_max_ = shape_.k4[i] > k4_max_ ? static_cast<int>(shape_.k4[i]) : k4_max_;
     TORCH_CHECK(trellises[0].defined() && trellises[0].is_cuda(), who, ": trellis must be a device tensor");
     device_ = trellises[0].device().index();
     const at::cuda::CUDAGuard guard(trellises[0].device());
@@ -463,25 +492,14 @@ Urtq1LinearPlan::Urtq1LinearPlan(const std::vector<at::Tensor>& trellises, const
                 ": this build has no native URTQ code for cuda:", device_,
                 " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
     URTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
-    shape_.num_leaves = static_cast<int>(J);
-    shape_.K = su[0].defined() ? su[0].numel() : 0;
-    for (size_t i = 0; i < J; ++i)
-    {
-        shape_.k2[i] = k2[i];
-        shape_.n[i] = sv[i].defined() ? sv[i].numel() : 0;
-    }
-    const char* why = urtq_check_shape(shape_);
-    TORCH_CHECK(why == nullptr, who, ": ", why);
-    for (size_t i = 0; i < J; ++i)
-        k2_max_ = k2[i] > k2_max_ ? static_cast<int>(k2[i]) : k2_max_;
-    slots_ = urtq_query_slots(num_sms_, target_, k2_max_ <= 8);
+    slots_ = urtq_query_slots(num_sms_, target_, k4_max_ <= 16);
     int rep[kUrtqMaxLeaves] = {}, row[kUrtqMaxLeaves] = {}, distinct = 0, group = 0, tile = 0, col = 0;
     for (size_t i = 0; i < J; ++i)
     {
         const int64_t K = shape_.K, N = shape_.n[i];
         const auto sdt = su[i].defined() ? su[i].scalar_type() : at::kHalf;
         TORCH_CHECK(sdt == at::kHalf || sdt == at::kBFloat16, who, ": leaf ", i, ": su and sv must be F16 or BF16");
-        check_tensor(trellises[i], "trellis", {at::kShort}, {K / 16, N / 16, 8 * k2[i]}, device_);
+        check_tensor(trellises[i], "trellis", {at::kShort}, {K / 16, N / 16, 4 * shape_.k4[i]}, device_);
         check_tensor(su[i], "su", {sdt}, {K}, device_);
         check_tensor(sv[i], "sv", {sdt}, {N}, device_);                  // a leaf's su and sv share one dtype
         rep[i] = static_cast<int>(i);                                     // equal dtype and equal bits share a row
@@ -494,7 +512,7 @@ Urtq1LinearPlan::Urtq1LinearPlan(const std::vector<at::Tensor>& trellises, const
         if (rep[i] == static_cast<int>(i)) row[i] = distinct++;
         leaf_[i] = UrtqLeaf{reinterpret_cast<const uint32_t*>(trellises[i].data_ptr()),
                             reinterpret_cast<const uint16_t*>(su[i].data_ptr()), reinterpret_cast<const uint16_t*>(sv[i].data_ptr()),
-                            static_cast<int>(N), col, static_cast<int>(k2[i]), row[rep[i]], group, sdt == at::kBFloat16};
+                            static_cast<int>(N), col, static_cast<int>(shape_.k4[i]), row[rep[i]], group, sdt == at::kBFloat16};
         tile_leaf_[i] = leaf_[i];
         tile_leaf_[i].group_begin = tile;
         group += static_cast<int>(urtq_cdiv(N, kUrtqGroupCols));
@@ -582,7 +600,7 @@ void Urtq1LinearPlan::decode_tiles_into(const at::Tensor& tile_ids, const at::Te
         p.g = G - g0 < per ? G - g0 : per;
         p.tiles_k = static_cast<int>(tiles_k);
         p.tiles_n = static_cast<int>(shape_.n[0] / 16);
-        p.k2 = static_cast<int>(shape_.k2[0]);
+        p.k4 = static_cast<int>(shape_.k4[0]);
         const int64_t blocks = (p.g * tiles_k + kUrtqWarps - 1) / kUrtqWarps;
         urtq_decode_tiles<<<static_cast<unsigned>(blocks), kUrtqThreads, 0, urtq_stream(device_)>>>(p);
         urtq_launched(who);
@@ -683,7 +701,7 @@ void Urtq1LinearPlan::run_a16(Call& c, uint8_t* wb, const UrtqLayout& l) const
     if (l.route == kUrtqRouteGemv)
     {
         const dim3 grid(static_cast<unsigned>(p.total_groups), 1, static_cast<unsigned>(p.ksplit));
-        const bool lo = k2_max_ <= 8;
+        const bool lo = k4_max_ <= 16;
         const UrtqKernel gemv = lo ? (l.rows == 1 ? urtq_gemv_lo_r1 : l.rows == 2 ? urtq_gemv_lo_r2 : l.rows == 4 ? urtq_gemv_lo_r4 : urtq_gemv_lo_r8)
                                   : (l.rows == 1 ? urtq_gemv_r1 : l.rows == 2 ? urtq_gemv_r2 : l.rows == 4 ? urtq_gemv_r4 : urtq_gemv_r8);
         gemv<<<grid, kUrtqThreads, 0, st>>>(p);
@@ -716,7 +734,7 @@ void Urtq1LinearPlan::run_a16(Call& c, uint8_t* wb, const UrtqLayout& l) const
             for (int i = 0; i < kUrtqMaxLeaves; ++i) t.leaf[i] = tile_leaf_[i];
             t.total_groups = static_cast<int>(cols);
             const UrtqKernel tile = kUrtqTileKernels[l.tile];
-            const size_t smem = static_cast<size_t>(urtq_tile_smem(l.tile, k2_max_));
+            const size_t smem = static_cast<size_t>(urtq_tile_smem(l.tile, k4_max_));
             for (int64_t rb = 0; rb < l.row_blocks; rb += per)
             {
                 t.row_base = static_cast<int>(rb * l.bm);
@@ -830,7 +848,7 @@ std::vector<std::string> Urtq1LinearPlan::activation_formats(int64_t rows) const
 }
 
 // Leaves first .. first + count - 1 of `whole` as an A16 plan that writes its columns of the whole output rows
-Urtq1LinearPlan::Urtq1LinearPlan(const Urtq1LinearPlan& whole, int first, int count) : shape_(whole.shape_), device_(whole.device_),
+Urtq1LinearPlan::Urtq1LinearPlan(const Urtq1LinearPlan& whole, int first, int count) : v2_(whole.v2_), shape_(whole.shape_), device_(whole.device_),
     num_sms_(whole.num_sms_), target_(whole.target_), slots_(whole.slots_), stride_(whole.stride_),
     split_tile_cols_(urtq_tile_cols(whole.shape_))
 {
@@ -839,18 +857,18 @@ Urtq1LinearPlan::Urtq1LinearPlan(const Urtq1LinearPlan& whole, int first, int co
     for (int i = 0; i < count; ++i)
     {
         UrtqLeaf& L = leaf_[i] = whole.leaf_[first + i];
-        shape_.n[i] = whole.shape_.n[first + i]; shape_.k2[i] = whole.shape_.k2[first + i];
+        shape_.n[i] = whole.shape_.n[first + i]; shape_.k4[i] = whole.shape_.k4[first + i];
         if (row[L.su_idx] < 0) row[L.su_idx] = shape_.num_su++;
         L.su_idx = row[L.su_idx]; L.group_begin = total_groups_;
         tile_leaf_[i] = L;
         tile_leaf_[i].group_begin = tile;
-        k2_max_ = shape_.k2[i] > k2_max_ ? static_cast<int>(shape_.k2[i]) : k2_max_;
+        k4_max_ = shape_.k4[i] > k4_max_ ? static_cast<int>(shape_.k4[i]) : k4_max_;
         total_groups_ += static_cast<int>(urtq_cdiv(L.n, kUrtqGroupCols));
         tile += static_cast<int>(urtq_cdiv(L.n, kUrtqTileBN));
     }
     for (int i = count; i < kUrtqMaxLeaves; ++i) { leaf_[i] = leaf_[0]; tile_leaf_[i] = tile_leaf_[0]; }
-    if ((k2_max_ <= 8) != (whole.k2_max_ <= 8))
-        slots_ = urtq_query_slots(num_sms_, target_, k2_max_ <= 8);
+    if ((k4_max_ <= 16) != (whole.k4_max_ <= 16))
+        slots_ = urtq_query_slots(num_sms_, target_, k4_max_ <= 16);
 }
 
 void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
@@ -1002,7 +1020,7 @@ std::vector<at::Tensor> Urtq1LinearPlan::resident_tensors() const
 
 std::map<std::string, int64_t> Urtq1LinearPlan::info() const
 {
-    std::map<std::string, int64_t> d = {{"abi", kUrtq1AbiVersion}, {"target", target_}, {"m_gemv", kUrtqMGemv}, {"lut", 0},
+    std::map<std::string, int64_t> d = {{"abi", v2_ ? 2 : kUrtq1AbiVersion}, {"target", target_}, {"m_gemv", kUrtqMGemv}, {"lut", 0},
         {"group_cols", kUrtqGroupCols}, {"tile_cols", kUrtqTileBN}, {"tile_last_m", urtq_tile_last_m(target_, shape_.K)},
         {"num_leaves", shape_.num_leaves}, {"k", shape_.K}, {"n_total", urtq_total_n(shape_)}, {"num_su", shape_.num_su},
         {"num_sms", num_sms_}, {"device", device_}, {"total_groups", total_groups_},
@@ -1021,8 +1039,15 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
                            const std::vector<int64_t>& codec, const std::vector<int64_t>& k2, const std::vector<int64_t>& rotation,
                            const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
                            bool reference, bool round_expert_bf16)
+    : Urtq1MoePlan(false, trellises, su, sv, codec, k2, rotation, g2l, H, I, topk, activation, limit, reference, round_expert_bf16) {}
+
+Urtq1MoePlan::Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& su, const std::vector<at::Tensor>& sv,
+                           const std::vector<int64_t>& codec, const std::vector<int64_t>& rates, const std::vector<int64_t>& rotation,
+                           const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
+                           bool reference, bool round_expert_bf16)
+    : v2_(v2)
 {
-    const char* who = "Urtq1MoePlan";
+    const char* who = v2 ? "Urtq1MoePlanV2" : "Urtq1MoePlan";
     TORCH_CHECK(activation == "silu" || activation == "gelu_tanh" || activation == "relu2_no_mul", who,
                 ": activation must be silu, gelu_tanh or relu2_no_mul");
     act_ = activation == "silu" ? kUrtqActSilu : activation == "gelu_tanh" ? kUrtqActGeluTanh : kUrtqActRelu2;
@@ -1034,12 +1059,17 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
     TORCH_CHECK(bad == nullptr, who, ": ", bad);
     R_ = act_ == kUrtqActRelu2 ? 2 : 3;
     const size_t n = trellises.size();
-    TORCH_CHECK(n > 0 && n % R_ == 0 && su.size() == n && sv.size() == n && codec.size() == n && k2.size() == n &&
-                rotation.size() == n, who, ": give E * R (trellis, su, sv, codec, k2, rotation) entries, R = ", R_);
+    TORCH_CHECK(n > 0 && n % R_ == 0 && su.size() == n && sv.size() == n && codec.size() == n && rates.size() == n &&
+                rotation.size() == n, who, ": give E * R (trellis, su, sv, codec, rate, rotation) entries, R = ", R_);
     E_ = static_cast<int64_t>(n) / R_;
     bad = urtq_moe_dimensions({H, I, topk, E_, 0, R_, 0, reference});
     TORCH_CHECK(bad == nullptr, who, ": ", bad);
     H_ = H; I_ = I; topk_ = topk; Ia_ = urtq_moe_pad(I);
+    for (size_t i = 0; i < n; ++i)
+    {
+        const int q = checked_k4(trellises[i], rates[i], v2, codec[i], who);
+        if (q > k4_max_) k4_max_ = q;
+    }
     TORCH_CHECK(trellises[0].defined() && trellises[0].is_cuda(), who, ": trellises must be device tensors");
     device_ = trellises[0].device().index();
     const at::cuda::CUDAGuard guard(trellises[0].device());
@@ -1061,7 +1091,7 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
         }
     }
     std::vector<UrtqMoeEntry> entries(n);
-    using Key = std::array<int64_t, 18>;            // the role tuples (codec, k2, rotation, scale dtype, Kp, Np), R <= 3
+    using Key = std::array<int64_t, 18>;            // the role tuples (codec, rate, rotation, scale dtype, Kp, Np), R <= 3
     std::vector<Key> keys(E_, Key{});
     for (size_t i = 0; i < n; ++i)
     {
@@ -1069,23 +1099,23 @@ Urtq1MoePlan::Urtq1MoePlan(const std::vector<at::Tensor>& trellises, const std::
         const bool down = role == R_ - 1, urtq = codec[i] == 1;
         TORCH_CHECK(codec[i] == 0 || codec[i] == 1, who, ": codec must be 1 (urtq1) or 0 (legacy mul1 / rtq1)");
         staged_ = staged_ && urtq;
-        k2_max_ = k2[i] > k2_max_ ? static_cast<int>(k2[i]) : k2_max_;
-        TORCH_CHECK(urtq_valid_k2(k2[i]) && rotation[i] >= 0 && rotation[i] <= (urtq ? 0 : 3), who,
-                    ": entry ", i, ": k2 must be in 2..14 or 16, rotation 0 for urtq1 and 0..3 for legacy");
+        const int64_t q = v2 ? rates[i] : 2 * rates[i];
+        TORCH_CHECK(rotation[i] >= 0 && rotation[i] <= (urtq ? 0 : 3), who,
+                    ": entry ", i, ": rotation 0 for urtq1 and 0..3 for legacy");
         const int64_t K = down ? I : H, N = down ? H : I;
         const int64_t Kp = urtq ? K : urtq_moe_pad(K), Np = urtq ? N : urtq_moe_pad(N);
         TORCH_CHECK(!urtq || (K % 16 == 0 && N % 16 == 0), who, ": urtq1 experts need H and I to be multiples of 16");
-        TORCH_CHECK(Kp / 16 <= kUrtqI32Max / (Np / 16) / (4 * k2[i]), who, ": a trellis word count must fit int32");
+        TORCH_CHECK(Kp / 16 <= kUrtqI32Max / (Np / 16) / (2 * q), who, ": a trellis word count must fit int32");
         const auto sdt = su[i].defined() ? su[i].scalar_type() : at::kHalf;
         TORCH_CHECK(sdt == at::kHalf || sdt == at::kBFloat16, who, ": su and sv must be F16 or BF16");
-        check_tensor(trellises[i], "trellis", {at::kShort}, {Kp / 16, Np / 16, 8 * k2[i]}, device_);
+        check_tensor(trellises[i], "trellis", {at::kShort}, {Kp / 16, Np / 16, 4 * q}, device_);
         check_tensor(su[i], "su", {sdt}, {Kp}, device_);
         check_tensor(sv[i], "sv", {sdt}, {Np}, device_);
         entries[i] = UrtqMoeEntry{reinterpret_cast<const uint32_t*>(trellises[i].data_ptr()),
                                   reinterpret_cast<const uint16_t*>(su[i].data_ptr()), reinterpret_cast<const uint16_t*>(sv[i].data_ptr()),
-                                  static_cast<int>(k2[i]), static_cast<int>(codec[i]), static_cast<int>(rotation[i]), static_cast<int>(Kp),
+                                  static_cast<int>(rates[i]), static_cast<int>(codec[i]), static_cast<int>(rotation[i]), static_cast<int>(Kp),
                                   static_cast<int>(Np), sdt == at::kBFloat16};
-        const int64_t f[6] = {codec[i], k2[i], rotation[i], sdt == at::kBFloat16, Kp, Np};
+        const int64_t f[6] = {codec[i], rates[i], rotation[i], sdt == at::kBFloat16, Kp, Np};
         std::copy(f, f + 6, keys[e].begin() + 6 * role);
         for (const at::Tensor* t : {&trellises[i], &su[i], &sv[i]}) planes_.push_back(span_of(*t, "plane"));
     }
@@ -1172,7 +1202,7 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
                     static_cast<int>(M), static_cast<int>(H_), static_cast<int>(I_), static_cast<int>(Ia_), static_cast<int>(topk_),
                     static_cast<int>(E_), static_cast<int>(R_), x.scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
                     weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16 ? 1 : 0, act_, 0,
-                    static_cast<int>(urtq_moe_pad(H_)), limit_, staged_, shared_su_mode_, 0, reference_,
+                    static_cast<int>(urtq_moe_pad(H_)), limit_, staged_, shared_su_mode_, 0, reference_, v2_ ? 1 : 2,
                     out.scalar_type() == at::kFloat ? kUrtqOutF32 : x.scalar_type() == at::kBFloat16 ? kUrtqOutBF16 : kUrtqOutF16};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const cudaStream_t st = urtq_stream(device_);
@@ -1185,7 +1215,7 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     const char* i0 = static_cast<const char*>(ids.data_ptr());
     const char* w0 = static_cast<const char*>(weights.data_ptr());
     char* o0 = static_cast<char*>(out.data_ptr());
-    const bool staged_lo = staged_ && k2_max_ <= 8;
+    const bool staged_lo = staged_ && k4_max_ <= 16;
     using MoeKernel = void (*)(UrtqMoeParams);
     for (int64_t m0 = 0; m0 < M; m0 += pass_rows)                      // passes of at most pass_rows rows
     {

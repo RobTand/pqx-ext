@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Python module pqx_ext._urtq: the URTQ serving ABI v1 (pybind11 kept out of nvcc).
+// Python module pqx_ext._urtq: the URTQ serving ABIs 1 and 2 (pybind11 kept out of nvcc).
 #include <torch/extension.h>
 #include "urtq/urtq_plan.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.attr("URTQ1_ABI_VERSION") = kUrtq1AbiVersion;
+    m.attr("URTQ1_ABI_VERSIONS") = py::make_tuple(1, 2);
     m.def("urtq1_target", &urtq1_target, py::arg("device"));
     m.def("_codeword_into", &urtq_codeword_into, py::arg("out"));
     py::class_<Urtq1LinearPlan>(m, "Urtq1LinearPlan")
@@ -31,6 +32,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         .def("workspace_bytes", &Urtq1MoePlan::workspace_bytes, py::arg("rows"))
         .def("run_into", &Urtq1MoePlan::run_into, py::arg("x"), py::arg("ids"), py::arg("weights"), py::arg("out"), py::arg("work"))
         .def("resident_tensors", &Urtq1MoePlan::resident_tensors);
+    using Tensors = const std::vector<at::Tensor>&;
+    using Ints = const std::vector<int64_t>&;
+    py::class_<Urtq1LinearPlanV2, Urtq1LinearPlan>(m, "Urtq1LinearPlanV2")
+        .def(py::init<Tensors, Tensors, Tensors, const std::vector<std::string>&, bool, Ints>(),
+             py::arg("trellises"), py::arg("su"), py::arg("sv"), py::arg("act") = std::vector<std::string>{},
+             py::arg("grouped") = false, py::kw_only(), py::arg("k4").noconvert());
+    py::class_<Urtq1MoePlanV2, Urtq1MoePlan>(m, "Urtq1MoePlanV2")
+        .def(py::init<Tensors, Tensors, Tensors, Ints, Ints, const at::Tensor&, int64_t, int64_t, int64_t,
+                      const std::string&, double, bool, bool, Ints>(),
+             py::arg("trellises"), py::arg("su"), py::arg("sv"), py::arg("codec"), py::arg("rotation"),
+             py::arg("g2l"), py::arg("H"), py::arg("I"), py::arg("topk"), py::arg("activation"), py::arg("limit"),
+             py::arg("reference") = false, py::arg("round_expert_bf16") = true, py::kw_only(), py::arg("k4").noconvert());
     m.def("info", [] {
         py::dict d;
         const int hip = urtq_is_hip();

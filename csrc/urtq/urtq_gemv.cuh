@@ -6,15 +6,15 @@
 // A block serves one 64-column group (4 tiles) of one leaf, one k slice and ROWS rows; its 8 warps take every 8th
 // k tile. Lane l: tile l >> 3 of the group, columns c = l & 7 and c + 8, all 16 k rows (mma lanes 4c .. 4c + 3, ring
 // positions 32c .. 32c + 31: the lane span of trellis_ring.cuh). Per k tile a warp stages q = RN32(x * su) of its 16 k
-// rows in shared memory and the 4 tiles' words (16 B loads, the next tile prefetched in registers); each lane reads its
-// span once (2 to 9 words). The block sums its warps in a fixed order: no atomics.
+// rows in shared memory and the 4 tiles' words (8 or 16 B loads, the next tile prefetched in registers); each lane reads its
+// span once (1 to 9 words). The block sums its warps in a fixed order: no atomics.
 
 #include "urtq/urtq_columns.cuh"
 
 // Shared staging for the unified staged decode core (GEMV and MoE):
-//   - 1-stage L1-cached register-prefetched direct 16 B loads on both CUDA and HIP (avoids cp.async.cg L1 bypass,
+//   - 1-stage L1-cached register-prefetched direct 8 or 16 B loads on both CUDA and HIP (avoids cp.async.cg L1 bypass,
 //     doubles L1 capacity, and eliminates sm_121a 2x K-loop unroll bloat).
-//   - MAX_CHUNKS == 32 (k2 <= 8): 4 KB tiles/block; MAX_CHUNKS == 64 (k2 <= 16): 8 KB tiles/block.
+//   - MAX_CHUNKS == 32 (k4 <= 16): 4 KB tiles/block; MAX_CHUNKS == 64 (k4 <= 32): 8 KB tiles/block.
 template <int ROWS, int MAX_CHUNKS>
 struct UrtqStagedSmem
 {
@@ -143,13 +143,26 @@ __device__ __forceinline__ void urtq_span_load(const uint32_t* wrap, const uint3
     }
 }
 
+template<int K4>
+__device__ __forceinline__ void urtq_read_span(const uint32_t* tile, int c, uint32_t (&v)[pqx_span_size<K4>])
+{
+    if constexpr (pqx_new_rate<K4>) pqx_short_span<K4>(tile, c, v);
+    else
+    {
+        constexpr int K2 = K4 / 2;
+        uint32_t u[pqx_span_words<K2>()];
+        urtq_span_load<K2>(tile + pqx_span_wrap(K2, c), tile + pqx_span_first(K2, c), u);
+        pqx_span_align<K2>(u, 16u - 16u * (c & 1), v);
+    }
+}
+
 // Mma lane 4c + I of the span: its 8 codewords against q (k rows 2I, 2I + 1, 2I + 8, 2I + 9) in fixed FFMA order
-template <int K2, int ROWS, int I>
-__device__ __forceinline__ void urtq_gemv_span_lane(const uint32_t (&v)[pqx_span_len<K2>()], const float (&q)[ROWS][16],
+template <int K4, int ROWS, int I>
+__device__ __forceinline__ void urtq_gemv_span_lane(const uint32_t (&v)[pqx_span_size<K4>], const float (&q)[ROWS][16],
                                                     float (&acc)[ROWS][2])
 {
     uint32_t w[8];
-    pqx_span_extract8<K2, I>(v, w);
+    pqx_span_k4<K4, I>(v, w, std::make_integer_sequence<int, 8>{});
     float f[8];
     #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -169,37 +182,36 @@ __device__ __forceinline__ void urtq_gemv_span_lane(const uint32_t (&v)[pqx_span
     }
 }
 
-template <int K2, int ROWS, int... I>
-__device__ __forceinline__ void urtq_gemv_span(const uint32_t (&v)[pqx_span_len<K2>()], const float (&q)[ROWS][16],
+template <int K4, int ROWS, int... I>
+__device__ __forceinline__ void urtq_gemv_span(const uint32_t (&v)[pqx_span_size<K4>], const float (&q)[ROWS][16],
                                                float (&acc)[ROWS][2], std::integer_sequence<int, I...>)
 {
-    (urtq_gemv_span_lane<K2, ROWS, I>(v, q, acc), ...);              // mma lanes 4c .. 4c + 3 in order
+    (urtq_gemv_span_lane<K4, ROWS, I>(v, q, acc), ...);              // mma lanes 4c .. 4c + 3 in order
 }
 
 // Unified staged decode core shared by GEMV and staged MoE decode (zero lambdas, valid-load pointer formation and
-// advance only when another valid tile follows, 1-stage L1-cached register-prefetched 16 B loads on CUDA and HIP).
-template <int K2, int ROWS, int MAX_CHUNKS, typename QSrc>
+// advance only when another valid tile follows, 1-stage L1-cached register-prefetched 8 or 16 B loads on CUDA and HIP).
+template <int K4, int ROWS, int MAX_CHUNKS, typename QSrc>
 __device__ __forceinline__ void urtq_staged_range(const uint32_t* trellis, int tiles_n, int tn0, int ntiles,
                                                   int kt0, int kt1, QSrc& qsrc, uint4* stage, float (&q_warp)[ROWS][16],
                                                   float (&acc)[ROWS][2])
 {
     if (ntiles <= 0) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, c = lane & 7, t = lane >> 3;
-    const int chunks = ntiles * K2;                 // uint4 of the group's tiles in one k row (contiguous in memory)
-    const int64_t kstride = static_cast<int64_t>(tiles_n) * K2;     // uint4 per k row of tiles
-    const int64_t step_src = static_cast<int64_t>(kUrtqWarps) * kstride;
-    const uint4* const base = reinterpret_cast<const uint4*>(trellis);
-    const uint32_t* tile0 = reinterpret_cast<const uint32_t*>(stage + t * K2);
-    const uint32_t* wrap0 = tile0 + pqx_span_wrap(K2, c);
-    const uint32_t* body0 = tile0 + pqx_span_first(K2, c);
-    const uint32_t sh16 = 16u - 16u * static_cast<uint32_t>(c & 1);
+    using Chunk = UrtqChunk<K4>;
+    constexpr int C = urtq_chunks<K4>;
+    const int chunks = ntiles * C;
+    const int64_t step_src = static_cast<int64_t>(kUrtqWarps) * tiles_n * C;
+    const Chunk* const base = reinterpret_cast<const Chunk*>(trellis);
+    auto* buf = reinterpret_cast<Chunk*>(stage);
+    const uint32_t* tile0 = reinterpret_cast<const uint32_t*>(buf + t * C);
     int kt = kt0 + warp;
     const bool lane_ok = lane < chunks;
-    const uint4* tp = (kt < kt1 && lane_ok)
-        ? base + (static_cast<int64_t>(kt) * tiles_n + tn0) * K2 + lane
+    const Chunk* tp = (kt < kt1 && lane_ok)
+        ? base + (static_cast<int64_t>(kt) * tiles_n + tn0) * C + lane
         : base;
-    uint4 pre0 = make_uint4(0, 0, 0, 0);
-    [[maybe_unused]] uint4 pre1 = pre0;
+    Chunk pre0{};
+    [[maybe_unused]] Chunk pre1 = pre0;
     const bool lane1_ok = MAX_CHUNKS > 32 && (lane + 32 < chunks);
     if (kt < kt1)
     {
@@ -210,8 +222,8 @@ __device__ __forceinline__ void urtq_staged_range(const uint32_t* trellis, int t
     }
     for (; kt < kt1; kt += kUrtqWarps)
     {
-        stage[lane] = pre0;
-        if constexpr (MAX_CHUNKS > 32) stage[lane + 32] = pre1;
+        buf[lane] = pre0;
+        if constexpr (MAX_CHUNKS > 32) buf[lane + 32] = pre1;
         qsrc.stage(lane, q_warp);
         const int nk = kt + kUrtqWarps;
         if (nk < kt1)
@@ -226,22 +238,21 @@ __device__ __forceinline__ void urtq_staged_range(const uint32_t* trellis, int t
             qsrc.step_and_load();
         }
         pqx_syncwarp();
-        uint32_t u[pqx_span_words<K2>()], v[pqx_span_len<K2>()];
-        urtq_span_load<K2>(wrap0, body0, u);
-        pqx_span_align<K2>(u, sh16, v);
-        urtq_gemv_span<K2, ROWS>(v, q_warp, acc, std::make_integer_sequence<int, 4>{});
+        uint32_t v[pqx_span_size<K4>];
+        urtq_read_span<K4>(tile0, c, v);
+        urtq_gemv_span<K4, ROWS>(v, q_warp, acc, std::make_integer_sequence<int, 4>{});
         pqx_syncwarp();
     }
 }
 
-template <int K2, int ROWS, int MAX_CHUNKS>
+template <int K4, int ROWS, int MAX_CHUNKS>
 __device__ __forceinline__ void urtq_gemv_range(const UrtqLinearParams& p, const UrtqLeaf& L, int row0, int tn0, int ntiles,
                                                 int kt0, int kt1, UrtqGemvSmem<ROWS, MAX_CHUNKS>& sm, float (&acc)[ROWS][2])
 {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     UrtqGemvQSrc<ROWS> qsrc;
     qsrc.init(p, L, row0, kt0 + warp, kt1, lane);
-    urtq_staged_range<K2, ROWS, MAX_CHUNKS>(L.trellis, L.n / 16, tn0, ntiles, kt0, kt1, qsrc,
+    urtq_staged_range<K4, ROWS, MAX_CHUNKS>(L.trellis, L.n / 16, tn0, ntiles, kt0, kt1, qsrc,
                                            sm.st.tiles[warp], sm.st.q[warp], acc);
 }
 
@@ -277,11 +288,11 @@ __device__ __forceinline__ void urtq_gemv_body(const UrtqLinearParams& p)
     for (int r = 0; r < ROWS; ++r) acc[r][0] = acc[r][1] = 0.0f;
     if constexpr (LO)
     {
-        URTQ_K2_SWITCH_LO(L.k2, (urtq_gemv_range<K2, ROWS, MAX_CHUNKS>(p, L, row0, col0 / 16, ntiles, kt0, kt1, sm, acc)));
+        URTQ_K4_SWITCH_LO(L.k4, (urtq_gemv_range<K4, ROWS, MAX_CHUNKS>(p, L, row0, col0 / 16, ntiles, kt0, kt1, sm, acc)));
     }
     else
     {
-        URTQ_K2_SWITCH(L.k2, (urtq_gemv_range<K2, ROWS, MAX_CHUNKS>(p, L, row0, col0 / 16, ntiles, kt0, kt1, sm, acc)));
+        URTQ_K4_SWITCH(L.k4, (urtq_gemv_range<K4, ROWS, MAX_CHUNKS>(p, L, row0, col0 / 16, ntiles, kt0, kt1, sm, acc)));
     }
     urtq_gemv_block_sum<ROWS, MAX_CHUNKS>(sm, acc);
     for (int i = threadIdx.x; i < ROWS * kUrtqGroupCols; i += kUrtqThreads)
@@ -302,7 +313,7 @@ __device__ __forceinline__ void urtq_gemv_body(const UrtqLinearParams& p)
 
 // Two blocks of 256 per SM / CU and no spills (ptxas and HIP gates). Eight rows too: r8 ran at 126 registers on
 // sm_121a uncapped (ncu f9f9bjiuBmq), and the cap keeps a larger span from dropping it to one block per SM unseen.
-// The k2 <= 8 entry points (_lo_) drop K2=9..16 (smaller u/v spans and 4 KB tile smem) to reach higher occupancy
+// The k4 <= 16 entry points (_lo_) drop K4=18..32 (smaller u/v spans and 4 KB tile smem) to reach higher occupancy
 // (4/3/2/2 blocks/SM on CUDA, 2 on HIP) with zero spills across all supported arches.
 #define URTQ_GEMV_BOUNDS __launch_bounds__(kUrtqThreads, 2)
 #define URTQ_GEMV_LO_BOUNDS(b) __launch_bounds__(kUrtqThreads, PQX_HIP ? 2 : (b))

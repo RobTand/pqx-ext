@@ -84,12 +84,12 @@ static void enc_verdict(const c10::optional<at::Tensor>& status, const at::Tenso
 }
 
 // Configure dynamic SMEM (once per device & rate) and return the cached persistent block cap <= kUrtqEncPersistMax.
-static int64_t enc_persist_grid_cap(int dev_idx, int64_t k2, const void* fn, size_t dyn_smem, const char* who)
+static int64_t enc_persist_grid_cap(int dev_idx, int64_t q, const void* fn, size_t dyn_smem, const char* who)
 {
-    static std::atomic<int> cache[64][17];
+    static std::atomic<int> cache[64][33];
     if (dev_idx >= 0 && dev_idx < 64)
     {
-        const int cached = cache[dev_idx][k2].load(std::memory_order_acquire);
+        const int cached = cache[dev_idx][q].load(std::memory_order_acquire);
         if (cached > 0) return cached;
     }
 #if !PQX_HIP
@@ -106,37 +106,61 @@ static int64_t enc_persist_grid_cap(int dev_idx, int64_t k2, const void* fn, siz
     TORCH_CHECK(e_sm == cudaSuccess && sm_count > 0, who, ": multiProcessorCount query failed on device ", dev_idx);
     int active_per_mp = 1;
     const cudaError_t e_occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_per_mp, fn, kUrtqVitThreads, dyn_smem);
+    if (!urtq_old_k4(q))
+        TORCH_CHECK(e_occ == cudaSuccess && active_per_mp >= 1, who, ": need a 1024-thread block with 65536 B shared memory");
     if (e_occ != cudaSuccess || active_per_mp < 1)
     {
-        if (e_occ != cudaSuccess) (void) cudaGetLastError();
+        if (!urtq_old_k4(q))
+        TORCH_CHECK(e_occ == cudaSuccess && active_per_mp >= 1, who, ": need a 1024-thread block with 65536 B shared memory");
+    if (e_occ != cudaSuccess) (void) cudaGetLastError();
         active_per_mp = 1;
     }
     int64_t cap = static_cast<int64_t>(sm_count) * static_cast<int64_t>(active_per_mp);
     if (cap < 1) cap = 1;
     if (cap > kUrtqEncPersistMax) cap = kUrtqEncPersistMax;
-    if (dev_idx >= 0 && dev_idx < 64) cache[dev_idx][k2].store(static_cast<int>(cap), std::memory_order_release);
+    if (dev_idx >= 0 && dev_idx < 64) cache[dev_idx][q].store(static_cast<int>(cap), std::memory_order_release);
     return cap;
+}
+
+int64_t urtq_trellis_search_workspace_bytes_k4(int64_t tiles, int64_t k4)
+{
+    TORCH_CHECK(urtq_valid_k4(k4), "urtq_trellis_search_workspace_bytes_k4: invalid k4");
+    TORCH_CHECK(tiles >= 0 && tiles <= (int64_t(1) << 31) - 1, "urtq_trellis_search_workspace_bytes: tiles must be in [0, 2^31)");
+    const int64_t blocks = tiles < kUrtqEncPersistMax ? tiles : kUrtqEncPersistMax;
+    return blocks * (urtq_old_k4(k4) ? urtq_vit_block_bytes(k4 / 2) : urtq_quarter_bytes(k4));
+}
+
+static int64_t enc_k4(int64_t k2)
+{
+    TORCH_CHECK(urtq_valid_k2(k2), "k2 must be in 2..14 or 16");
+    return 2 * k2;
 }
 
 int64_t urtq_trellis_search_workspace_bytes(int64_t tiles, int64_t k2)
 {
-    TORCH_CHECK(urtq_valid_k2(k2), "urtq_trellis_search_workspace_bytes: k2 must be in 2..14 or 16");
-    TORCH_CHECK(tiles >= 0 && tiles <= (int64_t(1) << 31) - 1, "urtq_trellis_search_workspace_bytes: tiles must be in [0, 2^31)");
-    const int64_t blocks = tiles < kUrtqEncPersistMax ? tiles : kUrtqEncPersistMax;
-    return blocks * urtq_vit_block_bytes(k2);
+    return urtq_trellis_search_workspace_bytes_k4(tiles, enc_k4(k2));
 }
 
 void urtq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2, const at::Tensor& codes_out,
                          const at::Tensor& values_out, const at::Tensor& work, const c10::optional<at::Tensor>& prev,
                          int64_t cut, bool affine, const c10::optional<at::Tensor>& status)
 {
-    const char* who = "urtq_trellis_search";
-    TORCH_CHECK(urtq_valid_k2(k2), who, ": k2 must be in 2..14 or 16 (1 to 8 bits; 7.5 is not a rate)");
+    urtq_trellis_search_k4(x, gain, codes_out, values_out, work, enc_k4(k2), prev, cut, affine, status);
+}
+
+void urtq_trellis_search_k4(const at::Tensor& x, const at::Tensor& gain, const at::Tensor& codes_out,
+                            const at::Tensor& values_out, const at::Tensor& work, int64_t k4, const c10::optional<at::Tensor>& prev,
+                            int64_t cut, bool affine, const c10::optional<at::Tensor>& status)
+{
+    const bool old = urtq_old_k4(k4);
+    const char* who = old ? "urtq_trellis_search" : "urtq_trellis_search_k4";
+    TORCH_CHECK(urtq_valid_k4(k4), who, ": invalid k4");
+    TORCH_CHECK(old || cut == 0, who, ": new rates require cut=0");
     TORCH_CHECK(cut == 0 || cut == 32 || cut == 64 || cut == 128 || cut == 256, who, ": cut must be 0, 32, 64, 128 or 256");
     TORCH_CHECK(x.defined() && x.is_cuda() && x.dim() == 2, who, ": x must be a device F32 [T, 256] tensor");
     const c10::Device dev = x.device();
     const int64_t T = x.size(0);
-    const int64_t active = urtq_trellis_search_workspace_bytes(T, k2);
+    const int64_t active = urtq_trellis_search_workspace_bytes_k4(T, k4);
     enc_check(x, who, "x", at::kFloat, {T, 256}, dev, 16);
     enc_check(gain, who, "gain", at::kHalf, {T, 256}, dev, 16);
     enc_check(codes_out, who, "codes_out", at::kShort, {T, 256}, dev, 16);
@@ -169,9 +193,10 @@ void urtq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2
                                   urtq_vit_dyn_smem_bytes<10>(), urtq_vit_dyn_smem_bytes<11>(), urtq_vit_dyn_smem_bytes<12>(),
                                   urtq_vit_dyn_smem_bytes<13>(), urtq_vit_dyn_smem_bytes<14>(), 0,
                                   urtq_vit_dyn_smem_bytes<16>()};
-    const VitKernel vit = kernels[k2];
-    const size_t dyn_smem = dyn_smems[k2];
-    const int64_t grid_cap = enc_persist_grid_cap(dev.index(), k2, reinterpret_cast<const void*>(vit), dyn_smem, who);
+    const VitKernel vit = old ? kernels[k4 / 2] : k4 == 2 ? urtq_viterbi_k4_q2 : k4 == 3 ? urtq_viterbi_k4_q3 :
+                          k4 == 5 ? urtq_viterbi_k4_q5 : urtq_viterbi_k4_q7;
+    const size_t dyn_smem = old ? dyn_smems[k4 / 2] : 65536;
+    const int64_t grid_cap = enc_persist_grid_cap(dev.index(), k4, reinterpret_cast<const void*>(vit), dyn_smem, who);
     const int64_t grid = T < grid_cap ? T : grid_cap;
     UrtqVitParams p{x.data_ptr<float>(), reinterpret_cast<const uint16_t*>(gain.data_ptr()),
                     prev.has_value() ? prev->data_ptr<int16_t>() : nullptr, codes_out.data_ptr<int16_t>(),
@@ -185,13 +210,19 @@ void urtq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2
 
 void urtq_pack(const at::Tensor& windows, int64_t k2, const at::Tensor& out, const c10::optional<at::Tensor>& status)
 {
-    const char* who = "urtq_pack";
-    TORCH_CHECK(urtq_valid_k2(k2), who, ": k2 must be in 2..14 or 16");
+    urtq_pack_k4(windows, out, enc_k4(k2), status);
+}
+
+void urtq_pack_k4(const at::Tensor& windows, const at::Tensor& out, int64_t k4, const c10::optional<at::Tensor>& status)
+{
+    const bool old = urtq_old_k4(k4);
+    const char* who = old ? "urtq_pack" : "urtq_pack_k4";
+    TORCH_CHECK(urtq_valid_k4(k4), who, ": invalid k4");
     TORCH_CHECK(windows.defined() && windows.is_cuda() && windows.dim() == 2, who, ": windows must be a device I16 [T, 256] tensor");
     const c10::Device dev = windows.device();
     const int64_t T = windows.size(0);
     enc_check(windows, who, "windows", at::kShort, {T, 256}, dev, 16);
-    enc_check(out, who, "out", at::kShort, {T, 8 * k2}, dev, 16);
+    enc_check(out, who, "out", at::kShort, {T, 4 * k4}, dev, 16);
     if (status.has_value()) enc_check(*status, who, "status", at::kInt, {1}, dev, 4);
     const PqxEpiSpan w[2] = {enc_span(&out, bytes_of(out), 16, "out"),
                              enc_span(status.has_value() ? &*status : nullptr, 4, 4, "status")};
@@ -202,13 +233,14 @@ void urtq_pack(const at::Tensor& windows, int64_t k2, const at::Tensor& out, con
     if (T == 0) return;
     const at::cuda::CUDAGuard guard(dev);
     const at::Tensor word = enc_status(status, who, dev);
-    const int64_t words = T * 4 * k2, step = kUrtqEncGrid * 256;
+    const auto kernel = old ? urtq_pack_words : urtq_pack_quarter;
+    const int64_t words = T * 2 * k4, step = kUrtqEncGrid * 256;
     for (int64_t w0 = 0; w0 < words; w0 += step)
     {
         const int64_t n = words - w0 < step ? words - w0 : step;
-        urtq_pack_words<<<static_cast<unsigned>((n + 255) / 256), 256, 0, enc_stream(windows)>>>(
+        kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, enc_stream(windows)>>>(
             reinterpret_cast<const uint16_t*>(windows.data_ptr()), reinterpret_cast<uint32_t*>(out.data_ptr()),
-            reinterpret_cast<uint32_t*>(word.data_ptr()), w0, words, static_cast<int>(k2));
+            reinterpret_cast<uint32_t*>(word.data_ptr()), w0, words, static_cast<int>(old ? k4 / 2 : k4));
         enc_launched(who);
     }
     enc_verdict(status, word, who);

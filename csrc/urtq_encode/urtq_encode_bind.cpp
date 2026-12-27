@@ -11,6 +11,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("urtq_trellis_search_workspace_bytes", &urtq_trellis_search_workspace_bytes, py::arg("tiles"), py::arg("k2"));
     m.def("urtq_pack", &urtq_pack, py::arg("windows"), py::arg("k2"), py::arg("out"), py::kw_only(),
           py::arg("status") = py::none());
+    m.def("urtq_trellis_search_k4", &urtq_trellis_search_k4, py::arg("x"), py::arg("gain"), py::arg("codes_out"),
+          py::arg("values_out"), py::arg("work"), py::kw_only(), py::arg("k4").noconvert(), py::arg("prev") = py::none(),
+          py::arg("cut") = 0, py::arg("affine") = false, py::arg("status") = py::none());
+    m.def("urtq_trellis_search_workspace_bytes_k4", &urtq_trellis_search_workspace_bytes_k4, py::arg("tiles"),
+          py::kw_only(), py::arg("k4").noconvert());
+    m.def("urtq_pack_k4", &urtq_pack_k4, py::arg("windows"), py::arg("out"), py::kw_only(), py::arg("k4").noconvert(),
+          py::arg("status") = py::none());
     m.def("urtq_codeword_table", &urtq_codeword_table, py::arg("device"));
     m.def("info", [] {
         py::dict d;

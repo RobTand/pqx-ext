@@ -407,6 +407,13 @@ __device__ __forceinline__ void pqx_cp16z(void* smem, const void* glob, bool val
 #endif
 }
 
+__device__ __forceinline__ void pqx_cp8z_u32(uint32_t s, const void* glob, bool valid)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(s), "l"(glob), "r"(valid ? 8u : 0u) : "memory");
+#endif
+}
+
 __device__ __forceinline__ void pqx_cp16z_u32(uint32_t s, const void* glob, bool valid)
 {
 #if PQX_NATIVE_PTX

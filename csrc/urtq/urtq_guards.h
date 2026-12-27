@@ -169,6 +169,18 @@ static inline int64_t urtq_tile_last_m(int target, int64_t K)
 // k2 = 2 * bits: 2..14 and 16 (1 to 8 bits; 7.5 is not a rate), the rates of URTQ and of the legacy codecs
 static inline bool urtq_valid_k2(int64_t k2) { return k2 >= 2 && k2 <= 16 && k2 != 15; }
 
+static inline bool urtq_old_k4(int64_t q) { return !(q & 1) && urtq_valid_k2(q / 2); }
+static inline bool urtq_valid_k4(int64_t q) { return (q >= 2 && q <= 7) || urtq_old_k4(q); }
+
+// Validate before multiplication or narrowing. A legacy codec has no new rates.
+static inline int urtq_leaf_k4(int64_t rate, bool v2, int64_t codec, int64_t words16)
+{
+    if (v2 ? !urtq_valid_k4(rate) : !urtq_valid_k2(rate)) return 0;
+    const int q = static_cast<int>(v2 ? rate : 2 * rate);
+    return (codec == 1 || (codec == 0 && urtq_old_k4(q))) && words16 == 4 * q ? q : 0;
+}
+
+
 // Row stride of a16 and W_f16 in elements: a stride of whole 4 KiB pages puts the rows of a tile on the same memory
 // channels and cache sets (K = 4096: 9 to 13 % of the dense GEMM on both targets), so such rows get 256 B more
 static inline int64_t urtq_lda(int64_t K) { return K % 2048 ? K : K + 128; }
@@ -190,7 +202,7 @@ int64_t urtq_a16_row_offset(int r, int k)
 
 struct UrtqShape
 {
-    int64_t K = 0, n[kUrtqMaxLeaves] = {}, k2[kUrtqMaxLeaves] = {};
+    int64_t K = 0, n[kUrtqMaxLeaves] = {}, k4[kUrtqMaxLeaves] = {};
     int num_leaves = 0, num_su = 1;
 };
 
@@ -203,9 +215,9 @@ static inline const char* urtq_check_shape(const UrtqShape& s)
     int64_t total = 0;
     for (int i = 0; i < s.num_leaves; ++i)
     {
-        if (!urtq_valid_k2(s.k2[i])) return "k2 must be in 2..14 or 16 (1 to 8 bits; 7.5 is not a rate)";
+        if (!urtq_valid_k4(s.k4[i])) return "invalid k4";
         if (s.n[i] <= 0 || s.n[i] % 16 != 0 || s.n[i] > kUrtqI32Max - 15) return "every N must be a positive multiple of 16";
-        if (s.K / 16 > kUrtqI32Max / (s.n[i] / 16) / (4 * s.k2[i])) return "a trellis word count must fit int32";
+        if (s.K / 16 > kUrtqI32Max / (s.n[i] / 16) / (2 * s.k4[i])) return "a trellis word count must fit int32";
         total += s.n[i];
     }
     if (total > kUrtqI32Max - kUrtqGroupCols) return "the sum of N must fit int32";
