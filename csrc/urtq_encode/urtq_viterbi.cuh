@@ -813,11 +813,7 @@ __device__ __forceinline__ void urtq_group(uint32_t t, __half* m, const __half* 
     {
         // Keep the compiler from hoisting a whole codebook across the tile loop.
         uint32_t dest = t * N + j;
-#if PQX_HIP
-        asm volatile("" : "+v"(dest), "+v"(word));
-#else
         pqx_reg_fence(dest, word);
-#endif
         uint32_t lo = ~0u, hi = ~0u;
         #pragma unroll 1
         for (uint32_t c = 0; c < (1u << B); ++c)

@@ -242,7 +242,14 @@ __device__ __forceinline__ void pqx_syncwarp()
 // Compiler-only register and scheduling fences (emit no instructions).
 __device__ __forceinline__ void pqx_reg_fence() {}
 __device__ __forceinline__ void pqx_reg_fence(uint32_t& a) { asm volatile("" : "+r"(a)); }
-__device__ __forceinline__ void pqx_reg_fence(uint32_t& a, uint32_t& b) { asm volatile("" : "+r"(a), "+r"(b)); }
+__device__ __forceinline__ void pqx_reg_fence(uint32_t& a, uint32_t& b)
+{
+#if PQX_HIP
+    asm volatile("" : "+v"(a), "+v"(b));
+#else
+    asm volatile("" : "+r"(a), "+r"(b));
+#endif
+}
 template <typename... T>
 __device__ __forceinline__ void pqx_sched_fence(T&... v)
 {
