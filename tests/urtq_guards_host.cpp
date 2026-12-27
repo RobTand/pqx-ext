@@ -21,7 +21,7 @@ static UrtqShape shape(int64_t K, int64_t N, int64_t k2, int leaves = 1, int num
     s.K = K;
     s.num_leaves = leaves;
     s.num_su = num_su;
-    for (int i = 0; i < leaves; ++i) { s.n[i] = N; s.k2[i] = k2; }
+    for (int i = 0; i < leaves; ++i) { s.n[i] = N; s.k4[i] = urtq_valid_k2(k2) ? 2 * k2 : 0; }
     return s;
 }
 
@@ -149,7 +149,7 @@ static void moe_workspace()
 static void qkv_workspace()
 {
     // Qwen4-35B-A3B, three distinct su. The CUDA A16 query at 4096 rows reproduces #25.
-    const UrtqShape s{2048, {8192, 512, 512}, {8, 8, 8}, 3, 3};
+    const UrtqShape s{2048, {8192, 512, 512}, {16, 16, 16}, 3, 3};
     const int ids[] = {0, 1, 2};
     UrtqLeaf leaf[3]{};
     leaf[1].su_idx = 1;
@@ -190,7 +190,7 @@ static void qkv_workspace()
 
 static void activation_workspace()
 {
-    const UrtqShape s{192, {16, 144, 272}, {4, 4, 4}, 3, 2};
+    const UrtqShape s{192, {16, 144, 272}, {8, 8, 8}, 3, 2};
     const int ids[] = {0, 1, 2};
     UrtqLeaf leaf[3]{};
     leaf[1].su_idx = 1;
@@ -262,6 +262,25 @@ int main()
     UrtqLayout l;
     const char* why;
     const UrtqSlots s48 = urtq_slots_uniform(48, 2);   // 48 SMs, two blocks per SM
+    static_assert(offsetof(UrtqMoeEntry, k4) == 24 && offsetof(UrtqMoeEntry, codec) == 28);
+    const UrtqMoeEntry entry{nullptr, nullptr, nullptr, 3, 1, 0, 32, 48, 1};
+    const int32_t fields[] = {3, 1, 0, 32, 48, 1};
+    expect(!std::memcmp(&entry.k4, fields, sizeof fields), "ABI 2 role has k4, codec, rot, kp, np, scale_bf16");
+    for (int q = -1; q <= 35; ++q)
+    {
+        const bool old = q >= 4 && (q <= 28 || q == 32) && !(q & 1);
+        const bool valid = old || q == 2 || q == 3 || q == 5 || q == 7;
+        auto leaf = shape(64, 64, 2);
+        leaf.k4[0] = q;
+        expect(urtq_valid_k4(q) == valid && (urtq_check_shape(leaf) == nullptr) == valid, "ABI 2 rate");
+        for (int w = 0; w <= 129; ++w)
+        {
+            if (urtq_leaf_k4(q, true, 1, w) != (valid && w == 4*q ? q : 0)) expect(false, "ABI 2 tile width");
+            if (urtq_leaf_k4(q, true, 0, w) != (old && w == 4*q ? q : 0)) expect(false, "legacy codec width");
+            if (urtq_leaf_k4(q, false, 1, w) != (q >= 2 && q <= 16 && q != 15 && w == 8*q ? 2*q : 0)) expect(false, "ABI 1 tile width");
+        }
+    }
+    expect(!urtq_leaf_k4(INT64_MAX, false, 1, 8) && !urtq_leaf_k4(INT64_MIN, true, 1, 8), "refuse before narrowing");
     for (int64_t k2 = -1; k2 <= 18; ++k2)
         expect((urtq_check_shape(shape(64, 64, k2)) == nullptr) == (k2 >= 2 && k2 <= 16 && k2 != 15), "k2 2..14 and 16 are the rates");
     // R1: K = 2,147,483,632, N = 16, k2 = 4 has 2,147,483,632 words: accepted, and every row count has a layout
@@ -395,8 +414,8 @@ int main()
         p01.K = 4096;
         p01.num_leaves = 2;
         p01.num_su = 2;
-        p01.n[0] = 6144; p01.k2[0] = 8;
-        p01.n[1] = 16;   p01.k2[1] = 8;
+        p01.n[0] = 6144; p01.k4[0] = 16;
+        p01.n[1] = 16;   p01.k4[1] = 16;
         const int64_t lda = urtq_lda(p01.K);
         bool p01_ok = urtq_check_shape(p01) == nullptr;
         for (const auto& [t, M] : {std::make_pair(s48, 4097), std::make_pair(r32, 513), std::make_pair(r32, 1024), std::make_pair(r32, 4096)})

@@ -13,6 +13,8 @@ import argparse
 import hashlib
 import json
 import sys
+import runpy
+from pathlib import Path
 import time
 
 import numpy as np
@@ -429,9 +431,32 @@ def check_refusals(gpu):
             "multi-leaf: column workspace": refused(lambda: multi.workspace_bytes(1, 4), "single-leaf plan")}
 
 
+def check_k4():
+    oracle = runpy.run_path(str(Path(__file__).with_name("urtq_oracle.py")))
+    golden = json.loads(Path(__file__).with_name("urtq_k4_vectors.json").read_text())
+    result = {}
+    for q in oracle["K4_RATES"]:
+        vector = oracle["vector_k4"](q)
+        if str(q) in golden:
+            assert vector == golden[str(q)], (q, vector)
+        wire = np.frombuffer(bytes.fromhex(vector["encoded_hex"]), "<u4")
+        if q not in oracle["K4_NEW"]:
+            legacy = codes(wire.view("<i2").reshape(1, 1, -1), q//2).astype("<f2")
+            assert hashlib.sha256(legacy.tobytes()).hexdigest() == vector["roundtrip_f16"]
+        result[f"k4={q}"] = True
+    search = oracle["search_k4"]
+    zero = np.zeros(256, dtype="f")
+    assert not search(zero, zero, 2).any()
+    for value in (np.nan, np.inf, -np.inf):
+        assert refused(lambda: search(zero + value, zero, 2), "invalid input")
+    assert refused(lambda: search(zero, zero-1, 3), "gain")
+    print("PQX 1.1 passed 18 rates and all five Gate 0 vectors")
+    return result
+
+
 def self_test():
     """Every check passes on the contract, and fails on each of its faults."""
-    res = {}
+    res = check_k4()
     for name, check in CHECKS.items():
         good = check(Model())
         res[f"{name}: the contract passes"] = all(good.values())

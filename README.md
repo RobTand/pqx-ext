@@ -1,8 +1,8 @@
 # pqx-ext
 
-`pqx_ext` 0.4.1 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX v1.0.
-It provides the serving and encoding kernels for **URTQ** (wire codec `urtq1` / `urtq1_cubic`, an unrotated cubic trellis codec with 14 rates
-from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, pinned host row gather and ring embedding sidecar kernels
+`pqx_ext` 0.4.1 is the clean-room, single-MIT standalone CUDA and ROCm native extension for PQX 1.0 and the opt-in PQX 1.1 rates.
+It provides the serving and encoding kernels for **URTQ** (wire codec `urtq1` / `urtq1_cubic`, an unrotated cubic trellis codec with 18 rates
+from 0.5 to 8 bits), native FP8 E4M3 linear and MoE kernels, pinned host row gather and ring embedding sidecar kernels
 (n-gram hashing, coalesced POSIX `pread` gather, and GPU ring dequantization). At run time it requires only PyTorch.
 
 ## Install
@@ -24,7 +24,7 @@ from 1 to 8 bits), native FP8 E4M3 linear and MoE kernels, pinned host row gathe
 
 | Module | Contents |
 |---|---|
-| `pqx_ext._urtq` | URTQ (`urtq1`) serving ABI v1: `URTQ1_ABI_VERSION`, `urtq1_target`, `Urtq1LinearPlan`, `Urtq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4 |
+| `pqx_ext._urtq` | URTQ (`urtq1`) serving ABIs 1 and 2, with legacy names `URTQ1_ABI_VERSION`, `urtq1_target`, `Urtq1LinearPlan`, `Urtq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4 |
 | `pqx_ext._native_fp` | Native FP8 E4M3 weights with channel or 128 x 128 block scales, used through `pqx_ext.native_fp`: `native_fp_linear`, `native_fp_dequant`, `NativeFpMoePlan`, `native_fp_capabilities` |
 | `pqx_ext._ring` | Clean-room ring embedding sidecars: `ngram_hash_cpu`, `ngram_gather_cpu`, `ngram_gather_start_cpu`, `ngram_gather_wait_cpu`, and GPU `ngram_dequant` |
 | `pqx_ext._uva_gather` | CUDA and HIP zero-copy row gather on discrete GPUs through `pqx_ext.uva_gather` |
@@ -35,7 +35,7 @@ returning the build facts of each loaded module (`urtq`, `native_fp`, `ring` and
 
 ## URTQ (`urtq1` / `urtq1_cubic`) kernels
 
-All five compiled modules are built from clean-room sources under `csrc/` with `-DPQX_NO_VENDOR`. URTQ serves the 14
+All five compiled modules are built from clean-room sources under `csrc/` with `-DPQX_NO_VENDOR`. ABI 1 serves the 14
 rates `k2 = 2 * bits` in `2..14` and `16` (1 to 8 bits; 7.5 is not a rate) on CUDA (`sm_80`, `sm_86`, `sm_89`, `sm_90`,
 `sm_120`, `sm_121a`) and ROCm (`gfx1201`, `gfx1151`, `gfx1100`). `urtq1_target(device)` returns the matched native target
 string or `""`; a plan refuses a device without matching native code.
@@ -80,6 +80,21 @@ and one cubic polynomial without reading any codebook table.
   never synchronizes, and is CUDA/HIP graph capturable.
 - `pqx_ext.encode`: `urtq_trellis_search`, `urtq_trellis_search_workspace_bytes`, `urtq_pack`, and `urtq_codeword_table`,
   compiled without fast math and without FMA contraction (`-fmad=false` / `-ffp-contract=off`) for CUDA/ROCm parity.
+
+### Opt in to PQX 1.1
+
+Check that `2 in pqx_ext.URTQ1_ABI_VERSIONS`. The tuple is `(1, 2)` and `URTQ1_ABI_VERSION` stays 1.
+Use `Urtq1LinearPlanV2` or `Urtq1MoePlanV2` with the same arguments except for the rate list.
+Remove the positional `k2` argument and pass `k4=[...]` by keyword. Give each leaf four times its bits per weight.
+The valid integers are 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28 and 32.
+Each trellis has shape `[K/16, N/16, 4*k4]` in I16 elements. The six MoE role fields are
+`k4, codec, rot, kp, np, scale_bf16`. ABI 1 keeps `k2` in the first field.
+
+Use `pqx_ext.encode.urtq_trellis_search_workspace_bytes_k4(tiles, k4=q)`,
+`urtq_trellis_search_k4(x, gain, codes_out, values_out, work, k4=q)` and `urtq_pack_k4(codes_out, out, k4=q)`.
+The four new rates require unrotated URTQ1 and a two-pass search with `cut=0`. At 0.50 and 0.75 bits,
+a zero-width slot repeats the raw state. Rotate that state left by five bits and XOR it with `0xA5C3`
+only for the cubic input. Store the raw state in the trace.
 
 ## Ring embedding sidecars (`pqx_ext._ring`)
 
