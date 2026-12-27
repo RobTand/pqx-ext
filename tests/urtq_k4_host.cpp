@@ -52,6 +52,8 @@ static void check_rate()
                 const int p = 32*(col%8) + 8*((row%8)/2) + 4*(col/8) + 2*(row/8);
                 if (urtq_hip_wmma_b_stream_pos(lane, j) != p) std::abort();
                 uint32_t a, b;
+                pqx_lane_pair_k4(tile, Q, lane, j, a, b);
+                if (a != expected[8*lane + 2*j] || b != expected[8*lane + 2*j+1]) std::abort();
                 pqx_pair_k4(tile, pqx_pair_meta_k4(Q, p), a, b);
                 if (a != expected[p] || b != expected[p+1]) std::abort();
             }

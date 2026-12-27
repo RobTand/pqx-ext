@@ -61,7 +61,7 @@ struct UrtqGemvQSrc
         scale_bf16 = L.scale_bf16;
         const int r0 = lane >> 4;
         m_rem = p.m - (row0 + r0);
-        lane_on = lane < ROWS * 16 && m_rem > 0 && kt < kt1;
+        lane_on = lane < ROWS * 16 && (ROWS == 1 || m_rem > 0) && kt < kt1;
         if constexpr (kN > 1) row_step2 = static_cast<int64_t>(2) * p.ldx;
         if (lane_on)
         {
@@ -78,6 +78,7 @@ struct UrtqGemvQSrc
         if constexpr (kN == 1)
         {
             x[0] = *xp;
+            if constexpr (ROWS == 1) s |= x[0] << 16;  // one register for the prefetched input and scale
         }
         else
         {
@@ -105,8 +106,8 @@ struct UrtqGemvQSrc
         {
             const int i = lane + 32 * j;
             if (i < ROWS * 16)
-                q[r0 + 2 * j][slot] = (lane_on && 2 * j < m_rem)
-                    ? pqx_bf16_fmul_hw(urtq_h2f(static_cast<uint16_t>(x[j]), x_bf16), sv) : 0.0f;
+                q[r0 + 2 * j][slot] = (lane_on && (ROWS == 1 || 2 * j < m_rem))
+                    ? pqx_bf16_fmul_hw(urtq_h2f(static_cast<uint16_t>(ROWS == 1 ? s >> 16 : x[j]), x_bf16), sv) : 0.0f;
         }
     }
 };
@@ -201,7 +202,8 @@ __device__ __forceinline__ void urtq_staged_range(const uint32_t* trellis, int t
     using Chunk = UrtqChunk<K4>;
     constexpr int C = urtq_chunks<K4>;
     const int chunks = ntiles * C;
-    const int64_t step_src = static_cast<int64_t>(kUrtqWarps) * tiles_n * C;
+    // A step taken inside the leaf fits its checked int32 word count.
+    const unsigned step_src = kUrtqWarps * unsigned(tiles_n) * C;
     const Chunk* const base = reinterpret_cast<const Chunk*>(trellis);
     auto* buf = reinterpret_cast<Chunk*>(stage);
     const uint32_t* tile0 = reinterpret_cast<const uint32_t*>(buf + t * C);

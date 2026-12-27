@@ -106,13 +106,10 @@ static int64_t enc_persist_grid_cap(int dev_idx, int64_t q, const void* fn, size
     TORCH_CHECK(e_sm == cudaSuccess && sm_count > 0, who, ": multiProcessorCount query failed on device ", dev_idx);
     int active_per_mp = 1;
     const cudaError_t e_occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_per_mp, fn, kUrtqVitThreads, dyn_smem);
-    if (!urtq_old_k4(q))
-        TORCH_CHECK(e_occ == cudaSuccess && active_per_mp >= 1, who, ": need a 1024-thread block with 65536 B shared memory");
     if (e_occ != cudaSuccess || active_per_mp < 1)
     {
-        if (!urtq_old_k4(q))
-        TORCH_CHECK(e_occ == cudaSuccess && active_per_mp >= 1, who, ": need a 1024-thread block with 65536 B shared memory");
-    if (e_occ != cudaSuccess) (void) cudaGetLastError();
+        if (e_occ != cudaSuccess) (void) cudaGetLastError();
+        TORCH_CHECK(urtq_old_k4(q), who, ": need a 1024-thread block with 65536 B shared memory");
         active_per_mp = 1;
     }
     int64_t cap = static_cast<int64_t>(sm_count) * static_cast<int64_t>(active_per_mp);

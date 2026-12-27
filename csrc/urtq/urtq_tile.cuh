@@ -187,9 +187,9 @@ struct UrtqTileShared
 
         const auto issue_a = [&](int j, int i)                           // 16 B of row r_t + 64 i into ring slot j % 3
         {
-            const int64_t k = static_cast<int64_t>(s0 + j) * 32;
+            const unsigned k = static_cast<unsigned>(s0 + j) * 32u;
             const int r = r_t + 64 * i;
-            const bool ok = j < steps && row0 + r < p.m && k + 8 * ch < p.k;
+            const bool ok = j < steps && row0 + r < p.m && k + 8 * ch < static_cast<unsigned>(p.k);
             pqx_cp16z_u32(sb + j % 3 * BM * ROW + r * ROW + ((ch ^ ((r_t >> 1) & 3)) << 4), ok ? abase + static_cast<int64_t>(r) * p.lda + k + 8 * ch : p.a16, ok);
         };
         const int bytes = (k4 & 1) ? 8 : 16, chunks = (k4 & 1) ? k4 : k4 / 2;
@@ -198,7 +198,7 @@ struct UrtqTileShared
         const bool t_on = tid < 2 * NT * chunks, t_col = t_on && tn < tiles_n;
         const auto issue_t = [&](int j)
         {
-            const bool ok = t_col && j < steps && static_cast<int64_t>(tk) + 2 * static_cast<int64_t>(j) < p.k / 16;
+            const bool ok = t_col && j < steps && tk + 2 * j < p.k / 16;
             const uint32_t dst = sb + OFF_W + j % 3 * 2 * NT * 8 * k4 + bytes * tid;
             const uint32_t* src = L.trellis + (ok ? t0 + static_cast<uint32_t>(j) * tiles_n * 4u * k4 : 0u);
             if (bytes == 16) pqx_cp16z_if(dst, src, ok, t_on);
@@ -207,15 +207,14 @@ struct UrtqTileShared
 
         // Piece q = 4 kk + i of the B tile of step j: warp w has n tile w of k tile kk; pair i: column half i >> 1, k half i & 1.
         // Past the last step it writes a slot that nobody reads
-        uint32_t pm[4];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) pm[i] = pqx_pair_meta_k4(k4, 8 * lane + 2 * i);
         const auto decode = [&](int j, int q)
         {
             const int kk = q >> 2, i = q & 3, c = lane >> 2;
             const uint32_t* t = reinterpret_cast<const uint32_t*>(smem + OFF_W + (j % 3 * 2 * NT + kk * NT + warp) * 8 * k4);
             uint8_t* row = smem + OFF_B + ((j & 1) * kUrtqTileBN + warp * 16 + (i >> 1) * 8 + c) * ROW + 4 * (lane & 3);
-            *reinterpret_cast<uint32_t*>(row + (((2 * kk + (i & 1)) ^ ((c >> 1) & 3)) << 4)) = urtq_h2bits(urtq_pair_cw(t, pm[i]));
+            uint32_t a, b;
+            pqx_lane_pair_k4(t, k4, lane, i, a, b);
+            *reinterpret_cast<uint32_t*>(row + (((2 * kk + (i & 1)) ^ ((c >> 1) & 3)) << 4)) = urtq_h2bits(urtq_cw2(a, b));
         };
 
         const int sw = (lane >> 1) & 3, ya = (lane >> 4) ^ sw, yb = ((lane >> 3) & 1) ^ sw;

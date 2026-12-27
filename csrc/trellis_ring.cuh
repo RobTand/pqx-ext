@@ -312,6 +312,18 @@ PQX_RING_FN void pqx_pair_k4(const uint32_t* tile, uint32_t m, uint32_t& a, uint
     pqx_pair_words_k4(tile[m & 63u], tile[(m >> 6) & 63u], m, a, b);
 }
 
+// In the shared tile loop, compute the pair at use to keep four descriptors
+// out of the register file. The first pair uses ceil(q/2) bits in every group.
+PQX_RING_FN void pqx_lane_pair_k4(const uint32_t* t, int q, int lane, int i, uint32_t& a, uint32_t& b)
+{
+    const uint32_t e = 2 * lane * q + (i >> 1) * q + ((i & 1) ? q : (q + 1) >> 1);
+    const uint32_t gap = (q == 2 ? 0 : (q + 2) / 4) - ((q & 3) == 3 && (i & 1));
+    const uint32_t hi = (e - 1) >> 5, lo = hi ? hi - 1 : 2 * q - 1;
+    const uint32_t v = pqx_ring_fshr(t[hi], t[lo], (-e) & 31);
+    a = (v >> gap) & 65535u;
+    b = pqx_emission(v & 65535u, gap);
+}
+
 // Align the 16 preceding bits and the next 8*Q bits to the top of v[0].
 // Only c=0 wraps. The last partial word never reads the next tile.
 template<int Q> constexpr int pqx_span_size = pqx_new_rate<Q> ? (16 + 8 * Q + 31) / 32 : pqx_span_len<Q / 2>();
