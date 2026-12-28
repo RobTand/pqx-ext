@@ -1899,6 +1899,23 @@ def v9q(ref, fixtures):
             out = torch.empty_like(x)
             enc.urtq_trellis_search_k4(x, g, torch.empty_like(g, dtype=torch.int16), out, work, k4=q, status=status)
             assert status.item() == bits and out[0].isnan().all() and out[1].isfinite().all()
+        # One spike on each slot of a group, on both sides of the FP16 limit; more tiles than resident blocks, so a block runs many.
+        x = np.random.default_rng(q).normal(size=(12, 256)).astype("f")
+        x[range(12), range(40, 52)] = [240, 253, 255, 257] * 3
+        x[4:8] = np.roll(x[4:8], 128, axis=1)
+        want = []
+        for tile in x:
+            try:
+                want.append(search_k4(tile, np.ones(256), q))
+            except OverflowError:
+                want.append(None)
+        xt = torch.from_numpy(np.tile(x, (50, 1))).to(DEV)
+        out, code, status = torch.empty_like(xt), torch.empty_like(xt, dtype=torch.int16), torch.zeros(1, dtype=torch.int32, device=DEV)
+        work = torch.empty(enc.urtq_trellis_search_workspace_bytes_k4(len(xt), k4=q), dtype=torch.uint8, device=DEV)
+        enc.urtq_trellis_search_k4(xt, torch.ones_like(xt, dtype=torch.float16), code, out, work, k4=q, status=status)
+        bad, code = out.isnan().cpu().numpy(), code.cpu().numpy().view("<u2")
+        assert status.item() == 2 and any(w is not None for w in want)
+        assert all(bad[i].all() if want[i % 12] is None else not bad[i].any() and np.array_equal(code[i], want[i % 12]) for i in range(600))
     return {"vectors": vectors, "pass": all(vectors[k] == v for k, v in golden.items())}
 
 

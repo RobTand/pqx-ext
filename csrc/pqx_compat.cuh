@@ -166,6 +166,22 @@ __device__ __forceinline__ uint32_t pqx_bytesum2(uint32_t a0, uint32_t a1, uint3
 #endif
 }
 
+// Lane minimum of two packed pairs of nonnegative FP16 values without a NaN
+__device__ __forceinline__ uint32_t pqx_min_h2(uint32_t a, uint32_t b)
+{
+#if PQX_HIP
+    using U16x2 = unsigned short __attribute__((ext_vector_type(2)));
+    return __builtin_bit_cast(uint32_t, __builtin_elementwise_min(__builtin_bit_cast(U16x2, a), __builtin_bit_cast(U16x2, b)));
+#else
+    __half2 x, y;
+    __builtin_memcpy(&x, &a, sizeof x);
+    __builtin_memcpy(&y, &b, sizeof y);
+    x = __hmin2(x, y);
+    __builtin_memcpy(&a, &x, sizeof a);
+    return a;
+#endif
+}
+
 // Low 32 bits of ((hi << 32) | lo) >> (n & 31)
 __device__ __forceinline__ uint32_t pqx_fshr(uint32_t lo, uint32_t hi, uint32_t n)
 {

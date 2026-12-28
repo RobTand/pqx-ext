@@ -109,7 +109,7 @@ static int64_t enc_persist_grid_cap(int dev_idx, int64_t q, const void* fn, size
     if (e_occ != cudaSuccess || active_per_mp < 1)
     {
         if (e_occ != cudaSuccess) (void) cudaGetLastError();
-        TORCH_CHECK(urtq_old_k4(q), who, ": need a 1024-thread block with 65536 B shared memory");
+        TORCH_CHECK(urtq_old_k4(q), who, ": need a 1024-thread block with ", dyn_smem, " B dynamic shared memory");
         active_per_mp = 1;
     }
     int64_t cap = static_cast<int64_t>(sm_count) * static_cast<int64_t>(active_per_mp);
@@ -192,7 +192,7 @@ void urtq_trellis_search_k4(const at::Tensor& x, const at::Tensor& gain, const a
                                   urtq_vit_dyn_smem_bytes<16>()};
     const VitKernel vit = old ? kernels[k4 / 2] : k4 == 2 ? urtq_viterbi_k4_q2 : k4 == 3 ? urtq_viterbi_k4_q3 :
                           k4 == 5 ? urtq_viterbi_k4_q5 : urtq_viterbi_k4_q7;
-    const size_t dyn_smem = old ? dyn_smems[k4 / 2] : 65536;
+    const size_t dyn_smem = old ? dyn_smems[k4 / 2] : urtq_quarter_dyn_smem_bytes(k4);
     const int64_t grid_cap = enc_persist_grid_cap(dev.index(), k4, reinterpret_cast<const void*>(vit), dyn_smem, who);
     const int64_t grid = T < grid_cap ? T : grid_cap;
     UrtqVitParams p{x.data_ptr<float>(), reinterpret_cast<const uint16_t*>(gain.data_ptr()),
