@@ -83,17 +83,16 @@ constexpr int64_t urtq_vit_block_bytes(int64_t k2)
     return kUrtqVitHistBytes + (urtq_scratch_in_work(k2) ? kUrtqVitHistStep : 0);
 }
 
-// How many of the 32 packed half2 codewords stay in registers vs bank-conflict-free dynamic SMEM.
-// On CUDA sm_121a (64-reg limit at 1024 threads), k10..k14 have <=10 KiB metric SMEM (90+ KiB free opt-in SMEM),
-// so keeping cw[0..15] in registers and cw[16..31] in conflict-free SMEM (cw_sh[i*1024+t], 64 KiB) frees 16 regs
-// and eliminates all register spills while keeping 0 hash ALU ops in the 512-slot loop.
+// On CUDA, keep 12 codeword pairs per thread at k13 and k14. The other 20 use 80 KiB of conflict-free shared memory.
+// At k10..k12, split the 32 pairs equally. All rates reuse the precomputed codewords across tiles.
 template <int K2>
 constexpr int urtq_cw_reg_count()
 {
 #if PQX_HIP
     return 32;
 #else
-    return (K2 == 14) ? 12 : ((K2 >= 10 && K2 <= 13) ? 16 : 32);
+    if constexpr (K2 == 13 || K2 == 14) return 12;
+    return K2 >= 10 && K2 <= 12 ? 16 : 32;
 #endif
 }
 
@@ -943,7 +942,9 @@ __device__ __forceinline__ uint32_t urtq_quarter_cand(const uint8_t* page, uint3
     return (reinterpret_cast<const uint32_t*>(page)[(e >> 3) & 1023u] >> bit) & ((1u << out) - 1u);
 }
 
-// Group J of four slots; the arrays start at the first of the four slots
+// At Q=2 a pair covers the full schedule. On CUDA this shorter loop keeps the phase costs in registers.
+constexpr int urtq_quarter_span(int q) { return !PQX_HIP && q == 2 ? 2 : 4; }
+
 template <int Q, int J, int CW_REG>
 __device__ __forceinline__ void urtq_quarter_group(uint32_t& t, const uint32_t (&cw_reg)[CW_REG], const uint32_t* cw_sh, uint32_t& phase,
                                                   const __half2* cell, const uint8_t* risk, __half* metric,
@@ -956,7 +957,7 @@ __device__ __forceinline__ void urtq_quarter_group(uint32_t& t, const uint32_t (
     urtq_quarter_step<A, pqx_k4_width(Q, Next), Repeat, Src != Dst, CW_REG>(
         t, cw_reg, cw_sh, phase, cell + P, metric + Src, metric + Dst,
         reinterpret_cast<uint32_t*>(hist + J * kUrtqVitHistStep) + t, record);
-    if constexpr (J + 1 < urtq_groups(Q))
+    if constexpr (Next < urtq_quarter_span(Q))
         urtq_quarter_group<Q, J + 1, CW_REG>(t, cw_reg, cw_sh, phase, cell, risk, metric, hist, bad, record);
 }
 
@@ -964,6 +965,7 @@ template<int Q>
 __device__ __forceinline__ void urtq_quarter_search(const UrtqVitParams& p)
 {
     constexpr int G = urtq_groups(Q), N = 1 << (16 - pqx_k4_width(Q, 0)), CW_REG = urtq_quarter_cw_reg(Q);
+    constexpr int Step = urtq_quarter_span(Q), Pages = G * Step / 4;
     extern __shared__ __align__(16) uint32_t dyn_smem[];
     __shared__ __half2 sh_cell[256];
     __shared__ uint32_t sh_red[34];
@@ -1040,11 +1042,11 @@ __device__ __forceinline__ void urtq_quarter_search(const UrtqVitParams& p)
             }
             __syncthreads();
             #pragma unroll 1
-            for (int i = 0; i < 256; i += 4)
+            for (int i = 0; i < 256; i += Step)
             {
                 const int r = (i + roll) & 255;
                 urtq_quarter_group<Q, 0, CW_REG>(t, cw_reg, cw_sh, phase, cell + r, risk + r, m,
-                                                 hist + (r >> 2) * G * kUrtqVitHistStep, bad, !roll || r < 128);
+                                                 hist + (r / Step) * Pages * kUrtqVitHistStep, bad, !roll || r < 128);
             }
             const uint32_t last = roll ? urtq_terminal<N>(t, m, red) : 0;
             if (!t)
