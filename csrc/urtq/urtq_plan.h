@@ -14,7 +14,7 @@ std::string urtq1_target(int64_t device);
 void urtq_codeword_into(const at::Tensor& out);    // test hook: out F16 [65536] = C(s) of the device ALU-h2 path
 int urtq_is_hip();
 
-at::Tensor mxfp4_plane(const at::Tensor& scales, double stretch);
+at::Tensor mxfp4_plane(const at::Tensor& scales, const at::Tensor& weights);
 
 class Mxfp4LatticePlan
 {

@@ -5,12 +5,21 @@ import json
 import time
 from pathlib import Path
 
+import numpy as np
+import runpy
 import torch
 import pqx_ext as pq
 from pqx_ext import encode
 
 
+mx_test = runpy.run_path(str(Path(__file__).with_name("mxfp4_lattice.py")))
+oracle = mx_test["oracle"]
+
+
 def measure(path, name, run, check, weights, seconds):
+    run()
+    torch.cuda.synchronize()
+    check()
     for _ in range(3):
         run()
     torch.cuda.synchronize()
@@ -37,51 +46,81 @@ def measure(path, name, run, check, weights, seconds):
 
 def main(out, q, seconds):
     assert pq.urtq1_target(0) == "sm_121a"
+    rng = np.random.default_rng(44)
     torch.manual_seed(44)
     rows = []
+
+    def record(name, run, check, weights, **metadata):
+        rows.append(dict(measure(out, name, run, check, weights, seconds), **metadata))
+        tmp = out / "timing.tmp"
+        tmp.write_text(json.dumps(dict(k4=q, rows=rows), indent=1))
+        tmp.replace(out / "timing.json")
+        print("PASS", name, rows[-1]["ms"], flush=True)
+
+    def checked(name, run, dest, expected, **metadata):
+        dest.fill_(torch.nan)
+        def check():
+            assert dest.float().cpu().numpy().tobytes() == expected.astype("f", copy=False).tobytes(), name
+        record(name, run, check, n*k, **metadata)
+
     for k, n in [(5120, 2304), (2304, 5120)]:
         tag = f"k{k}_n{n}_q{q}"
-        scales = torch.randint(120, 122, (n, k//32), dtype=torch.uint8)
-        scales.view(-1)[::733] = 119
-        tr = torch.randint(-32768, 32768, (k//16, n//16, 4*q), dtype=torch.int16, device="cuda")
-        plane = pq.mxfp4_plane(scales, .015625)
+        scales, packed, stretches = mx_test["source"](rng, k, n)
+        words = rng.integers(0, 1 << 32, (k//16, n//16, 2*q), dtype="<u4")
+        tr = torch.from_numpy(words.view("<i2")).cuda()
+        plane = mx_test["make_plane"](scales, packed, stretches)
         mx = pq.Mxfp4LatticePlan(tr, plane)
         y = torch.empty((n, k), device="cuda", dtype=torch.float16)
-        act = torch.randn(16, k, device="cuda", dtype=y.dtype)
+        # Select columns throughout K. Both paths have exact FP32 dot products.
+        pick = np.linspace(0, k-1, 16, dtype=int)
+        act = torch.zeros((16, k), device="cuda", dtype=y.dtype)
+        act[torch.arange(16), torch.from_numpy(pick)] = 1
         z = torch.empty((16, n), device="cuda", dtype=torch.float32)
-        valid = lambda: torch._assert(torch.isfinite(z).all(), "nonfinite product")
-        finite = lambda: torch._assert(torch.isfinite(y).all(), "nonfinite decode")
         if q % 2 == 0:
             su, sv = (torch.ones(v, device="cuda", dtype=y.dtype) for v in (k, n))
             plan = pq.Urtq1LinearPlanV2([tr], [su], [sv], k4=[q])
             ids = torch.arange(n//16, dtype=torch.int32, device="cuda")
-            rows.append(measure(out, tag+"_cubic_unscaled", lambda: plan.decode_tiles_into(ids, y.view(-1, k, 16)),
-                                finite, n*k, seconds))
+            tiles = oracle["ref_tiles"](None, words.view("<i2"), q//2)
+            checked(tag+"_cubic_unscaled", lambda: plan.decode_tiles_into(ids, y.view(-1, k, 16)), y, tiles)
             scratch = torch.empty(max(1, plan.workspace_bytes(16, -1)), dtype=torch.uint8, device="cuda")
-            rows.append(measure(out, tag+"_cubic_m16", lambda: plan.run_into(act, z, scratch), valid, n*k, seconds))
-        rows.append(measure(out, tag+"_lattice", lambda: mx.decode_into(y), finite, n*k, seconds))
-        rows[-1].update(plane_bytes=plane.nbytes, trellis_bytes=tr.nbytes)
-        rows.append(measure(out, tag+"_lattice_m16", lambda: mx.run_into(act, z), valid, n*k, seconds))
-    # A fixed batch of 64 tiles for one LDLQ step. Include the final pack in both arms.
+            checked(tag+"_cubic_m16", lambda: plan.run_into(act, z, scratch), z, tiles[:, pick].transpose(1, 0, 2).reshape(16, n))
+        expected = oracle["mxfp4_decode"](words, q, scales, stretches)
+        checked(tag+"_lattice", lambda: mx.decode_into(y), y, expected, plane_bytes=plane.nbytes, trellis_bytes=tr.nbytes)
+        checked(tag+"_lattice_m16", lambda: mx.run_into(act, z), z, expected[:, pick].T)
+
     t = 64
     status = torch.zeros(1, device="cuda", dtype=torch.int32)
-    check = lambda: torch._assert(status.item() == 0, "search status")
     x = torch.randn(t, 256, device="cuda")
     gain = torch.ones_like(x)
     exp = torch.full((t, 16), 120, dtype=torch.uint8, device="cuda")
-    work = torch.empty(encode.mxfp4_workspace_bytes(t, q), dtype=torch.uint8, device="cuda")
     if q % 2 == 0:
-        codes, values = torch.empty_like(x, dtype=torch.int16), torch.empty_like(x)
-        wire = torch.empty((t, 4*q), dtype=torch.int16, device="cuda")
-        h = gain.half()
+        work = torch.empty(encode.urtq_trellis_search_workspace_bytes_k4(t, k4=q), dtype=torch.uint8, device="cuda")
+        codes = torch.full_like(x, -1, dtype=torch.int16)
+        values = torch.full_like(x, torch.nan)
+        wire = torch.full((t, 4*q), -1, dtype=torch.int16, device="cuda")
+        trace = oracle["search_k4"](x[0].cpu().numpy(), np.ones(256), q)
         def cubic():
-            encode.urtq_trellis_search_k4(x, h, codes, values, work, k4=q, status=status)
+            encode.urtq_trellis_search_k4(x, gain16, codes, values, work, k4=q, status=status)
             encode.urtq_pack_k4(codes, wire, k4=q, status=status)
-        rows.append(measure(out, "cubic_search", cubic, check, x.numel(), seconds))
+        def cubic_check():
+            assert status.item() == 0 and values.isfinite().all()
+            assert wire[0].cpu().numpy().tobytes() == oracle["pack_k4"](trace, q).tobytes()
+            np.testing.assert_array_equal(values[0].cpu().numpy(), oracle["cubic_k4"]()[0][trace])
+        gain16 = gain.half()
+        record("cubic_search", cubic, cubic_check, x.numel())
     target = x * .015625
-    rows.append(measure(out, "lattice_search", lambda: encode.mxfp4_search(target, gain, exp, .015625, q, work, status),
-                        check, x.numel(), seconds))
-    (out / "timing.json").write_text(json.dumps(dict(k4=q, rows=rows), indent=1))
+    work = torch.empty(encode.mxfp4_workspace_bytes(t, q), dtype=torch.uint8, device="cuda")
+    plane_device = plane.cuda()
+    bits, ref = mx_test["reference"](target[0].cpu().numpy(), np.ones(256, "f"), exp[0].cpu().numpy(), stretches, q)
+    def lattice():
+        nonlocal wire_mx, values_mx
+        wire_mx, values_mx = encode.mxfp4_search(target, gain, exp, plane_device, q, work, status)
+    def lattice_check():
+        assert status.item() == 0 and values_mx.isfinite().all()
+        assert wire_mx[0].cpu().numpy().tobytes() == bits.tobytes()
+        np.testing.assert_array_equal(values_mx[0].cpu().numpy(), ref)
+    wire_mx = values_mx = None
+    record("lattice_search", lattice, lattice_check, x.numel())
 
 
 if __name__ == "__main__":

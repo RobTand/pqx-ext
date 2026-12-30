@@ -127,14 +127,14 @@ int64_t mxfp4_workspace_bytes(int64_t tiles, int64_t q)
 }
 
 std::tuple<at::Tensor, at::Tensor> mxfp4_search(const at::Tensor& x, const at::Tensor& gain, const at::Tensor& exponents,
-    double stretch, int64_t q, const at::Tensor& work, const c10::optional<at::Tensor>& status)
+    const at::Tensor& plane, int64_t q, const at::Tensor& work, const c10::optional<at::Tensor>& status)
 {
     const char* who = "mxfp4_search";
     TORCH_CHECK(x.is_cuda() && x.dim() == 2, "MXL1 expects device F32 [T,256]");
     const auto dev = x.device();
     const int64_t tiles = x.size(0), bytes = mxfp4_workspace_bytes(tiles, q);
-    const at::Half scale{float(stretch)};
-    TORCH_CHECK(mx4::stretch(scale.x), "invalid MXL1 stretch");
+    enc_check(plane, who, "plane", at::kShort, {-1}, dev, 4);
+    TORCH_CHECK(plane.numel() >= mx4::header_words, "truncated MXL1 header");
     enc_check(x, who, "x", at::kFloat, {tiles, 256}, dev, 16);
     enc_check(gain, who, "gain", at::kFloat, {tiles, 256}, dev, 16);
     enc_check(exponents, who, "exponents", at::kByte, {tiles, 16}, dev, 16);
@@ -146,8 +146,9 @@ std::tuple<at::Tensor, at::Tensor> mxfp4_search(const at::Tensor& x, const at::T
     const auto word = enc_status(status, who, dev);
     const PqxEpiSpan w[] = {enc_span(&work, bytes, 256, "work"), enc_span(&word, 4, 4, "status")};
     const PqxEpiSpan r[] = {enc_span(&x, bytes_of(x), 16, "x"), enc_span(&gain, bytes_of(gain), 16, "gain"),
-                            enc_span(&exponents, bytes_of(exponents), 16, "exponents")};
-    const auto* why = pqx_epi_check_spans(w, 2, r, 3);
+                            enc_span(&exponents, bytes_of(exponents), 16, "exponents"),
+                            enc_span(&plane, bytes_of(plane), 4, "plane")};
+    const auto* why = pqx_epi_check_spans(w, 2, r, 4);
     TORCH_CHECK(!why, who, ": ", why);
     const auto packed = at::empty({tiles, 4*q}, x.options().dtype(at::kShort));
     const auto values = at::empty({tiles, 256}, x.options());
@@ -158,7 +159,8 @@ std::tuple<at::Tensor, at::Tensor> mxfp4_search(const at::Tensor& x, const at::T
                                           (16384 + 1024) * sizeof(float), who);
     MxSearch p{x.data_ptr<float>(), gain.data_ptr<float>(), exponents.data_ptr<uint8_t>(),
                static_cast<uint32_t*>(packed.data_ptr()), values.data_ptr<float>(), work.data_ptr<uint8_t>(),
-               static_cast<uint32_t*>(word.data_ptr()), float(scale), int(q), int(tiles), stride};
+               static_cast<uint32_t*>(word.data_ptr()), static_cast<const uint16_t*>(plane.data_ptr()),
+               plane.numel(), int(q), int(tiles), stride};
     const auto blocks = bytes / (256 * stride);
     const auto grid = blocks < cap ? blocks : cap;
     mx_search<<<grid, 1024, smem, enc_stream(x)>>>(p);

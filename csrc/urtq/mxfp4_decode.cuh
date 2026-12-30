@@ -14,7 +14,6 @@ struct MxDecode
 __device__ __forceinline__ void mx_fragment(MxDecode p, int kt, int nt, int lane, uint32_t (&b)[4])
 {
     const int block = (kt / 2) * (p.n/16) + nt;
-    const float stretch = __half2float(__ushort_as_half(p.plane[2]));
     const auto* tr = p.tiles + (int64_t(kt) * (p.n/16) + nt) * 2 * p.q;
     #pragma unroll
     for (int i = 0; i < 4; ++i)
@@ -23,7 +22,7 @@ __device__ __forceinline__ void mx_fragment(MxDecode p, int kt, int nt, int lane
         pqx_pair_k4(tr, pqx_pair_meta_k4(p.q, 8*lane + 2*i), x, y);
         const int e = mx4::read(p.plane, p.count/2, block, lane/4 + (i/2)*8);
         const auto bits = pqx_bytesum2(urtq_hash(x), urtq_hash(y), 0x64006400u);
-        const __half2 v = urtq_cw2_e2m1(bits, stretch, e);
+        const __half2 v = urtq_cw2_e2m1(bits, p.plane, e);
         // All admitted values are exact in both types.
         b[i] = p.bf16 ? (__float_as_uint(__low2float(v)) >> 16) |
                         (__float_as_uint(__high2float(v)) & 0xffff0000u) : urtq_h2bits(v);

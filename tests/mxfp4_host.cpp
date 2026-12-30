@@ -7,32 +7,66 @@
 int main()
 {
     constexpr int n = 48, k = 32*23, count = 69;
-    std::vector<uint8_t> scales(n*k/32);
+    std::vector<uint8_t> scales(n*k/32), weights(n*k/2, 0xe2); // +1 and -4
+    auto pack = [&] { return mx4::pack(scales.data(), n, k, weights.data()); };
+    auto valid = [&](const auto& p) { return mx4::valid(p.data(), p.size(), n, k); };
     for (int t = 0; t < count; ++t)
         for (int c = 0; c < 16; ++c)
             scales[(t%3*16+c)*23+t/3] = c%3 ? 120 : 121;
-    const auto common = mx4::pack(scales.data(), n, k, 0x3c00);
-    assert(common.size() == 8 + 3*36 && common[3] == 0x7978 && common[12] == 0x9249);
+    auto common = pack();
+    assert(valid(common) && common.size() == 12 + 3*36 && common[2] == 0x0278);
+    assert(common[3] == 0x7978 && common[16] == 0x9249);
+    assert(mx4::stretch(common.data(), 120) == float(1.1 * std::sqrt(8.5) / .293886130554747 / 128));
+    assert(mx4::stretch(common.data(), 121) == 2 * mx4::stretch(common.data(), 120));
+    common[3] = 0x7879;
+    for (int i = 0; i < count; ++i) common[16 + i/32*36 + i%32] ^= 0xffff;
+    assert(!valid(common)); // Same exponents, reversed frequency order.
     for (int t : {0, 15, 16, 31, 32, 63, 68})
         for (int c = 0; c < 16; ++c)
             scales[(t%3*16+c)*23+t/3] = 114 + (t+c)%27;
-    auto wire = mx4::pack(scales.data(), n, k, 0x3c00);
-    assert(wire.size() == common.size() + 7*8 && wire[44] == 4 && wire[80] == 6);
-    assert(mx4::valid(wire.data(), wire.size(), n, k));
+    const auto wire = pack();
+    constexpr int offset = 8 + 2*27;
+    assert(valid(wire) && wire[2] == 0x1b72 && wire.size() == offset + 3*36 + 7*8);
+    assert(wire[offset+36] == 4 && wire[offset+72] == 6);
     for (int t = 0; t < count; ++t)
         for (int c = 0; c < 16; ++c)
             assert(mx4::read(wire.data(), count, t, c) == scales[(t%3*16+c)*23+t/3]);
     for (size_t i = 0; i < wire.size(); ++i) assert(!mx4::valid(wire.data(), i, n, k));
-    for (int i : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 44, 82, 116})
+    for (int i : {0, 1, 2, 3, 4, 5, 6, 7, offset, offset+1, offset+4, offset+36, offset+74, offset+81, offset+108})
     {
         auto corrupt = wire;
         corrupt[i] = 0xffff;
-        assert(!mx4::valid(corrupt.data(), corrupt.size(), n, k));
+        assert(!valid(corrupt));
     }
+    for (float s : {0.f, -1.f, NAN, INFINITY, 3.5f/8192, 23.f/8192})
+    {
+        auto corrupt = wire;
+        std::memcpy(corrupt.data()+8, &s, sizeof s);
+        assert(!valid(corrupt));
+    }
+    std::fill(weights.begin(), weights.end(), 0x80);
+    std::fill(scales.begin(), scales.end(), 120);
+    auto single = pack();
+    assert(valid(single) && single[3] == 0x7878 && mx4::stretch(single.data(), 120) == 3.53125f/128);
+    single[14] = 1;
+    assert(!valid(single));
+    std::fill(scales.begin()+scales.size()/2, scales.end(), 122);
+    auto gap = pack();
+    assert(valid(gap) && gap[3] == 0x7a78 && mx4::stretch(gap.data(), 121) == 0);
+    gap[11] = 0x8000; // A hole must have the all-zero representation.
+    assert(!valid(gap));
+    gap = pack();
+    gap[14+72+2] = 1 << 4;
+    gap[14+72+4+4] = 0;
+    gap.insert(gap.end(), 8, 0x7a7a); // Last block needs no exception.
+    assert(!valid(gap));
+    gap = pack();
+    gap.push_back(0);
+    assert(!valid(gap));
     for (int bad : {0, 113, 141, 255})
     {
         scales[0] = bad;
-        try { mx4::pack(scales.data(), n, k, 0x3c00); std::abort(); }
+        try { pack(); std::abort(); }
         catch (const std::invalid_argument&) {}
     }
     for (int q = -1; q <= 33; ++q)

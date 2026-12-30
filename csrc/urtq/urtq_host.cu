@@ -419,11 +419,15 @@ static bool mx_host_plane(const at::Tensor& t, at::ScalarType type, int dims)
            t.storage_offset() + t.numel() <= int64_t(t.storage().nbytes() / t.element_size());
 }
 
-at::Tensor mxfp4_plane(const at::Tensor& scales, double stretch)
+at::Tensor mxfp4_plane(const at::Tensor& scales, const at::Tensor& weights)
 {
     TORCH_CHECK(mx_host_plane(scales, at::kByte, 2) && scales.size(1) <= INT32_MAX / 32,
                 "MXL1 expects contiguous CPU U8 [N,K/32]");
-    const auto data = mx4::pack(scales.data_ptr<uint8_t>(), scales.size(0), scales.size(1)*32, at::Half(float(stretch)).x);
+    TORCH_CHECK((mx_host_plane(weights, at::kChar, 2) || mx_host_plane(weights, at::kByte, 2)) &&
+                weights.size(0) == scales.size(0) && weights.size(1) == scales.size(1)*16,
+                "MXL1 expects contiguous packed CPU I8 or U8 [N,K/2]");
+    const auto data = mx4::pack(scales.data_ptr<uint8_t>(), scales.size(0), scales.size(1)*32,
+                                static_cast<const uint8_t*>(weights.data_ptr()));
     auto plane = at::empty({int64_t(data.size())}, at::TensorOptions().dtype(at::kShort).device(at::kCPU));
     std::memcpy(plane.data_ptr(), data.data(), data.size()*2);
     return plane;

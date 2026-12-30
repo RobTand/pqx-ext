@@ -1774,6 +1774,46 @@ def cubic_k4():
     return base, base[(((s << 5) | (s >> 11)) & 65535) ^ 0xA5C3]
 
 
+MXL1_WIDTHS = {8: (2, 2, 2, 2), 10: (2, 3, 2, 3), 12: (3, 3, 3, 3),
+               13: (4, 3, 3, 3), 14: (3, 4, 3, 4), 15: (4, 4, 4, 3)}
+E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], "f")
+
+
+def mxfp4_stretches(weights, scales):
+    """Independent RMS per exponent from the packed source. Include every output in the matrix."""
+    packed = weights.view("u1").reshape(-1, 16)
+    levels = E2M1[np.stack((packed & 7, (packed >> 4) & 7))]
+    energy = np.square(levels, dtype="d").mean((0, 2))
+    rms = np.sqrt(np.square(cubic_k4()[0], dtype="d").mean())
+    return {int(e): np.float32(2.**(int(e)-127) * max(3.53125, 1.1 * np.sqrt(energy[scales.ravel() == e].mean()) / rms))
+            for e in np.unique(scales)}
+
+
+def mxfp4_book(e, stretch):
+    """Visit even significands first so argmin breaks exact ties to even."""
+    signed = cubic_k4()[0].astype("f") * stretch
+    grid = E2M1[[0, 2, 4, 6, 1, 3, 5, 7]] * (2.**(int(e)-127))
+    v = grid[np.abs(np.abs(signed[:, None]) - grid).argmin(1)]
+    return np.where(v == 0, 0, np.copysign(v, signed))
+
+
+def mxfp4_decode(words, q, scales, stretches):
+    """Read each ring window from two U32 words. Return [N,K] for a complete MXL1 matrix."""
+    kt, nt, _ = words.shape
+    ends = np.cumsum(MXL1_WIDTHS[q] * 64)[slot_map()]
+    pos, bit = np.divmod(ends, 32)
+    books = np.zeros((max(stretches) - min(stretches) + 1, 65536), "f")
+    for e, s in stretches.items():
+        books[e-min(stretches)] = mxfp4_book(e, s)
+    out = np.empty((nt*16, kt*16), "f")
+    for i, row in enumerate(words):
+        pair = (row[:, pos-1].astype("u8") << 32) | row[:, pos % (2*q)]
+        raw = (pair >> (32-bit).astype("u8")).astype("u2")
+        exp = scales[:, i//2].reshape(nt, 1, 16) - min(stretches)
+        out[:, 16*i:16*i+16] = books[exp, raw].transpose(0, 2, 1).reshape(-1, 16)
+    return out
+
+
 def unpack_k4(words, q):
     widths = widths_k4(q)
     if words.shape[-1] != 2*q or words.dtype != np.dtype("<u4"):

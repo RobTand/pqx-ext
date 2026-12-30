@@ -8,9 +8,17 @@
 namespace mx4 {
 PQX_RING_FN int column(int slot) { return (slot >> 5) + (slot & 4) * 2; }
 
+PQX_RING_FN float stretch(const uint16_t* plane, int e)
+{
+    float value;
+    __builtin_memcpy(&value, plane + header_words + 2*(e - (plane[2] & 255)), sizeof value);
+    return value;
+}
+
 PQX_RING_FN int read(const uint16_t* p, uint32_t count, uint32_t t, int c)
 {
-    const uint16_t* h = p + header_words + t / 32 * page_words;
+    const int offset = header_words + 2*(p[2] >> 8);
+    const uint16_t* h = p + offset + t / 32 * page_words;
     const uint32_t mask = h[2] | (uint32_t(h[3]) << 16), bit = 1u << (t % 32);
     if (!(mask & bit)) return (p[3] >> (((h[4 + t%32] >> c) & 1) * 8)) & 255;
     const uint32_t before = mask & (bit - 1);
@@ -19,7 +27,7 @@ PQX_RING_FN int read(const uint16_t* p, uint32_t count, uint32_t t, int c)
 #else
     const uint32_t rank = __popc(before);
 #endif
-    const size_t start = header_words + ((count + 31) / 32) * page_words;
+    const size_t start = offset + ((count + 31) / 32) * page_words;
     const size_t row = (h[0] | (uint32_t(h[1]) << 16)) + rank;
     return (p[start + row * 8 + c/2] >> (8 * (c%2))) & 255;
 }
@@ -38,9 +46,10 @@ PQX_RING_FN float rounded(float x, float scale)
 #include "urtq/urtq_codeword.cuh"
 
 // Both inputs use the same source group. bits holds two biased byte sums, as in urtq_cw2_p.
-__device__ __forceinline__ __half2 urtq_cw2_e2m1(uint32_t bits, float stretch, int exponent)
+__device__ __forceinline__ __half2 urtq_cw2_e2m1(uint32_t bits, const uint16_t* plane, int exponent)
 {
     const float scale = __uint_as_float(uint32_t(exponent) << 23);
+    const float stretch = mx4::stretch(plane, exponent);
     const __half2 h = urtq_cw2_p(bits);
     return __floats2half2_rn(mx4::rounded(__low2float(h) * stretch, scale),
                             mx4::rounded(__high2float(h) * stretch, scale));

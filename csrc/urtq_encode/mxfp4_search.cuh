@@ -12,9 +12,20 @@ struct MxSearch
     float* values;
     uint8_t* history;
     uint32_t* status;
-    float stretch;
+    const uint16_t* plane;
+    int64_t words;
     int q, tiles, stride;
 };
+
+// The encoder only reads the stretch table. Check its extent before reading an entry.
+__device__ __forceinline__ bool mx_has_stretch(MxSearch p, int e)
+{
+    const int lo = p.plane[2] & 255, span = p.plane[2] >> 8;
+    if (p.plane[0] != 0x584d || p.plane[1] != 0x314c || lo < mx4::min_e || lo + span > mx4::max_e + 1 ||
+        e < lo || e >= lo + span || mx4::header_words + 2*span > p.words) return false;
+    const float u = __uint_as_float(uint32_t(e) << 23), s = mx4::stretch(p.plane, e);
+    return s >= mx4::reach*u && s <= mx4::max_stretch*u;
+}
 
 // Each thread retains up to 16 winning costs until the block finishes reading the old metrics.
 template<int B>
@@ -61,7 +72,7 @@ __global__ __launch_bounds__(1024, 1) void mx_search(MxSearch p)
         const auto* gain = p.gain + t*256;
         if (!tid) bad = 0;
         __syncthreads();
-        if ((tid < 16 && (exp[tid] < 114 || exp[tid] > 140)) ||
+        if ((tid < 16 && !mx_has_stretch(p, exp[tid])) ||
             (tid < 256 && !(fabsf(x[tid]) <= 65504.f && gain[tid] >= 0.f && gain[tid] <= 65504.f)))
             atomicOr(&bad, kUrtqEncNonfinite);
         __syncthreads();
@@ -87,7 +98,7 @@ __global__ __launch_bounds__(1024, 1) void mx_search(MxSearch p)
                 {
                     // Four slots share the same output column and source exponent.
                     if (tid < 1021)
-                        book[tid] = __low2float(urtq_cw2_e2m1((0x6400u + tid)*0x10001u, p.stretch, exp[mx4::column(r)]));
+                        book[tid] = __low2float(urtq_cw2_e2m1((0x6400u + tid)*0x10001u, p.plane, exp[mx4::column(r)]));
                     __syncthreads();
                 }
                 const int a = pqx_k4_width(q, r), b = pqx_k4_width(q, r+1);
@@ -129,7 +140,7 @@ __global__ __launch_bounds__(1024, 1) void mx_search(MxSearch p)
             const uint32_t s = raw[tid];
             if (!urtq_ring_link(s, raw[(tid + 255) & 255], pqx_k4_width(q, tid))) atomicOr(&bad, kUrtqEncRing);
             const auto h = urtq_hash(s);
-            const auto v = urtq_cw2_e2m1(pqx_bytesum2(h, h, 0x64006400u), p.stretch, exp[mx4::column(tid)]);
+            const auto v = urtq_cw2_e2m1(pqx_bytesum2(h, h, 0x64006400u), p.plane, exp[mx4::column(tid)]);
             p.values[t*256 + tid] = __low2float(v);
         }
         if (tid < 2*q)
