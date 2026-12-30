@@ -5,6 +5,9 @@
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
+    m.def("mxfp4_workspace_bytes", &mxfp4_workspace_bytes, py::arg("tiles"), py::arg("k4").noconvert());
+    m.def("mxfp4_search", &mxfp4_search, py::arg("x"), py::arg("gain"), py::arg("exponents"),
+          py::arg("stretch"), py::arg("k4").noconvert(), py::arg("work"), py::arg("status") = py::none());
     m.def("urtq_trellis_search", &urtq_trellis_search, py::arg("x"), py::arg("gain"), py::arg("k2"), py::arg("codes_out"),
           py::arg("values_out"), py::arg("work"), py::kw_only(), py::arg("prev") = py::none(), py::arg("cut") = 0,
           py::arg("affine") = false, py::arg("status") = py::none());

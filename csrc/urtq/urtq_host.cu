@@ -19,6 +19,7 @@
 #include <tuple>
 #include <unordered_map>
 #include "urtq/urtq_mma.cuh"
+#include "urtq/mxfp4_decode.cuh"
 #include "urtq/urtq_prefill.cuh"
 #include "urtq/urtq_act.cuh"
 #include "urtq/urtq_moe.cuh"
@@ -409,6 +410,71 @@ static void refuse_capture(int device, const char* who)
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     URTQ_CUDA(cudaStreamIsCapturing(urtq_stream(device), &st));
     TORCH_CHECK(st == cudaStreamCaptureStatusNone, who, ": construct the plan outside graph capture");
+}
+
+static bool mx_host_plane(const at::Tensor& t, at::ScalarType type, int dims)
+{
+    return t.device().is_cpu() && t.scalar_type() == type && t.dim() == dims && t.is_contiguous() &&
+           !t.is_neg() && t.has_storage() && t.storage_offset() >= 0 &&
+           t.storage_offset() + t.numel() <= int64_t(t.storage().nbytes() / t.element_size());
+}
+
+at::Tensor mxfp4_plane(const at::Tensor& scales, double stretch)
+{
+    TORCH_CHECK(mx_host_plane(scales, at::kByte, 2) && scales.size(1) <= INT32_MAX / 32,
+                "MXL1 expects contiguous CPU U8 [N,K/32]");
+    const auto data = mx4::pack(scales.data_ptr<uint8_t>(), scales.size(0), scales.size(1)*32, at::Half(float(stretch)).x);
+    auto plane = at::empty({int64_t(data.size())}, at::TensorOptions().dtype(at::kShort).device(at::kCPU));
+    std::memcpy(plane.data_ptr(), data.data(), data.size()*2);
+    return plane;
+}
+
+Mxfp4LatticePlan::Mxfp4LatticePlan(const at::Tensor& trellis, const at::Tensor& plane) : trellis_(trellis)
+{
+    TORCH_CHECK(trellis.is_cuda() && trellis.dim() == 3 && trellis.size(0) <= INT32_MAX / 16 &&
+                trellis.size(1) <= INT32_MAX / 16, "MXL1 expects device I16 [K/16,N/16,4*q]");
+    const int dev = trellis.device().index();
+    const at::cuda::CUDAGuard guard(trellis.device());
+    refuse_capture(dev, "MXL1");
+    TORCH_CHECK(urtq1_target(dev) == "sm_121a", "MXL1 requires native sm_121a");
+    k_ = trellis.size(0)*16;
+    n_ = trellis.size(1)*16;
+    q_ = trellis.size(2)/4;
+    TORCH_CHECK(mx4::rate(q_), "invalid MXL1 rate");
+    check_tensor(trellis, "trellis", {at::kShort}, {k_/16, n_/16, 4*q_}, dev);
+    TORCH_CHECK(mx_host_plane(plane, at::kShort, 1), "MXL1 expects a CPU I16 plane");
+    const auto copy = plane.clone();
+    TORCH_CHECK(mx4::valid(static_cast<const uint16_t*>(copy.data_ptr()), copy.numel(), n_, k_), "invalid MXL1 plane");
+    plane_ = copy.to(trellis.device());
+}
+
+void Mxfp4LatticePlan::apply(const at::Tensor* x, const at::Tensor& out) const
+{
+    const int dev = trellis_.device().index();
+    check_tensor(trellis_, "trellis", {at::kShort}, {k_/16, n_/16, 4*q_}, dev);
+    if (x)
+    {
+        check_tensor(*x, "x", {at::kHalf, at::kBFloat16}, {-1, k_}, dev);
+        TORCH_CHECK(x->size(0) > 0 && x->size(0) <= 65535*16, "invalid MXL1 row count");
+        check_tensor(out, "out", {at::kFloat}, {x->size(0), n_}, dev);
+    }
+    else check_tensor(out, "out", {at::kHalf, at::kBFloat16}, {n_, k_}, dev);
+    const PqxEpiSpan w[] = {span_of(out, "out")};
+    PqxEpiSpan r[3] = {span_of(trellis_, "trellis"), span_of(plane_, "plane")};
+    if (x) r[2] = span_of(*x, "x");
+    check_disjoint(w, 1, r, x ? 3 : 2, "MXL1");
+    const at::cuda::CUDAGuard guard(trellis_.device());
+    MxDecode p{static_cast<const uint32_t*>(trellis_.data_ptr()), static_cast<const uint16_t*>(plane_.data_ptr()),
+               int(k_), int(n_), int(q_), int(n_*k_/256), (x ? *x : out).scalar_type() == at::kBFloat16};
+    if (x)
+    {
+        dim3 grid((n_+63)/64, (x->size(0)+15)/16);
+        mx_linear<<<grid, 128, 0, urtq_stream(dev)>>>(p, static_cast<const uint32_t*>(x->data_ptr()),
+                                                       out.data_ptr<float>(), int(x->size(0)));
+    }
+    else
+        mx_decode<<<(n_*k_/256 + 7)/8, 256, 0, urtq_stream(dev)>>>(p, static_cast<uint16_t*>(out.data_ptr()));
+    urtq_launched("MXL1");
 }
 
 void urtq_codeword_into(const at::Tensor& out)

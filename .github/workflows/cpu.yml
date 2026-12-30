@@ -100,3 +100,6 @@ jobs:
 
       - name: Check the H16 accumulator and V4k metric
         run: python -I -B tests/test_urtq_oracle_ch16.py
+
+      - name: Check MXL1 closed rings and E2M1 values
+        run: python -I -B tests/mxfp4_lattice.py

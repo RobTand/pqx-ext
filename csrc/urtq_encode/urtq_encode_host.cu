@@ -13,6 +13,7 @@
 #include <ATen/ops/zeros.h>
 #include "urtq_encode/urtq_encode_plan.h"
 #include "urtq_encode/urtq_viterbi.cuh"
+#include "urtq_encode/mxfp4_search.cuh"
 #include "urtq/urtq_target.h"
 
 int urtq_encode_is_hip() { return PQX_HIP; }
@@ -117,6 +118,53 @@ static int64_t enc_persist_grid_cap(int dev_idx, int64_t q, const void* fn, size
     if (cap > kUrtqEncPersistMax) cap = kUrtqEncPersistMax;
     if (dev_idx >= 0 && dev_idx < 64) cache[dev_idx][q].store(static_cast<int>(cap), std::memory_order_release);
     return cap;
+}
+
+int64_t mxfp4_workspace_bytes(int64_t tiles, int64_t q)
+{
+    TORCH_CHECK(mx4::rate(q) && tiles > 0 && tiles <= INT32_MAX, "invalid MXL1 rate or tile count");
+    return (tiles < 64 ? tiles : 64) * 256 * (65536 >> (q/4));
+}
+
+std::tuple<at::Tensor, at::Tensor> mxfp4_search(const at::Tensor& x, const at::Tensor& gain, const at::Tensor& exponents,
+    double stretch, int64_t q, const at::Tensor& work, const c10::optional<at::Tensor>& status)
+{
+    const char* who = "mxfp4_search";
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2, "MXL1 expects device F32 [T,256]");
+    const auto dev = x.device();
+    const int64_t tiles = x.size(0), bytes = mxfp4_workspace_bytes(tiles, q);
+    const at::Half scale{float(stretch)};
+    TORCH_CHECK(mx4::stretch(scale.x), "invalid MXL1 stretch");
+    enc_check(x, who, "x", at::kFloat, {tiles, 256}, dev, 16);
+    enc_check(gain, who, "gain", at::kFloat, {tiles, 256}, dev, 16);
+    enc_check(exponents, who, "exponents", at::kByte, {tiles, 16}, dev, 16);
+    enc_check(work, who, "work", at::kByte, {-1}, dev, 256);
+    TORCH_CHECK(work.numel() >= bytes, "MXL1 needs ", bytes, " workspace bytes");
+    const at::cuda::CUDAGuard guard(dev);
+    TORCH_CHECK(urtq_native_target(dev.index(), reinterpret_cast<const void*>(&mx_search)) == "sm_121a",
+                "MXL1 requires native sm_121a");
+    const auto word = enc_status(status, who, dev);
+    const PqxEpiSpan w[] = {enc_span(&work, bytes, 256, "work"), enc_span(&word, 4, 4, "status")};
+    const PqxEpiSpan r[] = {enc_span(&x, bytes_of(x), 16, "x"), enc_span(&gain, bytes_of(gain), 16, "gain"),
+                            enc_span(&exponents, bytes_of(exponents), 16, "exponents")};
+    const auto* why = pqx_epi_check_spans(w, 2, r, 3);
+    TORCH_CHECK(!why, who, ": ", why);
+    const auto packed = at::empty({tiles, 4*q}, x.options().dtype(at::kShort));
+    const auto values = at::empty({tiles, 256}, x.options());
+    const int stride = 65536 >> (q/4);
+    const size_t smem = (stride + 1024) * sizeof(float);
+    // Cache index zero is outside both URTQ1 rate menus. Configure the maximum once per device.
+    const auto cap = enc_persist_grid_cap(dev.index(), 0, reinterpret_cast<const void*>(&mx_search),
+                                          (16384 + 1024) * sizeof(float), who);
+    MxSearch p{x.data_ptr<float>(), gain.data_ptr<float>(), exponents.data_ptr<uint8_t>(),
+               static_cast<uint32_t*>(packed.data_ptr()), values.data_ptr<float>(), work.data_ptr<uint8_t>(),
+               static_cast<uint32_t*>(word.data_ptr()), float(scale), int(q), int(tiles), stride};
+    const auto blocks = bytes / (256 * stride);
+    const auto grid = blocks < cap ? blocks : cap;
+    mx_search<<<grid, 1024, smem, enc_stream(x)>>>(p);
+    enc_launched(who);
+    enc_verdict(status, word, who);
+    return {packed, values};
 }
 
 int64_t urtq_trellis_search_workspace_bytes_k4(int64_t tiles, int64_t k4)

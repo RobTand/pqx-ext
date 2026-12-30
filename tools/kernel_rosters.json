@@ -1,5 +1,7 @@
 {
  "urtq": [
+  "_Z9mx_decode8MxDecodePt",
+  "_Z9mx_linear8MxDecodePKjPfi",
   "_Z11urtq_moe_gu13UrtqMoeParams",
   "_Z11urtq_tile_l16UrtqLinearParams",
   "_Z11urtq_tile_m16UrtqLinearParams",
@@ -45,6 +47,7 @@
   "_Z26urtq_moe_down_reduce_lo_r113UrtqMoeParams"
  ],
  "urtq_encode": [
+  "_Z9mx_search8MxSearch",
   "_Z15urtq_pack_wordsPKtPjS1_lli",
   "_Z15urtq_viterbi_k213UrtqVitParams",
   "_Z15urtq_viterbi_k313UrtqVitParams",

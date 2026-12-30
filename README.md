@@ -96,6 +96,51 @@ The four new rates require unrotated URTQ1 and a two-pass search with `cut=0`. A
 a zero-width slot repeats the raw state. Rotate that state left by five bits and XOR it with `0xA5C3`
 only for the cubic input. Store the raw state in the trace.
 
+### Experimental MXFP4 lattice (MXL1, native sm_121a)
+
+MXL1 keeps the input basis, the cubic hash and the circular bit stream. For exponent byte
+`e`, let `s = 2**(e-127)`. Multiply the canonical FP16 cubic by the stored FP16 stretch in FP32.
+Round the result divided by `s` to the nearest signed E2M1 level (0, 0.5, 1, 1.5, 2, 3, 4, 6).
+Ties select the even significand. Zero is positive. Multiply by `s`. There is no activation
+transform or `su` / `sv` pair. MXL1 uses separate entry points and leaves both URTQ1 ABIs unchanged.
+
+Store two contiguous little-endian tensors for each weight matrix of shape `[N,K]`.
+N must be a multiple of 16 and K a multiple of 32.
+
+* The I16 trellis has shape `[K/16,N/16,4*q]`. The payload rate is `q/4` bits per weight for
+  `q` in 8, 10, 12, 13, 14, 15. Pack MSB first in each U32 word. Repeat these shifts in order
+  for each rate, respectively, `2222`, `2323`, `3333`, `4333`, `3434`, `4443`.
+* The I16 vector starts with 16 bytes. In order, store ASCII `MXL1`, a positive normal F16 stretch,
+  two U8 E8M0 exponents in descending frequency (lower byte value first on ties), then U32 N and K.
+  Repeat the first exponent if it is the only one. Accept bytes 114 through 140 so all nonzero
+  levels are normal and exact in FP16 and BF16.
+* Enumerate the `T = N*K/512` blocks by input group of 32, then output group of 16.
+  Each page covers 32 blocks. It holds a U32 count of earlier exception blocks, a U32 exception
+  mask, and 32 U16 selector words. Bit c selects the exponent for output c. Zero the selector
+  on an exception and zero unused fields in the final page.
+* If any exponent in a block is outside the pair, set the block bit and append all 16 source
+  bytes to the exception array after the pages. Read it at the page count plus the population
+  count of lower mask bits. The same kernel handles all blocks. With R exceptions the exact
+  size in bytes is `N*K*q/32 + 16 + 72*ceil(T/32) + 16*R`, before any container framing.
+
+Use `pqx_ext.mxfp4_plane(scales, stretch)` with CPU U8 scales of shape `[N,K/32]`.
+For each 16 by 16 tile, supply FP32 targets and nonnegative gains in URTQ ring order
+as device tensors `[tiles,256]`. Supply U8 exponent bytes `[tiles,16]` in output order.
+The two input tiles in each block use the same exponents. Use the same stretch for both calls.
+`pqx_ext.encode.mxfp4_search(x, gain, exponents, stretch, q, work, status=None)` performs
+two FP32 search passes and returns I16 packed words `[tiles,4*q]` and FP32 decoded slots.
+Allocate a device U8 workspace of `pqx_ext.encode.mxfp4_workspace_bytes(tiles, q)` bytes.
+Check the device status word before use if supplied. A set low bit includes invalid exponents.
+
+Restore tile order before constructing `pqx_ext.Mxfp4LatticePlan(trellis, plane)` outside capture.
+The plan checks and copies the CPU plane. Keep the device trellis immutable.
+`decode_into(out)` writes FP16 or BF16 weights to `[N,K]`. For a direct matrix product use
+`run_into(x, out)` with FP16 or BF16 `[M,K]` and FP32 `[M,N]`. It feeds the decoded pairs
+directly to `mma.sync.m16n8k16` and needs no dense weight buffer.
+Run `python -I -B tests/mxfp4_lattice.py` for the NumPy reference. With the installed
+wheel, add `--gpu` for bit parity, both MMA types, invalid inputs and the ABI 2 vectors.
+Serving admission requires separate device parity, quality, memory and throughput checks.
+
 ## Ring embedding sidecars (`pqx_ext._ring`)
 
 `pqx_ext._ring` (`csrc/ring/`) provides clean-room CPU and GPU primitives for hashed n-gram / ring embedding sidecars:

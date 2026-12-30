@@ -856,6 +856,8 @@ def main() -> int:
              ["-O3", "-std=c++17", "-DPQX_COMPAT_HOST_TEST", "-I", csrc_inc], []),
             ("urtq_k4", [root / "tests/urtq_k4_host.cpp"],
              ["-O3", "-std=c++17", "-DPQX_COMPAT_HOST_TEST", "-I", csrc_inc], []),
+            ("mxfp4", [root / "tests/mxfp4_host.cpp"],
+             ["-O3", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-DPQX_COMPAT_HOST_TEST", "-I", csrc_inc], []),
             ("urtq_gfx11_wmma", [root / "tests/urtq_gfx11_wmma_host.cpp"],
              ["-O3", "-std=c++20", "-DPQX_COMPAT_HOST_TEST", "-DPQX_BF16_HOST_TEST", "-I", csrc_inc], []),
             ("native_fp_guards", [root / "tests/native_fp_guards_host.cpp"],
