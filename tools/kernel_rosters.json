@@ -48,7 +48,12 @@
   "_Z26urtq_moe_down_reduce_lo_r113UrtqMoeParams"
  ],
  "urtq_encode": [
-  "_Z9mx_search8MxSearch",
+  "_Z9mx_searchILi10EEv8MxSearch",
+  "_Z9mx_searchILi12EEv8MxSearch",
+  "_Z9mx_searchILi13EEv8MxSearch",
+  "_Z9mx_searchILi14EEv8MxSearch",
+  "_Z9mx_searchILi15EEv8MxSearch",
+  "_Z9mx_searchILi8EEv8MxSearch",
   "_Z15urtq_pack_wordsPKtPjS1_lli",
   "_Z15urtq_viterbi_k213UrtqVitParams",
   "_Z15urtq_viterbi_k313UrtqVitParams",

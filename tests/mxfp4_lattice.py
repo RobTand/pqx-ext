@@ -148,6 +148,13 @@ def device(q, scales, packed, stretches, x, gain, exps, refs):
         status.fill_(16)
         a, b = encode.mxfp4_search(*args[:3], bad, q, work, status)
         assert status.item() == 17 and not a.any() and b.isnan().all()
+    # One block searches several tiles, first all first passes. Bad tiles between them change nothing.
+    many, bad = [v.repeat(3, 1) for v in args[:3]], torch.arange(3*len(x), device="cuda") * 7 % 5 < 2
+    many[2][bad, 3] = 255
+    status.zero_()
+    a, b = encode.mxfp4_search(*many, *args[3:5], work.new_empty(encode.mxfp4_workspace_bytes(len(bad), q)), status)
+    assert status.item() == 1 and not a[bad].any() and b[bad].isnan().all()
+    assert torch.equal(a[~bad], codes.repeat(3, 1)[~bad]) and torch.equal(b[~bad], values.repeat(3, 1)[~bad])
     args[2][0, 0] = 255
     status.zero_()
     _, y = encode.mxfp4_search(*args, status=status)

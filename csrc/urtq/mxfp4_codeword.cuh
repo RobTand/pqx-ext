@@ -54,4 +54,44 @@ __device__ __forceinline__ __half2 urtq_cw2_e2m1(uint32_t bits, const uint16_t* 
     return __floats2half2_rn(mx4::rounded(__low2float(h) * stretch, scale),
                             mx4::rounded(__high2float(h) * stretch, scale));
 }
+
+#define MX_K4_SWITCH(q, ...) switch (q) { URTQ_K4_CASE(8, __VA_ARGS__) URTQ_K4_CASE(10, __VA_ARGS__) \
+    URTQ_K4_CASE(12, __VA_ARGS__) URTQ_K4_CASE(13, __VA_ARGS__) URTQ_K4_CASE(14, __VA_ARGS__) URTQ_K4_CASE(15, __VA_ARGS__) }
+
+#if PQX_NATIVE_PTX
+// One source exponent: its stretch, the bits of its unit 2^(e-127) and the packed FP16 codeword limit at level 6.
+// Every limit between levels 5 and 7 rounds to 6, so the approximate quotient gives exact results.
+struct MxScale
+{
+    float stretch;
+    uint32_t unit, limit;
+};
+
+__device__ __forceinline__ MxScale mx_scale(float stretch, uint32_t unit)
+{
+    return {stretch, unit, __half_as_ushort(__float2half_rn(__fdividef(6 * __uint_as_float(unit), stretch))) * 0x10001u};
+}
+
+__device__ __forceinline__ __half2 mx_half2(uint32_t v) { __half2 h; __builtin_memcpy(&h, &v, sizeof h); return h; }
+__device__ __forceinline__ uint32_t mx_bits(__half2 h) { uint32_t v; __builtin_memcpy(&v, &h, sizeof v); return v; }
+
+// mx4::rounded without a division: 1.5 * 2^23 pitches added and subtracted round once, ties to even, to a positive zero.
+// The pitch is half the binade of x, at least half a unit. fmaf keeps the FP32 rounding of x itself.
+__device__ __forceinline__ float mx_round(float x, uint32_t unit)
+{
+    const uint32_t b = __float_as_uint(x) & 0x7f800000u;
+    const float m = __uint_as_float(b > unit ? b : unit);
+    return fmaf(m, -0x1.8p22f, fmaf(m, 0x1.8p22f, x));
+}
+
+// urtq_cw2_e2m1 of two packed byte sums, as FP16 or BF16 bits. Both types hold every level exactly.
+template <bool BF16>
+__device__ __forceinline__ uint32_t mx_cw2(uint32_t bits, const MxScale& s)
+{
+    const __half2 lim = mx_half2(s.limit), h = __hmax2(__hmin2(urtq_cw2_p(bits), lim), __hneg2(lim));
+    const float a = mx_round(__low2float(h) * s.stretch, s.unit), b = mx_round(__high2float(h) * s.stretch, s.unit);
+    if constexpr (BF16) return __byte_perm(__float_as_uint(a), __float_as_uint(b), 0x7632u);
+    else return mx_bits(__floats2half2_rn(a, b));
+}
+#endif
 #endif
