@@ -1,5 +1,7 @@
 {
  "urtq": [
+  "_Z9mx_decode8MxDecodePt",
+  "_Z9mx_linear8MxDecodePKjPfi",
   "_Z11urtq_moe_gu13UrtqMoeParams",
   "_Z11urtq_tile_l16UrtqLinearParams",
   "_Z11urtq_tile_m16UrtqLinearParams",
@@ -19,6 +21,7 @@
   "_Z13urtq_act_rowsILi3EEv13UrtqActParams",
   "_Z13urtq_codewordPj",
   "_Z13urtq_moe_down13UrtqMoeParams",
+  "_Z14mx_linear_wide8MxDecodePKjPfi",
   "_Z14urtq_mma_small16UrtqLinearParams",
   "_Z14urtq_moe_gu_lo13UrtqMoeParams",
   "_Z14urtq_moe_route13UrtqMoeParams",
@@ -45,6 +48,12 @@
   "_Z26urtq_moe_down_reduce_lo_r113UrtqMoeParams"
  ],
  "urtq_encode": [
+  "_Z9mx_searchILi10EEv8MxSearch",
+  "_Z9mx_searchILi12EEv8MxSearch",
+  "_Z9mx_searchILi13EEv8MxSearch",
+  "_Z9mx_searchILi14EEv8MxSearch",
+  "_Z9mx_searchILi15EEv8MxSearch",
+  "_Z9mx_searchILi8EEv8MxSearch",
   "_Z15urtq_pack_wordsPKtPjS1_lli",
   "_Z15urtq_viterbi_k213UrtqVitParams",
   "_Z15urtq_viterbi_k313UrtqVitParams",

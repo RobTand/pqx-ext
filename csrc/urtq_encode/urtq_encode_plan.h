@@ -5,6 +5,11 @@
 
 #include <ATen/Tensor.h>
 #include <c10/util/Optional.h>
+#include <tuple>
+
+int64_t mxfp4_workspace_bytes(int64_t tiles, int64_t q);
+std::tuple<at::Tensor, at::Tensor> mxfp4_search(const at::Tensor& x, const at::Tensor& gain, const at::Tensor& exponents,
+    const at::Tensor& plane, int64_t q, const at::Tensor& work, const c10::optional<at::Tensor>& status);
 
 void urtq_trellis_search(const at::Tensor& x, const at::Tensor& gain, int64_t k2, const at::Tensor& codes_out,
                          const at::Tensor& values_out, const at::Tensor& work, const c10::optional<at::Tensor>& prev,

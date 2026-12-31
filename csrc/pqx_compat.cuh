@@ -18,7 +18,7 @@
 //   pqx_syncwarp / pqx_shfl* / pqx_ballot / pqx_reg_fence / pqx_sched_fence
 //   pqx_wmma_*       RDNA wave32 WMMA intrinsics (gfx11 / gfx12)
 //   pqx_mma_*        CUDA mma.sync.aligned PTX intrinsics
-//   pqx_cp16z* / pqx_cp_commit / pqx_cp_wait / pqx_ldmatrix_x4_u32 (CUDA async copy & shared load)
+//   pqx_cp4_u32 / pqx_cp16z* / pqx_cp_commit / pqx_cp_wait / pqx_ldmatrix_x4_u32 (CUDA async copy & shared load)
 //
 // Build flags:
 //   PQX_FORCE_PORTABLE_BITOPS (HIP) selects the exact integer *_ref forms instead of AMD builtins.
@@ -387,7 +387,7 @@ __device__ __forceinline__ void pqx_sched_barrier()
 #endif
 }
 #else
-// sm_121a low-bit MMA instructions (INT8 k=32, FP8 E4M3 k=32, block-scaled NVFP4 E2M1 k=64).
+// sm_121a low-bit MMA instructions (INT8 k=32, FP8 E4M3 k=32, FP8 E5M2 k=16, block-scaled NVFP4 E2M1 k=64).
 __device__ __forceinline__ void pqx_mma_m16n8k32_s8(uint32_t (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2])
 {
 #if PQX_ACT_NATIVE
@@ -406,6 +406,38 @@ __device__ __forceinline__ void pqx_mma_m16n8k32_fp8(float (&d)[4], const uint32
 #else
     (void) d; (void) a; (void) b;
     __trap();
+#endif
+}
+__device__ __forceinline__ void pqx_mma_m16n8k16_e5m2(float (&d)[4], const uint32_t (&a)[2], uint32_t b)      // d = a b
+{
+#if PQX_ACT_NATIVE
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.e5m2.e5m2.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+                 : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b), "f"(0.f));
+#else
+    (void) d; (void) a; (void) b;
+    __trap();
+#endif
+}
+// Byte permute without the mask of __byte_perm: bit 3 of each selector must be zero.
+__device__ __forceinline__ uint32_t pqx_prmt(uint32_t a, uint32_t b, uint32_t s)
+{
+#if PQX_ACT_NATIVE
+    uint32_t d;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(s));
+    return d;
+#else
+    return __byte_perm(a, b, s);
+#endif
+}
+// The FP32 sum of FP16 bits and c, rounded once
+__device__ __forceinline__ float pqx_add_f16(uint16_t h, float c)
+{
+#if PQX_ACT_NATIVE
+    float d;
+    asm("add.rn.f32.f16 %0, %1, %2;" : "=f"(d) : "h"(h), "f"(c));
+    return d;
+#else
+    return __half2float(__ushort_as_half(h)) + c;
 #endif
 }
 __device__ __forceinline__ void pqx_mma_m16n8k64_nvfp4(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t sa, uint32_t sb)
@@ -444,6 +476,13 @@ __device__ __forceinline__ void pqx_cp16z_u32(uint32_t s, const void* glob, bool
 #endif
 }
 
+__device__ __forceinline__ void pqx_cp4_u32(uint32_t s, const void* glob)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(s), "l"(glob) : "memory");
+#endif
+}
+
 // Predicated 16-byte cp.async.cg copy without a control-flow branch.
 __device__ __forceinline__ void pqx_cp16z_if(uint32_t s, const void* glob, bool valid, bool on)
 {
@@ -470,6 +509,26 @@ __device__ __forceinline__ void pqx_mma_m16n8k16_f32(float& d0, float& d1, float
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+
+// a * b + c on two packed BF16 values with one rounding each. Subnormals are kept.
+__device__ __forceinline__ uint32_t pqx_fma_bf16x2(uint32_t a, uint32_t b, uint32_t c)
+{
+    uint32_t r = 0;
+#if PQX_NATIVE_PTX
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+#endif
+    return r;
+}
+
+__device__ __forceinline__ void pqx_mma_m16n8k16_bf16(float* d, const uint32_t (&a)[4], const uint32_t* b)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 #endif
 }
 

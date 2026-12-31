@@ -13,6 +13,7 @@
 #include <ATen/ops/zeros.h>
 #include "urtq_encode/urtq_encode_plan.h"
 #include "urtq_encode/urtq_viterbi.cuh"
+#include "urtq_encode/mxfp4_search.cuh"
 #include "urtq/urtq_target.h"
 
 int urtq_encode_is_hip() { return PQX_HIP; }
@@ -83,10 +84,11 @@ static void enc_verdict(const c10::optional<at::Tensor>& status, const at::Tenso
                 "0x8 pack overlap)");
 }
 
-// Configure dynamic SMEM (once per device & rate) and return the cached persistent block cap <= kUrtqEncPersistMax.
-static int64_t enc_persist_grid_cap(int dev_idx, int64_t q, const void* fn, size_t dyn_smem, const char* who)
+// Configure dynamic SMEM (once per device & kernel) and return the cached persistent block cap <= kUrtqEncPersistMax.
+// q is the k4 of a URTQ1 kernel, or 33 + k4 of an MXL1 kernel.
+static int64_t enc_persist_grid_cap(int dev_idx, int64_t q, const void* fn, size_t dyn_smem, const char* who, int threads = kUrtqVitThreads)
 {
-    static std::atomic<int> cache[64][33];
+    static std::atomic<int> cache[64][33 + 16];
     if (dev_idx >= 0 && dev_idx < 64)
     {
         const int cached = cache[dev_idx][q].load(std::memory_order_acquire);
@@ -105,11 +107,11 @@ static int64_t enc_persist_grid_cap(int dev_idx, int64_t q, const void* fn, size
     const cudaError_t e_sm = cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev_idx);
     TORCH_CHECK(e_sm == cudaSuccess && sm_count > 0, who, ": multiProcessorCount query failed on device ", dev_idx);
     int active_per_mp = 1;
-    const cudaError_t e_occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_per_mp, fn, kUrtqVitThreads, dyn_smem);
+    const cudaError_t e_occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_per_mp, fn, threads, dyn_smem);
     if (e_occ != cudaSuccess || active_per_mp < 1)
     {
         if (e_occ != cudaSuccess) (void) cudaGetLastError();
-        TORCH_CHECK(urtq_old_k4(q), who, ": need a 1024-thread block with ", dyn_smem, " B dynamic shared memory");
+        TORCH_CHECK(urtq_old_k4(q), who, ": need a ", threads, "-thread block with ", dyn_smem, " B dynamic shared memory");
         active_per_mp = 1;
     }
     int64_t cap = static_cast<int64_t>(sm_count) * static_cast<int64_t>(active_per_mp);
@@ -117,6 +119,53 @@ static int64_t enc_persist_grid_cap(int dev_idx, int64_t q, const void* fn, size
     if (cap > kUrtqEncPersistMax) cap = kUrtqEncPersistMax;
     if (dev_idx >= 0 && dev_idx < 64) cache[dev_idx][q].store(static_cast<int>(cap), std::memory_order_release);
     return cap;
+}
+
+int64_t mxfp4_workspace_bytes(int64_t tiles, int64_t q)
+{
+    TORCH_CHECK(mx4::rate(q) && tiles > 0 && tiles <= INT32_MAX, "invalid MXL1 rate or tile count");
+    return (tiles < 64 ? tiles : 64) * 256 * (65536 >> (q/4));
+}
+
+std::tuple<at::Tensor, at::Tensor> mxfp4_search(const at::Tensor& x, const at::Tensor& gain, const at::Tensor& exponents,
+    const at::Tensor& plane, int64_t q, const at::Tensor& work, const c10::optional<at::Tensor>& status)
+{
+    const char* who = "mxfp4_search";
+    TORCH_CHECK(x.is_cuda() && x.dim() == 2, "MXL1 expects device F32 [T,256]");
+    const auto dev = x.device();
+    const int64_t tiles = x.size(0), bytes = mxfp4_workspace_bytes(tiles, q);
+    enc_check(plane, who, "plane", at::kShort, {-1}, dev, 4);
+    TORCH_CHECK(plane.numel() >= mx4::header_words, "truncated MXL1 header");
+    enc_check(x, who, "x", at::kFloat, {tiles, 256}, dev, 16);
+    enc_check(gain, who, "gain", at::kFloat, {tiles, 256}, dev, 16);
+    enc_check(exponents, who, "exponents", at::kByte, {tiles, 16}, dev, 16);
+    enc_check(work, who, "work", at::kByte, {-1}, dev, 256);
+    TORCH_CHECK(work.numel() >= bytes, "MXL1 needs ", bytes, " workspace bytes");
+    const at::cuda::CUDAGuard guard(dev);
+    void (*search)(MxSearch) = nullptr;
+    MX_K4_SWITCH(q, search = mx_search<K4>)
+    TORCH_CHECK(urtq_native_target(dev.index(), reinterpret_cast<const void*>(search)) == "sm_121a", "MXL1 requires native sm_121a");
+    const auto word = enc_status(status, who, dev);
+    const PqxEpiSpan w[] = {enc_span(&work, bytes, 256, "work"), enc_span(&word, 4, 4, "status")};
+    const PqxEpiSpan r[] = {enc_span(&x, bytes_of(x), 16, "x"), enc_span(&gain, bytes_of(gain), 16, "gain"),
+                            enc_span(&exponents, bytes_of(exponents), 16, "exponents"),
+                            enc_span(&plane, bytes_of(plane), 4, "plane")};
+    const auto* why = pqx_epi_check_spans(w, 2, r, 4);
+    TORCH_CHECK(!why, who, ": ", why);
+    const auto packed = at::empty({tiles, 4*q}, x.options().dtype(at::kShort));
+    const auto values = at::empty({tiles, 256}, x.options());
+    const size_t smem = (mx_even(q) + mx_odd(q)) * sizeof(float);
+    const auto cap = enc_persist_grid_cap(dev.index(), 33 + q, reinterpret_cast<const void*>(search), smem, who, kMxOwners);
+    MxSearch p{x.data_ptr<float>(), gain.data_ptr<float>(), exponents.data_ptr<uint8_t>(),
+               static_cast<uint32_t*>(packed.data_ptr()), values.data_ptr<float>(), static_cast<uint32_t*>(work.data_ptr()),
+               static_cast<uint32_t*>(word.data_ptr()), static_cast<const uint16_t*>(plane.data_ptr()), plane.numel(), int(tiles)};
+    // A block keeps the winners of one pass, 1 MiB, or of two if it has more tiles. Each tile brings 2 MiB or more.
+    const auto blocks = tiles < 64 ? tiles : 64, grid = blocks < cap ? blocks : cap;
+    static_assert(256 * kMxPage * sizeof(uint32_t) == 1 << 20);
+    search<<<grid, kMxOwners, smem, enc_stream(x)>>>(p);
+    enc_launched(who);
+    enc_verdict(status, word, who);
+    return {packed, values};
 }
 
 int64_t urtq_trellis_search_workspace_bytes_k4(int64_t tiles, int64_t k4)

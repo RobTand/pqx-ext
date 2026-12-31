@@ -9,6 +9,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("URTQ1_ABI_VERSIONS") = py::make_tuple(1, 2);
     m.def("urtq1_target", &urtq1_target, py::arg("device"));
     m.def("_codeword_into", &urtq_codeword_into, py::arg("out"));
+    m.def("mxfp4_plane", &mxfp4_plane, py::arg("scales"), py::arg("weights"));
+    py::class_<Mxfp4LatticePlan>(m, "Mxfp4LatticePlan")
+        .def(py::init<const at::Tensor&, const at::Tensor&>(), py::arg("trellis"), py::arg("plane"))
+        .def("decode_into", &Mxfp4LatticePlan::decode_into, py::arg("out"))
+        .def("run_into", &Mxfp4LatticePlan::run_into, py::arg("x"), py::arg("out"));
     py::class_<Urtq1LinearPlan>(m, "Urtq1LinearPlan")
         .def(py::init<const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
                       const std::vector<int64_t>&, const std::vector<std::string>&, bool>(),
