@@ -44,7 +44,7 @@ def measure(path, name, run, check, weights, seconds):
                 _window=dict(t0=t0, t1=t1, calls=calls))
 
 
-def main(out, q, seconds):
+def main(out, q, seconds, counts, search):
     assert pq.urtq1_target(0) == "sm_121a"
     rng = np.random.default_rng(44)
     torch.manual_seed(44)
@@ -71,23 +71,27 @@ def main(out, q, seconds):
         plane = mx_test["make_plane"](scales, packed, stretches)
         mx = pq.Mxfp4LatticePlan(tr, plane)
         y = torch.empty((n, k), device="cuda", dtype=torch.float16)
-        # Select columns throughout K. Both paths have exact FP32 dot products.
-        pick = np.linspace(0, k-1, 16, dtype=int)
-        act = torch.zeros((16, k), device="cuda", dtype=y.dtype)
-        act[torch.arange(16), torch.from_numpy(pick)] = 1
-        z = torch.empty((16, n), device="cuda", dtype=torch.float32)
+        expected = oracle["mxfp4_decode"](words, q, scales, stretches)
         if q % 2 == 0:
             su, sv = (torch.ones(v, device="cuda", dtype=y.dtype) for v in (k, n))
             plan = pq.Urtq1LinearPlanV2([tr], [su], [sv], k4=[q])
             ids = torch.arange(n//16, dtype=torch.int32, device="cuda")
             tiles = oracle["ref_tiles"](None, words.view("<i2"), q//2)
             checked(tag+"_cubic_unscaled", lambda: plan.decode_tiles_into(ids, y.view(-1, k, 16)), y, tiles)
-            scratch = torch.empty(max(1, plan.workspace_bytes(16, -1)), dtype=torch.uint8, device="cuda")
-            checked(tag+"_cubic_m16", lambda: plan.run_into(act, z, scratch), z, tiles[:, pick].transpose(1, 0, 2).reshape(16, n))
-        expected = oracle["mxfp4_decode"](words, q, scales, stretches)
         checked(tag+"_lattice", lambda: mx.decode_into(y), y, expected, plane_bytes=plane.nbytes, trellis_bytes=tr.nbytes)
-        checked(tag+"_lattice_m16", lambda: mx.run_into(act, z), z, expected[:, pick].T)
+        for m in counts:
+            # Select columns throughout K. Both paths have exact FP32 dot products.
+            pick = np.linspace(0, k-1, m, dtype=int)
+            act = torch.zeros((m, k), device="cuda", dtype=y.dtype)
+            act[torch.arange(m), torch.from_numpy(pick)] = 1
+            z = torch.empty((m, n), device="cuda", dtype=torch.float32)
+            if q % 2 == 0:
+                scratch = torch.empty(max(1, plan.workspace_bytes(m, -1)), dtype=torch.uint8, device="cuda")
+                checked(f"{tag}_cubic_m{m}", lambda: plan.run_into(act, z, scratch), z, tiles[:, pick].transpose(1, 0, 2).reshape(m, n))
+            checked(f"{tag}_lattice_m{m}", lambda: mx.run_into(act, z), z, expected[:, pick].T)
 
+    if not search:
+        return
     t = 64
     status = torch.zeros(1, device="cuda", dtype=torch.int32)
     x = torch.randn(t, 256, device="cuda")
@@ -128,5 +132,7 @@ if __name__ == "__main__":
     ap.add_argument("out", type=Path)
     ap.add_argument("--k4", type=int, required=True, choices=(8, 10, 12, 13, 14, 15))
     ap.add_argument("--seconds", type=float, default=45)
+    ap.add_argument("--rows", type=int, nargs="+", default=[16], help="activation rows of the timed products")
+    ap.add_argument("--no-search", dest="search", action="store_false")
     args = ap.parse_args()
-    main(args.out, args.k4, args.seconds)
+    main(args.out, args.k4, args.seconds, args.rows, args.search)

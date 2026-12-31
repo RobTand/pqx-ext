@@ -18,7 +18,7 @@
 //   pqx_syncwarp / pqx_shfl* / pqx_ballot / pqx_reg_fence / pqx_sched_fence
 //   pqx_wmma_*       RDNA wave32 WMMA intrinsics (gfx11 / gfx12)
 //   pqx_mma_*        CUDA mma.sync.aligned PTX intrinsics
-//   pqx_cp16z* / pqx_cp_commit / pqx_cp_wait / pqx_ldmatrix_x4_u32 (CUDA async copy & shared load)
+//   pqx_cp4_u32 / pqx_cp16z* / pqx_cp_commit / pqx_cp_wait / pqx_ldmatrix_x4_u32 (CUDA async copy & shared load)
 //
 // Build flags:
 //   PQX_FORCE_PORTABLE_BITOPS (HIP) selects the exact integer *_ref forms instead of AMD builtins.
@@ -444,6 +444,13 @@ __device__ __forceinline__ void pqx_cp16z_u32(uint32_t s, const void* glob, bool
 #endif
 }
 
+__device__ __forceinline__ void pqx_cp4_u32(uint32_t s, const void* glob)
+{
+#if PQX_NATIVE_PTX
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(s), "l"(glob) : "memory");
+#endif
+}
+
 // Predicated 16-byte cp.async.cg copy without a control-flow branch.
 __device__ __forceinline__ void pqx_cp16z_if(uint32_t s, const void* glob, bool valid, bool on)
 {
@@ -471,6 +478,16 @@ __device__ __forceinline__ void pqx_mma_m16n8k16_f32(float& d0, float& d1, float
                  : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #endif
+}
+
+// a * b + c on two packed BF16 values with one rounding each. Subnormals are kept.
+__device__ __forceinline__ uint32_t pqx_fma_bf16x2(uint32_t a, uint32_t b, uint32_t c)
+{
+    uint32_t r = 0;
+#if PQX_NATIVE_PTX
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
+#endif
+    return r;
 }
 
 __device__ __forceinline__ void pqx_mma_m16n8k16_bf16(float* d, const uint32_t (&a)[4], const uint32_t* b)

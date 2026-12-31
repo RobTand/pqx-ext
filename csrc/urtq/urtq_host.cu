@@ -448,7 +448,11 @@ Mxfp4LatticePlan::Mxfp4LatticePlan(const at::Tensor& trellis, const at::Tensor& 
     check_tensor(trellis, "trellis", {at::kShort}, {k_/16, n_/16, 4*q_}, dev);
     TORCH_CHECK(mx_host_plane(plane, at::kShort, 1), "MXL1 expects a CPU I16 plane");
     const auto copy = plane.clone();
-    TORCH_CHECK(mx4::valid(static_cast<const uint16_t*>(copy.data_ptr()), copy.numel(), n_, k_), "invalid MXL1 plane");
+    const auto* h = static_cast<const uint16_t*>(copy.data_ptr());
+    TORCH_CHECK(mx4::valid(h, copy.numel(), n_, k_), "invalid MXL1 plane");
+    lo_ = h[2] & 255;
+    span_ = h[2] >> 8;
+    common_ = h[3];
     plane_ = copy.to(trellis.device());
 }
 
@@ -468,16 +472,20 @@ void Mxfp4LatticePlan::apply(const at::Tensor* x, const at::Tensor& out) const
     if (x) r[2] = span_of(*x, "x");
     check_disjoint(w, 1, r, x ? 3 : 2, "MXL1");
     const at::cuda::CUDAGuard guard(trellis_.device());
-    MxDecode p{static_cast<const uint32_t*>(trellis_.data_ptr()), static_cast<const uint16_t*>(plane_.data_ptr()),
-               int(k_), int(n_), int(q_), int(n_*k_/256), (x ? *x : out).scalar_type() == at::kBFloat16};
+    const auto* plane = static_cast<const uint16_t*>(plane_.data_ptr());
+    const auto* pages = plane + mx4::header_words + 2*span_;
+    const int64_t blocks = n_*k_/512;
+    const MxDecode p{static_cast<const uint32_t*>(trellis_.data_ptr()), plane, pages, pages + (blocks+31)/32 * mx4::page_words,
+                     int(k_), int(n_), int(q_), (x ? *x : out).scalar_type() == at::kBFloat16, lo_, span_, common_};
     if (x)
     {
-        dim3 grid((n_+63)/64, (x->size(0)+15)/16);
-        mx_linear<<<grid, 128, 0, urtq_stream(dev)>>>(p, static_cast<const uint32_t*>(x->data_ptr()),
-                                                       out.data_ptr<float>(), int(x->size(0)));
+        const int m = int(x->size(0)), rows = m > kMxWideCall ? kMxWideRows : kMxRows;
+        const auto kernel = m > kMxWideCall ? mx_linear_wide : mx_linear;
+        kernel<<<dim3((n_+63)/64, (m + rows-1)/rows), kMxThreads, 0, urtq_stream(dev)>>>(
+            p, static_cast<const uint32_t*>(x->data_ptr()), out.data_ptr<float>(), m);
     }
     else
-        mx_decode<<<(n_*k_/256 + 7)/8, 256, 0, urtq_stream(dev)>>>(p, static_cast<uint16_t*>(out.data_ptr()));
+        mx_decode<<<(blocks + 7)/8, 256, 0, urtq_stream(dev)>>>(p, static_cast<uint16_t*>(out.data_ptr()));
     urtq_launched("MXL1");
 }
 

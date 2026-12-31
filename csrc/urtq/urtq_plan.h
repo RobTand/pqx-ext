@@ -26,6 +26,7 @@ private:
     void apply(const at::Tensor* x, const at::Tensor& out) const;
     at::Tensor trellis_, plane_;
     int64_t n_, k_, q_;
+    int lo_, span_, common_;                        // the lowest exponent, the table entries and the two common exponents
 };
 
 constexpr int kUrtqMaxSpans = 3 * kUrtqMaxLeaves;

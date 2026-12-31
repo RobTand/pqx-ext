@@ -148,7 +148,9 @@ Restore tile order before constructing `pqx_ext.Mxfp4LatticePlan(trellis, plane)
 The plan checks and copies the CPU plane. Keep the device trellis immutable.
 `decode_into(out)` writes FP16 or BF16 weights to `[N,K]`. For a direct matrix product use
 `run_into(x, out)` with FP16 or BF16 `[M,K]` and FP32 `[M,N]`. It feeds the decoded pairs
-directly to `mma.sync.m16n8k16` and needs no dense weight buffer.
+directly to `mma.sync.m16n8k16` and needs no dense weight buffer and no workspace.
+Each output has one FP32 accumulator chain in K order. Thus the result of a row does not
+depend on the other rows of the call.
 Run `python -I -B tests/mxfp4_lattice.py` for the NumPy reference. With the installed
 wheel, add `--gpu` for multiblock parity, both MMA types, invalid inputs and the ABI 2 vectors.
 In an exclusive GPU allocation, run `python -I -B tests/bench_mxfp4.py OUT --k4 12` with

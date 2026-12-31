@@ -75,23 +75,29 @@ def reference(x, gain, exponents, stretches, q):
     return wire, np.array([books[e][s] for e, s in zip(exp, recovered)], "f")
 
 
-def check_plan(tr, plane, expected, small):
+def check_plan(tr, plane, expected):
     import torch
     import pqx_ext as pq
     plan = pq.Mxfp4LatticePlan(tr, plane)
     n, k = expected.shape
     # Integer combinations of the dyadic levels at exponents 119..123 are exact in FP32.
-    act = (np.arange(32*k).reshape(32, k) % 5 - 2).astype("f")
+    act = (np.arange(130*k).reshape(130, k) % 5 - 2).astype("f")
     product = act.astype("d") @ expected.T
+    noise = torch.randn(130, k, device="cuda", generator=torch.Generator("cuda").manual_seed(44))
     for dtype in (torch.float16, torch.bfloat16):
         out = torch.full((n, k), torch.nan, device="cuda", dtype=dtype)
         plan.decode_into(out)
         assert out.float().cpu().numpy().tobytes() == expected.tobytes()
         x = torch.tensor(act, device="cuda", dtype=dtype)
-        for m in ((1, 9, 16, 17, 32) if small else (17,)):
+        inexact = None
+        for m in (130, 128, 33, 32, 17, 16, 7, 1):
             y = torch.full((m, n), torch.nan, device="cuda")
             plan.run_into(x[:m], y)
             np.testing.assert_array_equal(y.cpu().numpy(), product[:m])
+            # Each output has one accumulator chain in K order, so inexact sums do not depend on the rows of a call.
+            plan.run_into(noise[:m].to(dtype), y)
+            inexact = y if inexact is None else inexact
+            assert y.isfinite().all() and torch.equal(y, inexact[:m])
     return plan
 
 
@@ -120,7 +126,7 @@ def device(q, scales, packed, stretches, x, gain, exps, refs):
     expected = oracle["mxfp4_decode"](tr.cpu().numpy().view("<u4"), q, scales, stretches)
     by_slot = values.cpu().numpy()[:, slots].reshape(k//16, n//16, 16, 16)
     assert by_slot.transpose(1, 3, 0, 2).tobytes() == expected.tobytes()
-    plan = check_plan(tr, plane, expected, True)
+    plan = check_plan(tr, plane, expected)
     alias = torch.empty((8, n), device="cuda")
     for call in (lambda: pq.Mxfp4LatticePlan(tr, plane[:-1]),
                  lambda: pq.Mxfp4LatticePlan(tr, plane.clone().zero_()),
@@ -177,7 +183,7 @@ def main(gpu):
             for q in RATES:
                 words = rng.integers(0, 1 << 32, (k//16, n//16, 2*q), dtype="<u4")
                 expected = oracle["mxfp4_decode"](words, q, scales, stretches)
-                check_plan(torch.from_numpy(words.view("<i2")).cuda(), plane, expected, False)
+                check_plan(torch.from_numpy(words.view("<i2")).cuda(), plane, expected)
                 print("PASS", k, n, q, "FP16 and BF16")
         assert oracle["v9q"](None, None)["pass"]
         print("PASS ABI 2 V9q")

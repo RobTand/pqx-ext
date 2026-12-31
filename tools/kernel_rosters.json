@@ -21,6 +21,7 @@
   "_Z13urtq_act_rowsILi3EEv13UrtqActParams",
   "_Z13urtq_codewordPj",
   "_Z13urtq_moe_down13UrtqMoeParams",
+  "_Z14mx_linear_wide8MxDecodePKjPfi",
   "_Z14urtq_mma_small16UrtqLinearParams",
   "_Z14urtq_moe_gu_lo13UrtqMoeParams",
   "_Z14urtq_moe_route13UrtqMoeParams",
