@@ -27,7 +27,8 @@ constexpr int kMxWideBlocks = 2;
 #if PQX_NATIVE_PTX
 __device__ __forceinline__ MxScale mx_scale(const MxDecode& p, int e)
 {
-    return mx_scale(reinterpret_cast<const float*>(p.plane + mx4::header_words)[e - p.lo], uint32_t(e) << 23);
+    const uint32_t unit = uint32_t(e) << 23;
+    return mx_scale(reinterpret_cast<const float*>(p.plane + mx4::header_words)[e - p.lo], unit);
 }
 
 // A packed form of mx_cw2. The magnitude is scaled to units of 2^-126. There bits 22 .. 24 of an FP32 value count the
