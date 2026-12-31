@@ -15,7 +15,7 @@
   "csrc/ring/ring_plan.h": "39dea5746a4c6ad2dfd75f9cbc801706afe4c23ccad0dddbbddf26feb6f0e8ff",
   "csrc/trellis_ring.cuh": "58694a65f2b5267eac272901bdaf353bd4130dc21df9dcbc0aa3e6c729bfe36c",
   "csrc/urtq/mxfp4_codeword.cuh": "8e572bfd76ca91bac1e45fa94233d7d7d93665aa709bc1079730f48df2216ae9",
-  "csrc/urtq/mxfp4_decode.cuh": "7273540787c3d9316f7582bacf127bbbfd0ecb1a7804239f94abedd802353223",
+  "csrc/urtq/mxfp4_decode.cuh": "f0766a68a50128847f1a4e5a8f096a85cd9477a7d0664704b14aa0bd176f1e39",
   "csrc/urtq/mxfp4_lattice.h": "411edbed7c67e7784378c40c407464e63d88b16e43bb040d73a548afcfbffce2",
   "csrc/urtq/urtq_act.cuh": "9f20b48479511d120a9ba22b5902b5872312a589a9846276cbc34742ad13cb50",
   "csrc/urtq/urtq_bind.cpp": "ad49a1f3e1e9ea84502d863734ce6fe5e1a36316e5dbccae4756c0e3e67dab97",

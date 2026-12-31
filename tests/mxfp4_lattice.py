@@ -14,7 +14,7 @@ RATES = oracle["MXL1_WIDTHS"]
 
 def source(rng, k, n):
     scales = rng.integers(120, 122, (n, k//32), dtype="u1")
-    for t in (0, 5, 31, 32, 34, 39, *range(61, k*n//512, 137)):
+    for t in {0, 5, 31, 32, 34, 39, *range(61, k*n//512, 137)}.intersection(range(k*n//512)):
         col, row = divmod(t, n//16)
         scales[row*16:row*16+2, col] = 119, 123
     packed = rng.integers(0, 256, (n, k//2), dtype="u1")
@@ -177,7 +177,8 @@ def main(gpu):
         print("PASS", q, "GPU" if gpu else "CPU")
     if gpu:
         import torch
-        for k, n in ((5120, 2304), (2304, 5120)):
+        # The small shapes end inside a K step and inside a group of four N tiles. check_plan ends inside a row block.
+        for k, n in ((5120, 2304), (2304, 5120), *((k, n) for k in (32, 96, 416) for n in (16, 80))):
             scales, packed, stretches = source(rng, k, n)
             plane = make_plane(scales, packed, stretches)
             for q in RATES:

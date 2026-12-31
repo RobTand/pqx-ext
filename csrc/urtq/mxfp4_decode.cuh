@@ -127,37 +127,38 @@ struct MxSmem
     uint32_t rare[2][E][4][4];          // the 16 exponent bytes of an exception
     uint32_t head[2][E][4][3];          // exceptions before the page, the page mask, the selectors of blocks t & ~1 and t | 1
     MxScale scale[mx4::max_e - mx4::min_e + 1];
-    uint32_t exact;                     // a common exponent needs the exact form
 };
 
 // One block: BM rows by 4 column tiles. Warps 0 .. 7 decode and multiply: two serve a tile, one per column half, and
 // take every k tile in order. The last S threads copy the inputs and the words of the next step. Warps 8 and 9 also copy
-// the page words of the step after it, because the address of an exception row depends on them. Copies skip rows, tiles
-// and inputs outside the call.
+// the page words of the step after it, because the address of an exception row depends on them. No thread copies or reads
+// a tile, an input group or a page word outside the matrix. Rows outside the call are zero in both slots.
 template <int BM, int K4, bool BF16>
 __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, float* out, int m, MxSmem<BM>& sm)
 {
     constexpr int E = MxSmem<BM>::E, C = urtq_chunks<K4>, W = K4 % 2 ? 8 : 16;      // C chunks of W bytes per tile
     constexpr int S = BM > 16 ? 256 : 64;                                           // copy threads
     constexpr int AC = 4*E, AR = S / AC, T = 8*E, TC = S / T;                       // each takes every AR-th row and TC-th chunk
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, half = warp >> 2, st = tid - (kMxThreads - S), pt = tid - 256;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const bool copies = tid >= kMxThreads - S, pages = warp >= 8;
+    const int st = copies ? tid - (kMxThreads - S) : 0, pt = pages ? tid - 256 : 0;
     const int tiles_n = p.n / 16, nt0 = blockIdx.x * 4, nt = nt0 + (warp & 3), row0 = blockIdx.y * BM, rows_k = p.k / 32;
+    const bool active = !pages && nt < tiles_n;                                     // this warp owns outputs
     const auto count = [&](bool valid, int kb) { return valid ? (rows_k + E - 1 - kb) / E : 0; };       // steps that hold exponent row kb
     const auto shared = [](const void* q) { return uint32_t(__cvta_generic_to_shared(q)); };
     const int steps = count(true, 0);
-    const bool copies = st >= 0;
 
     const int ac = st & (AC - 1), ar = st / AC, an = count(copies, ac / 4), ts = st & (T - 1), tc = st / T;
-    const uint16_t* xa = x + int64_t(row0 + ar) * p.k + 8*ac;
     const int tn = count(copies && nt0 + ts%4 < tiles_n, ts / 8);
-    const char* src = reinterpret_cast<const char*>(p.tiles) + ((int64_t(ts / 4) * tiles_n + nt0 + ts%4) * C + tc) * W;
-    const int hb = pt / 3, hn = count(pt >= 0 && pt < 12*E && nt0 + hb%4 < tiles_n, hb / 4);
-    const int eb = pt / 4, en = count(pt >= 0 && pt < 16*E && nt0 + eb%4 < tiles_n, eb / 4);
+    const int64_t xo = int64_t(row0 + ar) * p.k + 8*ac, to = ((int64_t(ts / 4) * tiles_n + nt0 + ts%4) * C + tc) * W;
+    const int hb = pt / 3, hn = count(pages && pt < 12*E && nt0 + hb%4 < tiles_n, hb / 4);
+    const int eb = pt / 4, en = count(pages && pt < 16*E && nt0 + eb%4 < tiles_n, eb / 4);
     const auto head = [&](int j)
     {
+        if (j >= hn) return;
         const uint32_t t = uint32_t(E*j + hb/4) * tiles_n + nt0 + hb%4;
         const int w = pt % 3;
-        if (j < hn) pqx_cp4_u32(shared(&sm.head[j & 1][hb/4][hb%4][w]), p.pages + (t >> 5) * mx4::page_words + (w < 2 ? 2*w : 4 + (t & 30)));
+        pqx_cp4_u32(shared(&sm.head[j & 1][hb/4][hb%4][w]), p.pages + (t >> 5) * mx4::page_words + (w < 2 ? 2*w : 4 + (t & 30)));
     };
     const auto rare = [&](int j)
     {
@@ -170,20 +171,16 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
     {
         #pragma unroll
         for (int i = 0; i < BM / AR; ++i)
-        {
-            uint16_t* dst = &sm.a[j & 1][ar + AR*i][8*ac];
-            if (row0 + ar + AR*i >= m) break;
-            if (j < an) pqx_cp16z_u32(shared(dst), xa + int64_t(AR*i) * p.k + 32*E*j, true);
-            else if (j < steps) *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);      // absent inputs add zeros
-        }
-        const char* q = src + int64_t(j) * tiles_n * (2*E * C * W);
-        const uint32_t d = shared(sm.tile[j & 1][ts / 4][ts % 4]) + tc * W;
+            if (j < an && row0 + ar + AR*i < m)
+                pqx_cp16z_u32(shared(&sm.a[j & 1][ar + AR*i][8*ac]), x + (xo + int64_t(AR*i) * p.k + 32*E*j), true);
         #pragma unroll
         for (int i = 0; i < C; i += TC)
             if (j < tn && tc + i < C)
             {
-                if constexpr (W == 8) pqx_cp8z_u32(d + i*W, q + i*W, true);
-                else pqx_cp16z_u32(d + i*W, q + i*W, true);
+                const void* q = reinterpret_cast<const char*>(p.tiles) + (to + int64_t(j) * tiles_n * (2*E * C * W) + i*W);
+                const uint32_t d = shared(sm.tile[j & 1][ts / 4][ts % 4]) + (tc + i) * W;
+                if constexpr (W == 8) pqx_cp8z_u32(d, q, true);
+                else pqx_cp16z_u32(d, q, true);
             }
     };
     if (copies)
@@ -195,7 +192,9 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
         pqx_cp_wait<0>();
     }
     if (tid < p.span) sm.scale[tid] = mx_scale(p, p.lo + tid);
-    if (tid == 0) sm.exact = 0;
+    for (int c = (m - row0) * AC + tid; c < BM * AC; c += kMxThreads)
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) *reinterpret_cast<uint4*>(&sm.a[i][c / AC][8 * (c % AC)]) = make_uint4(0, 0, 0, 0);
     __syncthreads();
     if (copies)
     {
@@ -205,19 +204,19 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
 
     const MxScale ea = sm.scale[(p.common & 255) - p.lo], ec = sm.scale[(p.common >> 8) - p.lo];
     const MxFast fa = mx_fast<BF16>(ea), fb = mx_fast<BF16>(ec);
+    int differ = 0;
     #pragma unroll
     for (int i = tid * 2; i < 1024; i += 512)       // warps 0 .. 7 cover every byte sum at both common exponents
     {
         const uint32_t bits = 0x64016400u + uint32_t(i) * 0x10001u;
-        if (mx_cw2<BF16>(bits, ea) != mx_cw2<BF16>(bits, fa) || mx_cw2<BF16>(bits, ec) != mx_cw2<BF16>(bits, fb)) sm.exact = 1;
+        differ |= mx_cw2<BF16>(bits, ea) != mx_cw2<BF16>(bits, fa) || mx_cw2<BF16>(bits, ec) != mx_cw2<BF16>(bits, fb);
     }
-    __syncthreads();
-    const bool exact = sm.exact;
+    const bool exact = __syncthreads_or(differ);
 
     // The loop constants of a lane stay in registers.
-    const MxLane<K4> ring(lane, half);
-    uint32_t col = 8*half + lane/4, wn = warp & 3, sa = shared(&sm.a[0][lane & 15][(lane & 16)/2]);
-    uint32_t lo = 32*wn + ring.lo, hi = 32*wn + ring.hi, shift = ring.shift;
+    const MxLane<K4> ring(lane, (warp >> 2) & 1);
+    uint32_t col = (warp & 4) * 2 + lane/4, wn = warp & 3, sa = shared(&sm.a[0][lane & 15][(lane & 16)/2]);
+    uint32_t lo = ring.lo, hi = ring.hi, shift = ring.shift;
     pqx_reg_fence(lo, hi);
     pqx_reg_fence(shift, col);
     pqx_reg_fence(sa, wn);
@@ -225,17 +224,22 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
     const auto look = [&](int j)
     {
         uint32_t f = 0;
-        #pragma unroll
-        for (int kb = 0; kb < E; ++kb)
+        const auto row = [&](int kb)
         {
             const uint32_t* h = sm.head[j & 1][kb][wn];
-            const uint32_t t = uint32_t(E*j + kb) * tiles_n + nt, v = ((h[2] >> ((t & 1) * 16 + col)) & 1) | (((h[1] >> (t & 31)) & 1) << E);
-            f |= E*j + kb < rows_k ? v << kb : 0;
-        }
+            const uint32_t t = uint32_t(E*j + kb) * tiles_n + nt;
+            f |= (((h[2] >> ((t & 1) * 16 + col)) & 1) | (((h[1] >> (t & 31)) & 1) << E)) << kb;
+        };
+        if (E*(j + 1) <= rows_k)
+            #pragma unroll
+            for (int kb = 0; kb < E; ++kb) row(kb);
+        else
+            #pragma unroll 1
+            for (int kb = 0; E*j + kb < rows_k; ++kb) row(kb);
         return f;
     };
     float acc[BM / 16][4]{};
-    uint32_t next = look(0);
+    uint32_t next = active ? look(0) : 0;
     #pragma unroll 1
     for (int j = 0; j < steps; ++j)
     {
@@ -248,47 +252,51 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
             head(j + 2);
             pqx_cp_commit();
         }
-        if (pt >= 0 || nt >= tiles_n) continue;
-        uint32_t w[2*E];
-        const uint32_t* words = sm.tile[j & 1][0][0];
-        #pragma unroll
-        for (int i = 0; i < 2*E; ++i) w[i] = pqx_ring_fshr(words[128*i + hi], words[128*i + lo], shift);
+        if (!active) continue;
         const uint32_t flags = next;
         next = look(j + 1);
-        // One basic block per step: the products run while the next fragments decode.
-        const auto step = [&](const auto& scale)
+        const auto word = [&](int ks) { const auto& t = sm.tile[j & 1][ks][wn]; return pqx_ring_fshr(t[hi], t[lo], shift); };
+        const auto tile = [&](int ks, uint32_t w, const auto& scale)
         {
+            uint32_t v[2];
+            MxLane<K4>::template fragment<BF16>(w, scale, v);
             #pragma unroll
-            for (int ks = 0; ks < 2*E; ++ks)
+            for (int r = 0; r < BM / 16; ++r)
             {
-                uint32_t v[2];
-                MxLane<K4>::template fragment<BF16>(w[ks], scale(ks / 2), v);
-                #pragma unroll
-                for (int r = 0; r < BM / 16; ++r)
-                {
-                    uint32_t a[4];          // rows 16 r .. + 15 by the 16 inputs of tile ks
-                    pqx_ldmatrix_x4_u32(a[0], a[1], a[2], a[3], sa + (j & 1) * sizeof sm.a[0] + r * 16 * sizeof sm.a[0][0] + 32*ks);
-                    float (&d)[4] = acc[r];
-                    if constexpr (BF16) pqx_mma_m16n8k16_bf16(d, a, v);
-                    else pqx_mma_m16n8k16_f32(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], v[0], v[1]);
-                }
+                uint32_t a[4];              // rows 16 r .. + 15 by the 16 inputs of tile ks
+                pqx_ldmatrix_x4_u32(a[0], a[1], a[2], a[3], sa + (j & 1) * sizeof sm.a[0] + r * 16 * sizeof sm.a[0][0] + 32*ks);
+                float (&d)[4] = acc[r];
+                if constexpr (BF16) pqx_mma_m16n8k16_bf16(d, a, v);
+                else pqx_mma_m16n8k16_f32(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], v[0], v[1]);
             }
         };
-        if ((flags >> E) || exact)
-            step([&](int kb)
-            {
-                const int e = (flags >> (E + kb)) & 1 ? reinterpret_cast<const uint8_t*>(sm.rare[j & 1][kb][wn])[col]
-                                                      : (p.common >> ((flags >> kb) & 1) * 8) & 255;
-                return sm.scale[e - p.lo];
-            });
+        const auto slow = [&](int kb)
+        {
+            const int e = (flags >> (E + kb)) & 1 ? reinterpret_cast<const uint8_t*>(sm.rare[j & 1][kb][wn])[col]
+                                                  : (p.common >> ((flags >> kb) & 1) * 8) & 255;
+            return sm.scale[e - p.lo];
+        };
+        // One basic block per full step: the products run while the next fragments decode.
+        const auto step = [&](const auto& scale)
+        {
+            uint32_t w[2*E];
+            #pragma unroll
+            for (int ks = 0; ks < 2*E; ++ks) w[ks] = word(ks);
+            #pragma unroll
+            for (int ks = 0; ks < 2*E; ++ks) tile(ks, w[ks], scale(ks / 2));
+        };
+        if (E*(j + 1) > rows_k)
+            #pragma unroll 1
+            for (int ks = 0; ks < 2*(rows_k - E*j); ++ks) tile(ks, word(ks), slow(ks / 2));
+        else if ((flags >> E) || exact) step(slow);
         else step([&](int kb) { return (flags >> kb) & 1 ? fb : fa; });
     }
-    if (pt >= 0 || nt >= tiles_n) return;
+    if (!active) return;
     #pragma unroll
     for (int i = 0; i < BM / 8; ++i)
     {
         const int r = row0 + 8*i + lane/4;
-        if (r < m) *reinterpret_cast<float2*>(out + int64_t(r)*p.n + 16*nt + 8*half + 2*(lane & 3)) = make_float2(acc[i/2][i%2*2], acc[i/2][i%2*2 + 1]);
+        if (r < m) *reinterpret_cast<float2*>(out + int64_t(r)*p.n + 16*nt + (warp & 4) * 2 + 2*(lane & 3)) = make_float2(acc[i/2][i%2*2], acc[i/2][i%2*2 + 1]);
     }
 }
 
