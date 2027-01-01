@@ -412,6 +412,12 @@ static void refuse_capture(int device, const char* who)
     TORCH_CHECK(st == cudaStreamCaptureStatusNone, who, ": construct the plan outside graph capture");
 }
 
+static void check_native(int device, const char* who)
+{
+    TORCH_CHECK(target_code(urtq1_target(device)) != kUrtqTargetNone, who, ": this build has no native URTQ code for cuda:", device,
+                " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
+}
+
 static bool mx_host_plane(const at::Tensor& t, at::ScalarType type, int dims)
 {
     return t.device().is_cpu() && t.scalar_type() == type && t.dim() == dims && t.is_contiguous() &&
@@ -433,6 +439,24 @@ at::Tensor mxfp4_plane(const at::Tensor& scales, const at::Tensor& weights)
     return plane;
 }
 
+// One checked [n, k] matrix. kept gets the only device copy of its plane.
+static MxDecode mx_matrix(const at::Tensor& trellis, const at::Tensor& plane, int64_t n, int64_t k, int dev, at::Tensor& kept)
+{
+    const int64_t q = trellis.defined() && trellis.dim() == 3 ? trellis.size(2)/4 : 0;
+    TORCH_CHECK(mx4::rate(q), "invalid MXL1 rate");
+    check_tensor(trellis, "trellis", {at::kShort}, {k/16, n/16, 4*q}, dev);
+    TORCH_CHECK(plane.defined() && mx_host_plane(plane, at::kShort, 1), "MXL1 expects a CPU I16 plane");
+    const auto copy = plane.clone();
+    const auto* h = static_cast<const uint16_t*>(copy.data_ptr());
+    TORCH_CHECK(mx4::valid(h, copy.numel(), n, k), "invalid MXL1 plane");
+    kept = copy.to(trellis.device());
+    const int lo = h[2] & 255, span = h[2] >> 8, common = h[3];
+    const auto* p = static_cast<const uint16_t*>(kept.data_ptr());
+    const auto* pages = p + mx4::header_words + 2*span;
+    return {static_cast<const uint32_t*>(trellis.data_ptr()), p, pages, pages + (n*k/512 + 31)/32 * mx4::page_words,
+            int(k), int(n), int(q), 1, lo, span, common};
+}
+
 Mxfp4LatticePlan::Mxfp4LatticePlan(const at::Tensor& trellis, const at::Tensor& plane) : trellis_(trellis)
 {
     TORCH_CHECK(trellis.is_cuda() && trellis.dim() == 3 && trellis.size(0) <= INT32_MAX / 16 &&
@@ -440,52 +464,38 @@ Mxfp4LatticePlan::Mxfp4LatticePlan(const at::Tensor& trellis, const at::Tensor& 
     const int dev = trellis.device().index();
     const at::cuda::CUDAGuard guard(trellis.device());
     refuse_capture(dev, "MXL1");
-    TORCH_CHECK(urtq1_target(dev) == "sm_121a", "MXL1 requires native sm_121a");
-    k_ = trellis.size(0)*16;
-    n_ = trellis.size(1)*16;
-    q_ = trellis.size(2)/4;
-    TORCH_CHECK(mx4::rate(q_), "invalid MXL1 rate");
-    check_tensor(trellis, "trellis", {at::kShort}, {k_/16, n_/16, 4*q_}, dev);
-    TORCH_CHECK(mx_host_plane(plane, at::kShort, 1), "MXL1 expects a CPU I16 plane");
-    const auto copy = plane.clone();
-    const auto* h = static_cast<const uint16_t*>(copy.data_ptr());
-    TORCH_CHECK(mx4::valid(h, copy.numel(), n_, k_), "invalid MXL1 plane");
-    lo_ = h[2] & 255;
-    span_ = h[2] >> 8;
-    common_ = h[3];
-    plane_ = copy.to(trellis.device());
+    check_native(dev, "MXL1");
+    p_ = mx_matrix(trellis, plane, trellis.size(1)*16, trellis.size(0)*16, dev, plane_);
 }
 
 void Mxfp4LatticePlan::apply(const at::Tensor* x, const at::Tensor& out) const
 {
     const int dev = trellis_.device().index();
-    check_tensor(trellis_, "trellis", {at::kShort}, {k_/16, n_/16, 4*q_}, dev);
+    const int64_t n = p_.n, k = p_.k;
+    check_tensor(trellis_, "trellis", {at::kShort}, {k/16, n/16, 4*p_.q}, dev);
     if (x)
     {
-        check_tensor(*x, "x", {at::kHalf, at::kBFloat16}, {-1, k_}, dev);
+        check_tensor(*x, "x", {at::kHalf, at::kBFloat16}, {-1, k}, dev);
         TORCH_CHECK(x->size(0) > 0 && x->size(0) <= 65535*16, "invalid MXL1 row count");
-        check_tensor(out, "out", {at::kFloat}, {x->size(0), n_}, dev);
+        check_tensor(out, "out", {at::kFloat}, {x->size(0), n}, dev);
     }
-    else check_tensor(out, "out", {at::kHalf, at::kBFloat16}, {n_, k_}, dev);
+    else check_tensor(out, "out", {at::kHalf, at::kBFloat16}, {n, k}, dev);
     const PqxEpiSpan w[] = {span_of(out, "out")};
     PqxEpiSpan r[3] = {span_of(trellis_, "trellis"), span_of(plane_, "plane")};
     if (x) r[2] = span_of(*x, "x");
     check_disjoint(w, 1, r, x ? 3 : 2, "MXL1");
     const at::cuda::CUDAGuard guard(trellis_.device());
-    const auto* plane = static_cast<const uint16_t*>(plane_.data_ptr());
-    const auto* pages = plane + mx4::header_words + 2*span_;
-    const int64_t blocks = n_*k_/512;
-    const MxDecode p{static_cast<const uint32_t*>(trellis_.data_ptr()), plane, pages, pages + (blocks+31)/32 * mx4::page_words,
-                     int(k_), int(n_), int(q_), (x ? *x : out).scalar_type() == at::kBFloat16, lo_, span_, common_};
+    MxDecode p = p_;
+    p.bf16 = (x ? *x : out).scalar_type() == at::kBFloat16;
     if (x)
     {
         const int m = int(x->size(0)), rows = m > kMxWideCall ? kMxWideRows : kMxRows;
         const auto kernel = m > kMxWideCall ? mx_linear_wide : mx_linear;
-        kernel<<<dim3((n_+63)/64, (m + rows-1)/rows), kMxThreads, 0, urtq_stream(dev)>>>(
+        kernel<<<dim3((n+63)/64, (m + rows-1)/rows), kMxThreads, 0, urtq_stream(dev)>>>(
             p, static_cast<const uint32_t*>(x->data_ptr()), out.data_ptr<float>(), m);
     }
     else
-        mx_decode<<<(blocks + 7)/8, 256, 0, urtq_stream(dev)>>>(p, static_cast<uint16_t*>(out.data_ptr()));
+        mx_decode<<<(n*k/512 + 7)/8, 256, 0, urtq_stream(dev)>>>(p, static_cast<uint16_t*>(out.data_ptr()));
     urtq_launched("MXL1");
 }
 
@@ -565,10 +575,8 @@ Urtq1LinearPlan::Urtq1LinearPlan(bool v2, const std::vector<at::Tensor>& trellis
     const at::cuda::CUDAGuard guard(trellises[0].device());
     refuse_capture(device_, who);
     urtq_blas_prepare_device(device_);                                 // prepare dedicated BLAS handle outside capture
+    check_native(device_, who);
     target_ = target_code(urtq1_target(device_));
-    TORCH_CHECK(target_ != kUrtqTargetNone, who,
-                ": this build has no native URTQ code for cuda:", device_,
-                " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
     URTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     slots_ = urtq_query_slots(num_sms_, target_, k4_max_ <= 16);
     int rep[kUrtqMaxLeaves] = {}, row[kUrtqMaxLeaves] = {}, distinct = 0, group = 0, tile = 0, col = 0;
@@ -1152,7 +1160,7 @@ Urtq1MoePlan::Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, co
     device_ = trellises[0].device().index();
     const at::cuda::CUDAGuard guard(trellises[0].device());
     refuse_capture(device_, who);
-    TORCH_CHECK(urtq1_target(device_) != "", who, ": this build has no native URTQ code for cuda:", device_);
+    check_native(device_, who);
     check_tensor(g2l, "g2l", {at::kLong}, {-1}, device_);
     {                                                                    // every map value -1 or a unique local id < E
         const at::Tensor h = g2l.cpu();

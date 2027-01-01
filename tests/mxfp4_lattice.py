@@ -1,4 +1,4 @@
-"""MXL1 ring oracle. Run with --gpu on a native SM121 wheel for exact device checks."""
+"""MXL1 ring oracle. Run with --gpu on a native wheel for exact checks of the plans, and of the encoder on SM121."""
 # SPDX-License-Identifier: MIT
 import argparse
 from pathlib import Path
@@ -101,13 +101,15 @@ def check_plan(tr, plane, expected):
     return plan
 
 
-def device(q, scales, packed, stretches, x, gain, exps, refs):
+def refuse(calls):
+    for call, rule in calls:
+        assert oracle["refused"](call, rule), rule
+
+
+def check_search(q, plane, x, gain, exps, refs, decode):
+    """The encoder against the host reference. Return the packed words of all tiles."""
     import torch
-    import pqx_ext as pq
     from pqx_ext import encode
-    assert pq.urtq1_target(0) == "sm_121a"
-    n, k = len(scales), scales.shape[1]*32
-    plane = make_plane(scales, packed, stretches)
     work = torch.full((encode.mxfp4_workspace_bytes(len(x), q),), 0xa5, dtype=torch.uint8, device="cuda")
     args = [torch.from_numpy(v).cuda() for v in (x, gain, exps)]
     args.extend([plane.cuda(), q, work])
@@ -122,25 +124,17 @@ def device(q, scales, packed, stretches, x, gain, exps, refs):
         work.fill_(0x5a)
         a, b = encode.mxfp4_search(*(v[i:i+16] for v in args[:3]), *args[3:])
         assert torch.equal(a, codes[i:i+16]) and torch.equal(b, values[i:i+16])
-    tr = codes.view(k//16, n//16, 4*q)
-    expected = oracle["mxfp4_decode"](tr.cpu().numpy().view("<u4"), q, scales, stretches)
-    by_slot = values.cpu().numpy()[:, slots].reshape(k//16, n//16, 16, 16)
+    expected = decode(codes)
+    by_slot = values.cpu().numpy()[:, slots].reshape(expected.shape[1]//16, -1, 16, 16)
     assert by_slot.transpose(1, 3, 0, 2).tobytes() == expected.tobytes()
-    plan = check_plan(tr, plane, expected)
-    alias = torch.empty((8, n), device="cuda")
-    for call in (lambda: pq.Mxfp4LatticePlan(tr, plane[:-1]),
-                 lambda: pq.Mxfp4LatticePlan(tr, plane.clone().zero_()),
-                 lambda: pq.mxfp4_plane(torch.from_numpy(scales), torch.from_numpy(packed[:, :-1].copy())),
-                 lambda: encode.mxfp4_search(*args[:-1], work[:-1]),
+    for call in (lambda: encode.mxfp4_search(*args[:-1], work[:-1]),
                  lambda: encode.mxfp4_search(*args, status=work[:4].view(torch.int32)),
-                 lambda: encode.mxfp4_search(*args[:3], work[:64].view(torch.int16), q, work),
-                 lambda: plan.decode_into(torch.empty((k, n), dtype=torch.float16, device="cuda").T),
-                 lambda: plan.run_into(alias.view(torch.float16).flatten()[:8*k].view(8, k), alias)):
+                 lambda: encode.mxfp4_search(*args[:3], work[:64].view(torch.int16), q, work)):
         try:
             call()
         except RuntimeError:
             continue
-        raise AssertionError("accepted invalid plane, size, stride or alias")
+        raise AssertionError("accepted invalid size or alias")
     # The device validates each table lookup before it reads the entry.
     for bad in (args[3][:8], args[3].clone()):
         if bad.numel() > 8:
@@ -159,6 +153,32 @@ def device(q, scales, packed, stretches, x, gain, exps, refs):
     status.zero_()
     _, y = encode.mxfp4_search(*args, status=status)
     assert status.item() == 1 and y[0].isnan().all() and torch.equal(y[1:], values[1:])
+    return codes
+
+
+def device(q, scales, packed, stretches, x, gain, exps, refs):
+    import torch
+    import pqx_ext as pq
+    target = pq.urtq1_target(0)
+    assert target, "no native code for this device"
+    n, k = len(scales), scales.shape[1]*32
+    plane = make_plane(scales, packed, stretches)
+    def decode(codes):
+        return oracle["mxfp4_decode"](codes.view(k//16, n//16, 4*q).cpu().numpy().view("<u4"), q, scales, stretches)
+    if target == "sm_121a":
+        codes = check_search(q, plane, x, gain, exps, refs, decode)
+    else:
+        codes = torch.randint(-32768, 32768, (len(x), 4*q), dtype=torch.int16, device="cuda")
+    tr = codes.view(k//16, n//16, 4*q)
+    plan = check_plan(tr, plane, decode(codes))
+    kept = plan.resident_tensors()
+    assert len(kept) == 2 and kept[0].data_ptr() == tr.data_ptr() and kept[1].is_cuda and torch.equal(kept[1].cpu(), plane)
+    alias = torch.empty((8, n), device="cuda")
+    refuse([(lambda: pq.Mxfp4LatticePlan(tr, plane[:-1]), "invalid MXL1 plane"),
+            (lambda: pq.Mxfp4LatticePlan(tr, plane.clone().zero_()), "invalid MXL1 plane"),
+            (lambda: pq.mxfp4_plane(torch.from_numpy(scales), torch.from_numpy(packed[:, :-1].copy())), "packed CPU I8 or U8"),
+            (lambda: plan.decode_into(torch.empty((k, n), dtype=torch.float16, device="cuda").T), "contiguous"),
+            (lambda: plan.run_into(alias.view(torch.float16).flatten()[:8*k].view(8, k), alias), "overlaps an input")])
 
 
 def main(gpu):
@@ -193,8 +213,10 @@ def main(gpu):
                 expected = oracle["mxfp4_decode"](words, q, scales, stretches)
                 check_plan(torch.from_numpy(words.view("<i2")).cuda(), plane, expected)
                 print("PASS", k, n, q, "FP16 and BF16")
-        assert oracle["v9q"](None, None)["pass"]
-        print("PASS ABI 2 V9q")
+        import pqx_ext as pq
+        if pq.urtq1_target(0) == "sm_121a":
+            assert oracle["v9q"](None, None)["pass"]
+            print("PASS ABI 2 V9q")
 
 
 if __name__ == "__main__":

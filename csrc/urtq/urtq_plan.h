@@ -8,6 +8,7 @@
 #include <vector>
 #include <ATen/Tensor.h>
 #include <c10/util/Optional.h>
+#include "urtq/mxfp4_lattice.h"
 #include "urtq/urtq_guards.h"
 
 std::string urtq1_target(int64_t device);
@@ -22,11 +23,11 @@ public:
     Mxfp4LatticePlan(const at::Tensor& trellis, const at::Tensor& plane);
     void decode_into(const at::Tensor& out) const { apply(nullptr, out); }
     void run_into(const at::Tensor& x, const at::Tensor& out) const { apply(&x, out); }
+    std::vector<at::Tensor> resident_tensors() const { return {trellis_, plane_}; }
 private:
     void apply(const at::Tensor* x, const at::Tensor& out) const;
     at::Tensor trellis_, plane_;
-    int64_t n_, k_, q_;
-    int lo_, span_, common_;                        // the lowest exponent, the table entries and the two common exponents
+    MxDecode p_;
 };
 
 constexpr int kUrtqMaxSpans = 3 * kUrtqMaxLeaves;

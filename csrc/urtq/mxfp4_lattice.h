@@ -10,6 +10,15 @@
 #include <stdexcept>
 #include <vector>
 
+// One matrix on the device: the parameter of the MXL1 kernels
+struct MxDecode
+{
+    const uint32_t* tiles;
+    const uint16_t *plane, *pages, *rows;   // the whole plane, its first page and its first exception row
+    int k, n, q, bf16;
+    int lo, span, common;                   // plane[2] and plane[3]: lowest exponent, table entries, the two exponents
+};
+
 namespace mx4 {
 constexpr bool rate(int64_t q) { return q == 8 || q == 10 || (q >= 12 && q <= 15); }
 constexpr int min_e = 114, max_e = 140; // 0.5 .. 6 stay normal and finite in FP16.
