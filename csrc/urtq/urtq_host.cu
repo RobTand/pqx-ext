@@ -23,6 +23,7 @@
 #include "urtq/urtq_prefill.cuh"
 #include "urtq/urtq_act.cuh"
 #include "urtq/urtq_moe.cuh"
+#include "urtq/mxfp4_moe.cuh"
 #if PQX_HIP
 #include <hipblaslt/hipblaslt.h>
 #endif
@@ -416,6 +417,39 @@ static void check_native(int device, const char* who)
 {
     TORCH_CHECK(target_code(urtq1_target(device)) != kUrtqTargetNone, who, ": this build has no native URTQ code for cuda:", device,
                 " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
+}
+
+// Every value of a route map is -1 or a unique local expert id
+static void check_g2l(const at::Tensor& g2l, int64_t experts, int device, const char* who)
+{
+    check_tensor(g2l, "g2l", {at::kLong}, {-1}, device);
+    const at::Tensor h = g2l.cpu();
+    const int64_t* m = h.data_ptr<int64_t>();
+    std::vector<char> seen(static_cast<size_t>(experts), 0);
+    for (int64_t i = 0; i < h.numel(); ++i)
+    {
+        TORCH_CHECK(m[i] >= -1 && m[i] < experts, who, ": g2l[", i, "] = ", m[i], " is not -1 or a local expert id");
+        if (m[i] < 0) continue;
+        TORCH_CHECK(!seen[m[i]], who, ": local expert ", m[i], " appears twice in g2l");
+        seen[m[i]] = 1;
+    }
+}
+
+void PqxPlanes::add(const at::Tensor& t, const char* name) { spans_.push_back(span_of(t, name)); }
+
+void PqxPlanes::seal(const char* who)
+{
+    check_disjoint(nullptr, 0, spans_.data(), static_cast<int>(spans_.size()), who);
+    spans_.erase(std::remove_if(spans_.begin(), spans_.end(), [] (const PqxEpiSpan& s) { return s.hi == s.lo; }), spans_.end());
+    std::sort(spans_.begin(), spans_.end(), [] (const PqxEpiSpan& a, const PqxEpiSpan& b) { return a.lo < b.lo; });
+    for (const PqxEpiSpan& s : spans_) end_max_.push_back(end_max_.empty() || s.hi > end_max_.back() ? s.hi : end_max_.back());
+}
+
+bool PqxPlanes::meets(const PqxEpiSpan& w) const
+{
+    if (w.hi == w.lo) return false;
+    const auto n = std::lower_bound(spans_.begin(), spans_.end(), w.hi, [] (const PqxEpiSpan& s, uintptr_t v) { return s.lo < v; }) - spans_.begin();
+    return n > 0 && end_max_[n - 1] > w.lo;          // a span starting before w ends after w starts
 }
 
 static bool mx_host_plane(const at::Tensor& t, at::ScalarType type, int dims)
@@ -1161,21 +1195,7 @@ Urtq1MoePlan::Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, co
     const at::cuda::CUDAGuard guard(trellises[0].device());
     refuse_capture(device_, who);
     check_native(device_, who);
-    check_tensor(g2l, "g2l", {at::kLong}, {-1}, device_);
-    {                                                                    // every map value -1 or a unique local id < E
-        const at::Tensor h = g2l.cpu();
-        const int64_t* m = h.data_ptr<int64_t>();
-        std::vector<char> seen(static_cast<size_t>(E_), 0);
-        for (int64_t i = 0; i < h.numel(); ++i)
-        {
-            TORCH_CHECK(m[i] >= -1 && m[i] < E_, who, ": g2l[", i, "] = ", m[i], " is not -1 or a local expert id");
-            if (m[i] >= 0)
-            {
-                TORCH_CHECK(!seen[m[i]], who, ": local expert ", m[i], " appears twice in g2l");
-                seen[m[i]] = 1;
-            }
-        }
-    }
+    check_g2l(g2l, E_, device_, who);
     std::vector<UrtqMoeEntry> entries(n);
     using Key = std::array<int64_t, 18>;            // the role tuples (codec, rate, rotation, scale dtype, Kp, Np), R <= 3
     std::vector<Key> keys(E_, Key{});
@@ -1203,7 +1223,7 @@ Urtq1MoePlan::Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, co
                                   static_cast<int>(Np), sdt == at::kBFloat16};
         const int64_t f[6] = {codec[i], rates[i], rotation[i], sdt == at::kBFloat16, Kp, Np};
         std::copy(f, f + 6, keys[e].begin() + 6 * role);
-        for (const at::Tensor* t : {&trellises[i], &su[i], &sv[i]}) planes_.push_back(span_of(*t, "plane"));
+        for (const at::Tensor* t : {&trellises[i], &su[i], &sv[i]}) kept_.add(*t, "plane");
     }
     const auto same_su = [&] (int64_t a, int64_t b)
     {
@@ -1236,14 +1256,9 @@ Urtq1MoePlan::Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, co
     std::memcpy(static_cast<uint8_t*>(host.data_ptr()) + 48 * E_ * R_, order.data(), 4 * E_);
     table_ = at::empty({bytes}, at::TensorOptions().dtype(at::kByte).device(trellises[0].device()));
     table_.copy_(host);
-    planes_.push_back(span_of(g2l, "g2l"));
-    planes_.push_back(span_of(table_, "table"));
-    const char* why = pqx_epi_check_spans(nullptr, 0, planes_.data(), static_cast<int>(planes_.size()));
-    TORCH_CHECK(why == nullptr, who, ": ", why);
-    planes_.erase(std::remove_if(planes_.begin(), planes_.end(), [] (const PqxEpiSpan& s) { return s.hi == s.lo; }), planes_.end());
-    std::sort(planes_.begin(), planes_.end(), [] (const PqxEpiSpan& a, const PqxEpiSpan& b) { return a.lo < b.lo; });
-    for (const PqxEpiSpan& s : planes_)
-        plane_end_max_.push_back(plane_end_max_.empty() || s.hi > plane_end_max_.back() ? s.hi : plane_end_max_.back());
+    kept_.add(g2l, "g2l");
+    kept_.add(table_, "table");
+    kept_.seal(who);
     trellises_ = trellises;
     su_ = su;
     sv_ = sv;
@@ -1277,7 +1292,7 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
     const PqxEpiSpan r[3] = {span_of(x, "x"), span_of(ids, "ids"), span_of(weights, "weights")};
     check_disjoint(w, 2, r, 3, who);
-    for (const PqxEpiSpan& s : w) TORCH_CHECK(!writes_plane(s), who, ": a written buffer overlaps an input");
+    for (const PqxEpiSpan& s : w) TORCH_CHECK(!kept_.meets(s), who, ": a written buffer overlaps an input");
     uint8_t* wb = work.data_ptr<uint8_t>();
     const uint8_t* t = table_.data_ptr<uint8_t>();
     UrtqMoeParams p{reinterpret_cast<const UrtqMoeEntry*>(t), reinterpret_cast<const int32_t*>(t + 48 * E_ * R_),
@@ -1363,13 +1378,6 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     }
 }
 
-bool Urtq1MoePlan::writes_plane(const PqxEpiSpan& w) const
-{
-    if (w.hi == w.lo) return false;
-    const auto n = std::lower_bound(planes_.begin(), planes_.end(), w.hi, [] (const PqxEpiSpan& s, uintptr_t v) { return s.lo < v; }) - planes_.begin();
-    return n > 0 && plane_end_max_[n - 1] > w.lo;                     // a plane starting before w ends after w starts
-}
-
 std::vector<at::Tensor> Urtq1MoePlan::resident_tensors() const
 {
     std::vector<at::Tensor> r;
@@ -1379,6 +1387,115 @@ std::vector<at::Tensor> Urtq1MoePlan::resident_tensors() const
         r.push_back(su_[i]);
         r.push_back(sv_[i]);
     }
+    r.push_back(g2l_);
+    r.push_back(table_);
+    return r;
+}
+
+// ---------------------------------------------------------------- Mxfp4MoePlan
+Mxfp4MoePlan::Mxfp4MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& planes, const at::Tensor& g2l, int64_t H,
+                           int64_t I, int64_t topk, double limit, bool round_expert_bf16)
+    : trellises_(trellises), planes_(planes.size()), g2l_(g2l), H_(H), I_(I), topk_(topk), E_(static_cast<int64_t>(trellises.size()) / 3),
+      limit_(static_cast<float>(limit)), round_(round_expert_bf16)
+{
+    const char* who = "Mxfp4MoePlan";
+    TORCH_CHECK(E_ >= 1 && E_ <= 1024 && trellises.size() % 3 == 0 && planes.size() == trellises.size(), who,
+                ": give (w1, w3, w2) of 1 to 1024 local experts, each with a trellis and a plane");
+    TORCH_CHECK(H > 0 && I > 0 && H % 32 == 0 && I % 32 == 0 && H <= kUrtqI32Max && I <= kUrtqI32Max, who, ": H and I must be positive multiples of 32");
+    TORCH_CHECK(topk >= 1 && topk <= 32, who, ": topk must be in [1, 32]");
+    TORCH_CHECK(limit >= 0 && std::isfinite(limit_) && (limit_ > 0) == (limit > 0), who, ": limit must be 0 (no clamp) or a positive finite FP32 value");
+    TORCH_CHECK(trellises[0].defined() && trellises[0].is_cuda(), who, ": trellises must be device tensors");
+    device_ = trellises[0].device().index();
+    const at::cuda::CUDAGuard guard(trellises[0].device());
+    refuse_capture(device_, who);
+    check_native(device_, who);
+    check_g2l(g2l, E_, device_, who);
+    TORCH_CHECK(g2l.numel() >= E_, who, ": g2l has ", g2l.numel(), " entries for ", E_, " local experts");
+    const at::Tensor host = at::empty({static_cast<int64_t>(sizeof(MxMoeEntry)) * 3 * E_}, at::TensorOptions().dtype(at::kByte));
+    auto* entries = reinterpret_cast<MxMoeEntry*>(host.data_ptr());
+    for (size_t i = 0; i < trellises.size(); ++i)
+    {
+        const bool down = i % 3 == 2;
+        entries[i] = mx_matrix(trellises[i], planes[i], down ? H : I, down ? I : H, device_, planes_[i]);
+        kept_.add(trellises[i], "trellis");
+        kept_.add(planes_[i], "plane");
+    }
+    table_ = host.to(trellises[0].device());
+    kept_.add(g2l, "g2l");
+    kept_.add(table_, "table");
+    kept_.seal(who);
+}
+
+int64_t Mxfp4MoePlan::workspace_bytes(int64_t rows) const
+{
+    TORCH_CHECK(rows >= 0, "Mxfp4MoePlan.workspace_bytes: rows must be >= 0");
+    return mx4::pass(rows, topk_, E_, I_).bytes;
+}
+
+void Mxfp4MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& terms,
+                            const at::Tensor& work) const
+{
+    const char* who = "Mxfp4MoePlan.run_into";
+    check_tensor(x, "x", {at::kHalf, at::kBFloat16}, {-1, H_}, device_);
+    const int64_t M = x.size(0);
+    check_tensor(ids, "ids", {at::kInt, at::kLong}, {M, topk_}, device_);
+    check_tensor(weights, "weights", {at::kHalf, at::kBFloat16, at::kFloat}, {M, topk_}, device_);
+    check_tensor(terms, "terms", {at::kFloat}, {M * topk_, H_}, device_);
+    check_tensor(work, "work", {at::kByte}, {-1}, device_, kUrtqWorkAlign);
+    TORCH_CHECK(work.numel() >= workspace_bytes(M), who, ": work has ", work.numel(), " bytes, the call needs ", workspace_bytes(M));
+    if (M == 0) return;
+    const PqxEpiSpan w[2] = {span_of(terms, "terms"), span_of(work, "work")};
+    const PqxEpiSpan r[3] = {span_of(x, "x"), span_of(ids, "ids"), span_of(weights, "weights")};
+    check_disjoint(w, 2, r, 3, who);
+    for (const PqxEpiSpan& s : w) TORCH_CHECK(!kept_.meets(s), who, ": a written buffer overlaps an input");
+    const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
+    const cudaStream_t st = urtq_stream(device_);
+    const unsigned groups_i = static_cast<unsigned>(urtq_cdiv(I_, 64)), groups_h = static_cast<unsigned>(urtq_cdiv(H_, 64));
+    for (int64_t m0 = 0; m0 < M; m0 += mx4::pass_rows)
+    {
+        const int64_t rows = M - m0 < mx4::pass_rows ? M - m0 : mx4::pass_rows;
+        const mx4::Pass pass = mx4::pass(rows, topk_, E_, I_);
+        // Few slots rarely share an expert. Then a block for each slot costs less than the route and its chunks.
+        const bool direct = rows == 1 || 4 * pass.slots <= E_;
+        MxMoeParams p{};
+        p.table = reinterpret_cast<const MxMoeEntry*>(table_.data_ptr());
+        p.g2l = g2l_.data_ptr<int64_t>();
+        p.x = static_cast<const char*>(x.data_ptr()) + m0 * H_ * x.element_size();
+        p.ids = static_cast<const char*>(ids.data_ptr()) + m0 * topk_ * ids.element_size();
+        p.weights = static_cast<const char*>(weights.data_ptr()) + m0 * topk_ * weights.element_size();
+        p.terms = terms.data_ptr<float>() + m0 * topk_ * H_;
+        p.sorted = reinterpret_cast<int32_t*>(work.data_ptr<uint8_t>());
+        p.mid = reinterpret_cast<uint16_t*>(work.data_ptr<uint8_t>() + pass.mid);
+        p.e_global = g2l_.numel();
+        p.m = static_cast<int>(rows);
+        p.h = static_cast<int>(H_);
+        p.i = static_cast<int>(I_);
+        p.topk = static_cast<int>(topk_);
+        p.e = static_cast<int>(E_);
+        p.chunks = static_cast<int>(direct ? pass.slots : pass.chunks);
+        p.x_bf16 = x.scalar_type() == at::kBFloat16;
+        p.ids_i64 = ids.scalar_type() == at::kLong;
+        p.w_fmt = weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16;
+        p.reference = round_ ? kUrtqMoeExpertBf16 : kUrtqMoePartialF32;
+        p.limit = limit_;
+        if (!direct)
+        {
+            const unsigned route = static_cast<unsigned>(urtq_cdiv(E_, urtq_cdiv(E_, 32)));
+            mx_moe_route<<<route, kUrtqThreads, 0, st>>>(p);
+            urtq_launched(who);
+        }
+        const auto gu = direct ? mx_moe_gu<kMxRows> : mx_moe_gu<kMxMoeRows>, down = direct ? mx_moe_down<kMxRows> : mx_moe_down<kMxMoeRows>;
+        gu<<<dim3(groups_i, static_cast<unsigned>(p.chunks)), kMxThreads, 0, st>>>(p);
+        urtq_launched(who);
+        down<<<dim3(groups_h, static_cast<unsigned>(p.chunks)), kMxThreads, 0, st>>>(p);
+        urtq_launched(who);
+    }
+}
+
+std::vector<at::Tensor> Mxfp4MoePlan::resident_tensors() const
+{
+    std::vector<at::Tensor> r = trellises_;
+    r.insert(r.end(), planes_.begin(), planes_.end());
     r.push_back(g2l_);
     r.push_back(table_);
     return r;

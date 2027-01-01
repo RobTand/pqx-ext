@@ -181,6 +181,184 @@ def device(q, scales, packed, stretches, x, gain, exps, refs):
             (lambda: plan.run_into(alias.view(torch.float16).flatten()[:8*k].view(8, k), alias), "overlaps an input")])
 
 
+def slot_act(gate, up, w, limit):
+    """RN_BF16(w silu(min(RN_BF16(gate), limit)) clamp(RN_BF16(up))) in the FP32 operations of pqx_bf16_math.cuh. torch.silu has other bits."""
+    import torch
+    g, u = (v.bfloat16().float() for v in (gate, up))
+    if limit:
+        g, u = g.clamp(max=limit), u.clamp(-limit, limit)
+    t = -g
+    shifted = t * 1.44269502162933349609375 + 12582912.
+    n = shifted - 12582912.
+    r = (t - n * .693359375) - n * float(np.float32(-2.12194440e-4))
+    p = torch.full_like(r, 1.98412701e-4)
+    for c in (1.38888892e-3, 8.33333377e-3, 4.16666679e-2, 1.66666672e-1, .5, 1., 1.):
+        p = p * r + float(np.float32(c))
+    n = n.int()
+    for half in (n >> 1, n - (n >> 1)):
+        p = p * (half + 127 << 23).view(torch.float32)
+    e = torch.where(t > 88.72283, torch.inf, p)
+    silu = torch.where(g >= float(np.uint32(0x41851592).view("f4")), g, g / (1 + e))       # from 24 ln 2 on, 1 + exp(-g) is 1
+    return (w * (silu * u)).bfloat16()
+
+
+class Experts:
+    """Random experts. Every matrix has its own rate, and the dense plans of the matrices give the reference terms."""
+
+    def __init__(self, rng, e, total, h, i, topk):
+        import torch
+        import pqx_ext as pq
+        self.e, self.total, self.h, self.i, self.topk = e, total, h, i, topk
+        rates = [q for _ in range(e) for q in rng.permutation(list(RATES))][:3*e]
+        self.tr, self.planes = [], []
+        for j, q in enumerate(rates):
+            k, n = (i, h) if j % 3 == 2 else (h, i)
+            self.planes.append(make_plane(*source(rng, k, n)))
+            self.tr.append(torch.from_numpy(rng.integers(0, 1 << 32, (k//16, n//16, 2*q), dtype="<u4").view("<i2")).cuda())
+        self.map = np.full(total, -1)
+        self.map[rng.permutation(total)[:e]] = np.arange(e)
+        self.g2l = torch.from_numpy(self.map).cuda()
+        self.dense = [pq.Mxfp4LatticePlan(*m) for m in zip(self.tr, self.planes)]
+
+    def plan(self, **kw):
+        import pqx_ext as pq
+        return pq.Mxfp4MoePlan(self.tr, self.planes, self.g2l, self.h, self.i, self.topk, **kw)
+
+    def draw(self, rng, m, dtype, ids_type, w_type, kind="any"):
+        """x, ids and weights. Every kind of inactive slot occurs: negative, past the map, remote, and the weights 0 and -0."""
+        import torch
+        x = rng.normal(size=(m, self.h)) * rng.choice([1, 40], (m, 1))
+        ids = rng.integers(-1, self.total + 2, (m, self.topk))
+        if kind == "one":
+            ids[rng.random(ids.shape) < .9] = np.flatnonzero(self.map == 0)[0]
+        if ids_type == torch.int64:
+            ids[rng.random(ids.shape) < .05] = -1 << 40
+            ids[rng.random(ids.shape) < .05] = (1 << 32) + np.flatnonzero(self.map == 0)[0]
+        w = rng.uniform(-.2, 1.5, ids.shape) * (rng.random(ids.shape) > .1)
+        return [torch.from_numpy(v).cuda().to(t) for v, t in ((x, dtype), (ids, ids_type), (w, w_type))]
+
+    def terms(self, x, ids, w, before, limit, rounded):
+        """The terms of the active slots from the dense products, and the old words of the others. Also the number of active slots."""
+        import torch
+        ids = ids.cpu().numpy().ravel()
+        inside = (ids >= 0) & (ids < self.total)
+        local = np.where(inside, self.map[np.where(inside, ids, 0)], -1)
+        w = w.cpu().float().ravel()
+        local[(w == 0).numpy()] = -1
+        out = before.clone()
+        def product(j, rows, n):
+            y = torch.empty((len(rows), n), device="cuda")
+            self.dense[j].run_into(rows, y)
+            return y
+        for e in np.unique(local[local >= 0]):
+            s = torch.from_numpy(np.flatnonzero(local == e))
+            rows = x[(s // self.topk).cuda()]
+            gate, up = (product(3*e + role, rows, self.i).cpu() for role in (0, 1))
+            y = product(3*e + 2, slot_act(gate, up, w[s, None], limit).cuda(), self.h)
+            out[s.cuda()] = y.bfloat16().float() if rounded else y
+        return out, int((local >= 0).sum())
+
+    def words(self, m):
+        """Arbitrary old words, many of them NaNs, for m rows of terms"""
+        import torch
+        return torch.randint(-1 << 31, 1 << 31, (m*self.topk, self.h), dtype=torch.int32, device="cuda").view(torch.float32)
+
+
+def same(a, b):
+    import torch
+    return torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+def check_moe(rng, rows, variants, *shape):
+    import itertools
+    import torch
+    x = Experts(rng, *shape)
+    types = itertools.cycle(itertools.product((torch.int32, torch.int64), (torch.float32, torch.bfloat16, torch.float16)))
+    align = lambda b: -(-b // 256) * 256
+    for limit, rounded in variants:
+        plan = x.plan(limit=limit, round_expert_bf16=rounded)
+        for m, dtype, kind in itertools.product(rows, (torch.bfloat16, torch.float16), ("any", "one")):
+            inputs = x.draw(rng, m, dtype, *next(types), kind)
+            s = min(m, 2048) * x.topk
+            need = align((s//32 + min(s, x.e)) * 128) + align(2*s*x.i)
+            assert plan.workspace_bytes(m) == need
+            work = torch.full((need + 256,), 0xa5, dtype=torch.uint8, device="cuda")
+            old = x.words(m + 1)                                        # one token more, which no call may change
+            want, active = x.terms(*inputs, old[:m*x.topk], limit, rounded)
+            got = old.clone()
+            plan.run_into(*inputs, got[:m*x.topk], work[:need])
+            assert same(got[:m*x.topk], want) and same(got[m*x.topk:], old[m*x.topk:]) and (work[need:] == 0xa5).all(), (shape, m, dtype, kind)
+            assert active or m < 7
+    print("PASS routed experts", shape, "rows", rows)
+    return x
+
+
+def check_moe_calls(rng, x):
+    """Resident tensors, graph replays and refused calls of one group of experts"""
+    import torch
+    import pqx_ext as pq
+    plan, e, n = x.plan(), x.e, 3*x.e
+    kept = plan.resident_tensors()
+    size = [t.untyped_storage().nbytes() for t in kept]
+    assert len(kept) == 2*n + 2 and [t.data_ptr() for t in kept[:n]] == [t.data_ptr() for t in x.tr]
+    assert all(a.is_cuda and torch.equal(a.cpu(), b) for a, b in zip(kept[n:2*n], x.planes)) and size[n:2*n] == [p.nbytes for p in x.planes]
+    assert kept[-2].data_ptr() == x.g2l.data_ptr() and kept[-2].nbytes == 8*x.total and kept[-1].nbytes == size[-1] == 192*e
+    for m in (1, 2, 40, 2050):                                          # a block for each slot, chunks, and two passes
+        for dtype in (torch.bfloat16, torch.float16):
+            inputs = x.draw(rng, m, dtype, torch.int64, torch.float32)
+            got, work = x.words(m), torch.empty(plan.workspace_bytes(m), dtype=torch.uint8, device="cuda")
+            plan.run_into(*inputs, got, work)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                plan.run_into(*inputs, got, work)
+                refuse([(x.plan, "outside graph capture"), (lambda: pq.Mxfp4LatticePlan(x.tr[0], x.planes[0]), "outside graph capture")])
+            for replay in range(4):
+                for old, new in zip(inputs, x.draw(rng, m, dtype, torch.int64, torch.float32, "one" if replay == 2 else "any")):
+                    old.copy_(new)
+                before = x.words(m)
+                got.copy_(before)
+                work.fill_(0x5a)
+                graph.replay()
+                torch.cuda.synchronize()
+                eager = before.clone()
+                plan.run_into(*inputs, eager, torch.empty_like(work))
+                assert same(got, eager) and same(got, x.terms(*inputs, before, 10., True)[0]), (m, dtype, replay)
+    m = 9
+    a, ids, w = x.draw(rng, m, torch.bfloat16, torch.int32, torch.float32)
+    got, work = x.words(m), torch.empty(plan.workspace_bytes(m) + 256, dtype=torch.uint8, device="cuda")
+    assert not oracle["quiet_call"](lambda: plan.run_into(a, ids, w, got, work))["allocations"]
+    assert oracle["quiet_call"](lambda: plan.run_into(a[:0], ids[:0], w[:0], got[:0], work[:0]))["quiet"] and plan.workspace_bytes(0) == 0
+    need = plan.workspace_bytes(m)
+    run = lambda *new: plan.run_into(*(new + (a, ids, w, got, work)[len(new):]))
+    shared = torch.empty(got.numel() + work.numel()//4, device="cuda")
+    wide = torch.full((work.numel()//8,), -1, device="cuda")            # a route map inside the work of a call
+    wide[:x.total] = x.g2l
+    inner = pq.Mxfp4MoePlan(x.tr, x.planes, wide, x.h, x.i, x.topk)
+    make = lambda tr=x.tr, planes=x.planes, g2l=x.g2l, h=x.h, i=x.i, topk=x.topk, **kw: pq.Mxfp4MoePlan(tr, planes, g2l, h, i, topk, **kw)
+    twice, past, low = (x.g2l.clone() for _ in range(3))
+    twice[(x.g2l < 0).nonzero()[0]], past[0], low[0] = 0, e, -2
+    refuse([(lambda: plan.workspace_bytes(-1), "rows must be >= 0"),
+            (lambda: run(a, ids, w, got, work[:need-1]), "the call needs"), (lambda: run(a, ids, w, got, work[16:]), "256 B aligned"),
+            (lambda: run(a, ids, w, got, work[:need].view(2, -1)), "dims"), (lambda: run(a, ids, w, got, work.cpu()), "must be on cuda"),
+            (lambda: run(shared.view(torch.bfloat16)[:a.numel()].view_as(a), ids, w, shared[:got.numel()].view_as(got)), "overlaps an input"),
+            (lambda: run(a, ids, w, shared[:got.numel()].view_as(got), shared.view(torch.uint8)[:work.numel()]), "written buffers overlap"),
+            (lambda: inner.run_into(a, ids, w, got, wide.view(torch.uint8)), "overlaps an input"),
+            (lambda: run(a.float()), "x has dtype"), (lambda: run(a[:, :-32]), "x dim 1"), (lambda: run(a, ids.float()), "ids has dtype"),
+            (lambda: run(a.T.contiguous().T), "contiguous"),
+            (lambda: run(a, ids[:-1]), "ids dim 0"), (lambda: run(a, ids, w.double()), "weights has dtype"),
+            (lambda: run(a, ids, w, got.half()), "terms has dtype"), (lambda: run(a, ids, w, got[:-1]), "terms dim 0"),
+            (lambda: make(x.tr[:-1]), "give (w1, w3, w2)"), (lambda: make(planes=x.planes[1:]), "give (w1, w3, w2)"), (lambda: make([], []), "give (w1, w3, w2)"),
+            (lambda: make(h=x.h + 16), "multiples of 32"), (lambda: make(i=0), "multiples of 32"), (lambda: make(h=x.h + 32), "trellis dim"),
+            (lambda: make(topk=0), "topk must"), (lambda: make(topk=33), "topk must"),
+            *((lambda v=v: make(limit=v), "limit must") for v in (-1., -1e-60, 1e-60, 1e39, float("inf"), float("nan"))),
+            (lambda: make(g2l=twice), "appears twice"), (lambda: make(g2l=past), "not -1 or a local"), (lambda: make(g2l=low), "not -1 or a local"),
+            (lambda: make(g2l=x.g2l.int()), "g2l has dtype"), (lambda: make(g2l=x.g2l.cpu()), "must be on cuda"), (lambda: make(g2l=x.g2l[:0]), "local experts"),
+            (lambda: make([t[..., :-4] if t is x.tr[0] else t for t in x.tr]), "MXL1" if x.tr[0].shape[2] in (32, 40, 48) else "contiguous"),
+            (lambda: make(planes=[x.planes[0][:-1], *x.planes[1:]]), "invalid MXL1 plane"),
+            (lambda: make(planes=[x.planes[0].cuda(), *x.planes[1:]]), "CPU I16 plane")])
+    print("PASS routed resident tensors, graph replays and refusals")
+
+
 def main(gpu):
     rng = np.random.default_rng(44)
     k, n = 128, 160
@@ -213,6 +391,13 @@ def main(gpu):
                 expected = oracle["mxfp4_decode"](words, q, scales, stretches)
                 check_plan(torch.from_numpy(words.view("<i2")).cuda(), plane, expected)
                 print("PASS", k, n, q, "FP16 and BF16")
+        every = [(10., True), (10., False), (0., True), (0., False)]
+        rows = (0, 1, 2, 7, 16, 33, 128, 2050)
+        x = check_moe(rng, rows, every, 6, 9, 128, 96, 3)               # the inputs end inside a K step, the outputs inside a group of 64
+        check_moe(rng, (1, 7, 16, 33), every[:2], 64, 70, 96, 32, 2)    # 7 rows give each slot its own block, 16 rows share chunks
+        check_moe(rng, (1, 2, 33), every[1:3], 1, 1, 32, 160, 1)
+        check_moe(rng, (1, 40), every[:1], 2, 4, 416, 1056, 8)
+        check_moe_calls(rng, x)
         import pqx_ext as pq
         if pq.urtq1_target(0) == "sm_121a":
             assert oracle["v9q"](None, None)["pass"]

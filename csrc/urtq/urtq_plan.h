@@ -30,6 +30,37 @@ private:
     MxDecode p_;
 };
 
+// The spans of the tensors that a routed plan keeps, sorted once: a call checks its written buffers in O(log n)
+class PqxPlanes
+{
+public:
+    void add(const at::Tensor& t, const char* name);
+    void seal(const char* who);                      // refuses a null or wrapped span
+    bool meets(const PqxEpiSpan& w) const;
+private:
+    std::vector<PqxEpiSpan> spans_;                  // the nonempty spans, sorted by start
+    std::vector<uintptr_t> end_max_;                 // [i]: the largest end of spans_[0 .. i]
+};
+
+// The routed SwiGLU experts w2(w silu(w1 x) (w3 x)) of a layer in MXL1. Writes the term of each slot and leaves other slots as they are.
+class Mxfp4MoePlan
+{
+public:
+    Mxfp4MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& planes, const at::Tensor& g2l, int64_t H, int64_t I,
+                 int64_t topk, double limit, bool round_expert_bf16);
+    int64_t workspace_bytes(int64_t rows) const;
+    void run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& terms, const at::Tensor& work) const;
+    std::vector<at::Tensor> resident_tensors() const;
+private:
+    std::vector<at::Tensor> trellises_, planes_;     // w1, w3, w2 of each local expert
+    at::Tensor g2l_, table_;                         // table_: MxMoeEntry [E][3]
+    PqxPlanes kept_;
+    int64_t H_, I_, topk_, E_;
+    int device_;
+    float limit_;
+    bool round_;
+};
+
 constexpr int kUrtqMaxSpans = 3 * kUrtqMaxLeaves;
 
 class Urtq1LinearPlan
@@ -100,9 +131,7 @@ private:
     UrtqMoeShape moe_shape() const { return {H_, I_, topk_, E_, g2l_.numel(), R_, shared_su_mode_, reference_ != 0}; }
     std::vector<at::Tensor> trellises_, su_, sv_;
     at::Tensor g2l_, table_;                         // table_: exactly 48 E R + 4 E bytes: the entries, then the order
-    std::vector<PqxEpiSpan> planes_;                 // every nonempty plane span, checked once, sorted by start
-    std::vector<uintptr_t> plane_end_max_;           // [i]: the largest end of planes_[0 .. i]
-    bool writes_plane(const PqxEpiSpan& w) const;    // w overlaps a plane (O(log planes): run_into's check)
+    PqxPlanes kept_;
     int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
     int device_ = 0, act_ = 0, shared_su_mode_ = 0, k4_max_ = 0;  // 0: distinct, 1: shared gate/up per expert, 2: shared across layer
     bool v2_ = false;

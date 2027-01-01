@@ -1,7 +1,8 @@
 """pqx_ext: clean-room PQX v1.0 and v1.1 kernels for CUDA and ROCm (MIT).
 
 Compiled extension modules:
-  pqx_ext._urtq         URTQ1 serving ABIs 1 and 2: urtq1_target, Urtq1LinearPlan, Urtq1MoePlan
+  pqx_ext._urtq         URTQ1 serving ABIs 1 and 2: urtq1_target, Urtq1LinearPlan, Urtq1MoePlan,
+                       and the MXL1 plans Mxfp4LatticePlan, Mxfp4MoePlan
                        (CUDA sm_80/86/89/90/120/121a; ROCm gfx1201/1151/1100)
   pqx_ext._native_fp   native FP8 E4M3 kernels, exposed via pqx_ext.native_fp
                        (CUDA sm_80..sm_121a; ROCm gfx1100/1151/1200/1201)

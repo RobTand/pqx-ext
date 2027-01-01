@@ -78,14 +78,17 @@ __device__ __forceinline__ void urtq_had128(float (&v)[4], int lane)
     for (int j = 0; j < 4; ++j) v[j] = h[j] * 0.088388347648f;
 }
 
-__device__ __forceinline__ float urtq_moe_weight(const UrtqMoeParams& p, int64_t s)
+// The routing functions also serve the parameters of the MXL1 plan (mxfp4_moe.cuh)
+template <class P>
+__device__ __forceinline__ float urtq_moe_weight(const P& p, int64_t s)
 {
     if (p.w_fmt == 2) return static_cast<const float*>(p.weights)[s];
     return urtq_h2f(static_cast<const uint16_t*>(p.weights)[s], p.w_fmt);
 }
 
 // The local expert of slot s, or -1 (invalid, remote or zero weight): decided before any data read of the slot
-__device__ __forceinline__ int urtq_moe_local(const UrtqMoeParams& p, int64_t s)
+template <class P>
+__device__ __forceinline__ int urtq_moe_local(const P& p, int64_t s)
 {
     const int64_t gid = p.ids_i64 ? static_cast<const int64_t*>(p.ids)[s] : static_cast<const int32_t*>(p.ids)[s];
     if (gid < 0 || gid >= p.e_global) return -1;
@@ -93,9 +96,10 @@ __device__ __forceinline__ int urtq_moe_local(const UrtqMoeParams& p, int64_t s)
     return (l < 0 || l >= p.e || urtq_moe_weight(p, s) == 0.0f) ? -1 : static_cast<int>(l);
 }
 
-// Request minBlocksPerMultiprocessor=4 (budget <= 64 regs/thread on sm_80+) so ptxas does not chase 8 blocks/SM (32 regs) and spill 4 B on sm_80.
-__global__ __launch_bounds__(kUrtqThreads, 4)
-void urtq_moe_route(UrtqMoeParams p)
+// ROWS = 1: the slots of bucket b of the cohort order are at sorted[off[b] .. off[b + 1]). ROWS > 1: a bucket is a local expert and starts
+// at a multiple of ROWS, free places hold -1, and off does not exist. tid is threadIdx.x: the compiler knows its range only in the kernel.
+template <int ROWS, class P>
+__device__ __forceinline__ void urtq_moe_route_body(const P& p, int tid)
 {
     // Multi-block deterministic shared-memory histogram + ascending slot-order scatter (zero extra workspace).
     // Up to 32 blocks partition [0, E) into disjoint ranges of per = ceil(E / 32) <= 32 buckets each.
@@ -105,7 +109,7 @@ void urtq_moe_route(UrtqMoeParams p)
     __shared__ int32_t cur[32];                     // Pass 2 per-bucket running scatter offset for [b_lo, b_hi)
     __shared__ uint32_t wcnt[2][kUrtqWarps][32];     // double-buffered per-warp bucket counts / base offsets
     static_assert(sizeof(int) == sizeof(int32_t), "int must be 32-bit for shared atomicAdd");
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int lane = tid & 31, warp = tid >> 5;
     const int per = (p.e + 31) / 32;                // <= 32 since E <= 1024
     const int b_lo = static_cast<int>(blockIdx.x) * per;
     const int b_hi = b_lo + per < p.e ? b_lo + per : p.e;
@@ -113,7 +117,7 @@ void urtq_moe_route(UrtqMoeParams p)
     if (nb == 0 && blockIdx.x != 0) return;
     for (int i = tid; i < p.e; i += kUrtqThreads)
     {
-        rank[p.order[i]] = i;
+        if constexpr (ROWS == 1) rank[p.order[i]] = i;
         cnt[i] = 0;
     }
     __syncthreads();
@@ -125,7 +129,7 @@ void urtq_moe_route(UrtqMoeParams p)
         const int l = urtq_moe_local(p, s);
         if (l >= 0)
         {
-            const int b = rank[l];
+            const int b = ROWS == 1 ? rank[l] : l;
             if (b < hist_lim) atomicAdd(&cnt[b], 1);
         }
     }
@@ -137,6 +141,7 @@ void urtq_moe_route(UrtqMoeParams p)
     for (int j = 0; j < 4; ++j)
     {
         c[j] = b0 + j < p.e ? static_cast<int32_t>(cnt[b0 + j]) : 0;
+        if constexpr (ROWS > 1) c[j] = (c[j] + ROWS - 1) / ROWS * ROWS;
         tot += c[j];
     }
     int32_t inc = tot;
@@ -156,7 +161,7 @@ void urtq_moe_route(UrtqMoeParams p)
         const int b = b0 + j;
         if (b < p.e)
         {
-            if (blockIdx.x == 0) p.off[b] = base;
+            if constexpr (ROWS == 1) if (blockIdx.x == 0) p.off[b] = base;
             if (b >= b_lo && b < b_hi) cur[b - b_lo] = base;
             base += c[j];
         }
@@ -165,9 +170,17 @@ void urtq_moe_route(UrtqMoeParams p)
     {
         int32_t all = 0;
         for (int w = 0; w < kUrtqWarps; ++w) all += wsum[w];
-        p.off[p.e] = all;
+        if constexpr (ROWS == 1) p.off[p.e] = all;
     }
     __syncthreads();
+    if constexpr (ROWS > 1)                         // free the places of the own buckets, and in block 0 those after all buckets
+    {
+        for (int i = cur[0] + tid, end = cur[nb - 1] + (cnt[b_hi - 1] + ROWS - 1) / ROWS * ROWS; i < end; i += kUrtqThreads) p.sorted[i] = -1;
+        int32_t all = 0;
+        for (int w = 0; w < kUrtqWarps; ++w) all += wsum[w];
+        if (blockIdx.x == 0) for (int i = all + tid; i < p.chunks * ROWS; i += kUrtqThreads) p.sorted[i] = -1;
+        __syncthreads();
+    }
     if (nb == 0) return;
     // Pass 2: parallel deterministic ascending slot-order scatter across nb <= 32 owned buckets
     int round = 0;
@@ -183,7 +196,7 @@ void urtq_moe_route(UrtqMoeParams p)
             const int l = urtq_moe_local(p, s);
             if (l >= 0)
             {
-                const int b = rank[l];
+                const int b = ROWS == 1 ? rank[l] : l;
                 if (b >= b_lo && b < b_hi) lb = b - b_lo;
             }
         }
@@ -227,6 +240,10 @@ void urtq_moe_route(UrtqMoeParams p)
         if (lb >= 0) p.sorted[static_cast<int32_t>(wcnt[buf][warp][lb]) + eq_before] = static_cast<int32_t>(s);
     }
 }
+
+// Request minBlocksPerMultiprocessor=4 (budget <= 64 regs/thread on sm_80+) so ptxas does not chase 8 blocks/SM (32 regs) and spill 4 B on sm_80.
+__global__ __launch_bounds__(kUrtqThreads, 4)
+void urtq_moe_route(UrtqMoeParams p) { urtq_moe_route_body<1>(p, threadIdx.x); }
 
 // The 128-input block kb of role entry E for the first ROWS rows of the block, into q[r][0..127] (lane l: inputs
 // 4l .. 4l + 3)

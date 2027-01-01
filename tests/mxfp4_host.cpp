@@ -107,5 +107,19 @@ int main()
             ring[b/32] = 0;
         }
     }
-    std::puts("MXL1 plane, E2M1, ABI 2 and all six ring schedules passed");
+    for (int64_t topk : {1, 3, 8, 32})
+        for (int64_t e : {1, 9, 64, 384, 1024})
+        {
+            int64_t last = 0;
+            for (int64_t rows = 0; rows <= 2100; ++rows)
+            {
+                const auto p = mx4::pass(rows, topk, e, 96);
+                const int64_t one = std::min(p.slots, e);               // the worst route: every expert has one slot, and the rest fill chunks
+                assert(p.slots == std::min<int64_t>(rows, 2048) * topk && p.chunks >= one + (p.slots - one) / 32);
+                assert(p.mid % 256 == 0 && p.mid >= 128*p.chunks && p.bytes % 256 == 0 && p.bytes >= p.mid + 2*96*p.slots);
+                assert(p.bytes >= last && (rows ? p.bytes > 0 : p.bytes == 0));
+                last = p.bytes;
+            }
+        }
+    std::puts("MXL1 plane, E2M1, ABI 2, all six ring schedules and the routed workspace passed");
 }
