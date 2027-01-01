@@ -81,16 +81,17 @@ def check_plan(tr, plane, expected):
     plan = pq.Mxfp4LatticePlan(tr, plane)
     n, k = expected.shape
     # Integer combinations of the dyadic levels at exponents 119..123 are exact in FP32.
-    act = (np.arange(130*k).reshape(130, k) % 5 - 2).astype("f")
+    top = 2048 if n*k < 1 << 17 else 130
+    act = (np.arange(top*k).reshape(top, k) % 5 - 2).astype("f")
     product = act.astype("d") @ expected.T
-    noise = torch.randn(130, k, device="cuda", generator=torch.Generator("cuda").manual_seed(44))
+    noise = torch.randn(top, k, device="cuda", generator=torch.Generator("cuda").manual_seed(44))
     for dtype in (torch.float16, torch.bfloat16):
         out = torch.full((n, k), torch.nan, device="cuda", dtype=dtype)
         plan.decode_into(out)
         assert out.float().cpu().numpy().tobytes() == expected.tobytes()
         x = torch.tensor(act, device="cuda", dtype=dtype)
         inexact = None
-        for m in (130, 128, 33, 32, 17, 16, 7, 1):
+        for m in sorted({top, min(top, 1000), 130, 128, 33, 32, 17, 16, 7, 1}, reverse=True):
             y = torch.full((m, n), torch.nan, device="cuda")
             plan.run_into(x[:m], y)
             np.testing.assert_array_equal(y.cpu().numpy(), product[:m])
