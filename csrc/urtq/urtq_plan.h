@@ -67,8 +67,6 @@ private:
     bool round_;
 };
 
-constexpr int kUrtqMaxSpans = 3 * kUrtqMaxLeaves;
-
 class Urtq1LinearPlan
 {
 public:
@@ -82,7 +80,7 @@ public:
     void columns_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& out, const at::Tensor& work,
                       const c10::optional<at::Tensor>& bias) const;
     void decode_tiles_into(const at::Tensor& tile_ids, const at::Tensor& out) const;
-    std::vector<at::Tensor> resident_tensors() const;
+    std::vector<at::Tensor> resident_tensors() const { return kept_.tensors(); }
     std::map<std::string, int64_t> info() const;
 
 private:
@@ -95,7 +93,7 @@ private:
     // passes come first, and the low-bit passes then overwrite their columns
     struct Run { std::vector<int> leaves; int mode; std::vector<Urtq1LinearPlan> a16; };
     Urtq1LinearPlan(const Urtq1LinearPlan& whole, int first, int count);
-    void set_modes(const std::vector<std::string>& act);
+    void set_modes(const std::vector<std::string>& act, const std::vector<at::Tensor>& su);
     UrtqLinearRun workspace_run(const Run& r) const;
     void run_low(const Run& r, const Call& c, uint8_t* wb, const UrtqActLayout& l) const;
     void run_a16(Call& c, uint8_t* wb, const UrtqLayout& l) const;
@@ -107,11 +105,10 @@ private:
     bool grouped_ = false;                          // x is [M, num_leaves K] and leaf i reads columns [i K, (i + 1) K)
     int64_t split_tile_cols_ = 0;                   // whole-plan 128-col tile count for split-K parity on A16 sub-plans
     void prepare(Call& c, const at::Tensor& x, const at::Tensor& out, const c10::optional<at::Tensor>& bias, int64_t width) const;
-    std::vector<at::Tensor> trellises_, su_, sv_;
+    PqxPlanes kept_;                                 // the trellis, su and sv of each leaf
     UrtqShape shape_;
     UrtqLeaf leaf_[kUrtqMaxLeaves] = {};            // the bound leaves, built once (group_begin: 64-column groups)
     UrtqLeaf tile_leaf_[kUrtqMaxLeaves] = {};       // the same with group_begin in 128-column tiles
-    PqxEpiSpan planes_[kUrtqMaxSpans] = {};         // their byte spans, checked once
     int device_ = 0, num_sms_ = 0, target_ = kUrtqTargetNone, total_groups_ = 0, k4_max_ = 0;
     UrtqSlots slots_;                               // SMs and concurrent blocks of the GEMV and small-MMA kernels (occupancy)
 };

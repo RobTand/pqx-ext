@@ -661,18 +661,16 @@ Urtq1LinearPlan::Urtq1LinearPlan(bool v2, const std::vector<at::Tensor>& trellis
         group += static_cast<int>(urtq_cdiv(N, kUrtqGroupCols));
         tile += static_cast<int>(urtq_cdiv(N, kUrtqTileBN));
         col += static_cast<int>(N);
-        planes_[3 * i] = span_of(trellises[i], "trellis");
-        planes_[3 * i + 1] = span_of(su[i], "su");
-        planes_[3 * i + 2] = span_of(sv[i], "sv");
+        kept_.add(trellises[i], "trellis");
+        kept_.add(su[i], "su");
+        kept_.add(sv[i], "sv");
     }
+    kept_.seal(who);
     for (size_t i = J; i < kUrtqMaxLeaves; ++i) { leaf_[i] = leaf_[0]; tile_leaf_[i] = tile_leaf_[0]; }
     shape_.num_su = distinct;
     total_groups_ = group;
     stride_ = col;
-    trellises_ = trellises;
-    su_ = su;
-    sv_ = sv;
-    set_modes(act);
+    set_modes(act, su);
 #if PQX_HIP
     if (shape_.K <= kUrtqDenseMaxK)
     {
@@ -728,9 +726,9 @@ void Urtq1LinearPlan::decode_tiles_into(const at::Tensor& tile_ids, const at::Te
     TORCH_CHECK(G <= std::numeric_limits<int64_t>::max() / K / 32, who, ": G * K * 16 does not fit int64 bytes");
     check_tensor(out, "out", {at::kHalf}, {G, K, 16}, device_);
     if (G == 0) return;
-    const PqxEpiSpan w[1] = {span_of(out, "out")};
-    const PqxEpiSpan r[4] = {span_of(tile_ids, "tile_ids"), planes_[0], planes_[1], planes_[2]};
-    check_disjoint(w, 1, r, 4, who);
+    const PqxEpiSpan w = span_of(out, "out"), r = span_of(tile_ids, "tile_ids");
+    check_disjoint(&w, 1, &r, 1, who);
+    kept_.check(&w, 1, who);
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const int64_t tiles_k = K / 16, per = (kUrtqGrid1D * kUrtqWarps) / tiles_k;   // ids per launch: grid.x <= kUrtqGrid1D
     TORCH_CHECK(per >= 1, who, ": K / 16 tiles of one id exceed one launch");
@@ -756,7 +754,7 @@ struct Urtq1LinearPlan::Call
 {
     UrtqLinearParams p{};
     int64_t M = 0;
-    PqxEpiSpan read[kUrtqMaxSpans + 3] = {};
+    PqxEpiSpan read[3] = {};                                           // x, and the bias and the column ids if given
     int nr = 0;
 };
 
@@ -774,7 +772,6 @@ void Urtq1LinearPlan::prepare(Call& c, const at::Tensor& x, const at::Tensor& ou
     UrtqLinearParams& p = c.p;
     for (int i = 0; i < kUrtqMaxLeaves; ++i) p.leaf[i] = leaf_[i];
     c.nr = 0;
-    for (int i = 0; i < 3 * shape_.num_leaves; ++i) c.read[c.nr++] = planes_[i];
     c.read[c.nr++] = span_of(x, "x");
     if (has_bias) c.read[c.nr++] = span_of(*bias, "bias");
     p.x = reinterpret_cast<const uint16_t*>(x.data_ptr());
@@ -806,6 +803,7 @@ void Urtq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const
     if (c.M == 0) return;
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};   // the whole workspace is a written span
     check_disjoint(w, 2, c.read, c.nr, who);
+    kept_.check(w, 2, who);
     uint8_t* wb = work.data_ptr<uint8_t>();
     // Every size is checked before the first launch. Few rows stay at A16: it is the fastest route there, and the finest
     const bool mixed = !runs_.empty() && c.M > kUrtqMBlas;
@@ -1014,7 +1012,7 @@ Urtq1LinearPlan::Urtq1LinearPlan(const Urtq1LinearPlan& whole, int first, int co
         slots_ = urtq_query_slots(num_sms_, target_, k4_max_ <= 16);
 }
 
-void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
+void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act, const std::vector<at::Tensor>& su)
 {
     const int J = shape_.num_leaves;
     TORCH_CHECK(act.empty() || act.size() == static_cast<size_t>(J), "Urtq1LinearPlan: give one act per leaf");
@@ -1029,7 +1027,7 @@ void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
         if (act_[i] == kActA16) continue;
         low = true;
         int e = 0;
-        const double top = su_[i].to(at::kFloat).abs().max().item<double>();
+        const double top = su[i].to(at::kFloat).abs().max().item<double>();
         const double m = std::frexp(top * 1.5068359375, &e);
         // NVFP4 folds su into the weights: |C su| 2^-el <= 256, |C| <= 1.5068
         leaf_exp_[i] = act_[i] == kActFp8 ? -6 : act_[i] == kActNvfp4 && top > 0.0 ? (m == 0.5 ? e - 1 : e) - 8 : 0;
@@ -1137,6 +1135,7 @@ void Urtq1LinearPlan::columns_into(const at::Tensor& x, const at::Tensor& ids, c
     c.read[c.nr++] = span_of(ids, "ids");
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
     check_disjoint(w, 2, c.read, c.nr, who);
+    kept_.check(w, 2, who);
     UrtqColumnsParams q{leaf_[0], c.p.x, ids.data_ptr<int32_t>(), c.p.bias, c.p.out, c.M, S, 0, c.p.k, ids.dim() == 2,
                         c.p.x_bf16, c.p.out_fmt};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
@@ -1147,18 +1146,6 @@ void Urtq1LinearPlan::columns_into(const at::Tensor& x, const at::Tensor& ids, c
         urtq_columns<<<static_cast<unsigned>(urtq_cdiv(n, kUrtqWarps)), kUrtqThreads, 0, urtq_stream(device_)>>>(q);
         urtq_launched(who);
     }
-}
-
-std::vector<at::Tensor> Urtq1LinearPlan::resident_tensors() const
-{
-    std::vector<at::Tensor> r;
-    for (int i = 0; i < shape_.num_leaves; ++i)
-    {
-        r.push_back(trellises_[i]);
-        r.push_back(su_[i]);
-        r.push_back(sv_[i]);
-    }
-    return r;
 }
 
 std::map<std::string, int64_t> Urtq1LinearPlan::info() const

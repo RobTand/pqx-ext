@@ -341,7 +341,7 @@ def check_nan_routes(rng):
 
 
 def check_urtq_bound(x, routed):
-    """Urtq1MoePlan binds its tensors in the same way, but it keeps the map of its caller. All matrices share scales of ones here."""
+    """The URTQ1 plans bind their tensors in the same way. Urtq1MoePlan keeps the map of its caller. All matrices share scales of ones here."""
     import torch
     import pqx_ext as pq
     words = [torch.randint(-1 << 15, 1 << 15, (*t.shape[:2], 48), dtype=torch.int16, device="cuda", generator=x.random) for t in x.tr]
@@ -352,7 +352,13 @@ def check_urtq_bound(x, routed):
         y = torch.empty((len(routed[0]), x.h), device="cuda")
         plan.run_into(*routed, y, torch.empty(plan.workspace_bytes(len(y)), dtype=torch.uint8, device="cuda"))
         return y
-    check_bound([torch.ones(max(x.h, x.i), dtype=torch.float16, device="cuda"), x.g2l, *words], build, run, 1)
+    ones = torch.ones(max(x.h, x.i), dtype=torch.float16, device="cuda")
+    check_bound([ones, x.g2l, *words], build, run, 1)
+    def linear(plan):
+        y = torch.empty((5, x.i), device="cuda")
+        plan.run_into(routed[0], y, torch.empty(plan.workspace_bytes(5, -1), dtype=torch.uint8, device="cuda"))
+        return y
+    check_bound([ones, words[0]], lambda ones, t: pq.Urtq1LinearPlanV2([t], [ones[:x.h]], [ones[:x.i]], k4=[12]), linear, 0)
 
 
 def check_moe_calls(rng, x):
