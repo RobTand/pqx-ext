@@ -10,6 +10,17 @@
 #include <stdexcept>
 #include <vector>
 
+// One matrix on the device: the parameter of the dense MXL1 kernels and a row of the table of Mxfp4MoePlan
+struct MxDecode
+{
+    const uint32_t* tiles;
+    const uint16_t *plane, *pages, *rows;   // the whole plane, its first page and its first exception row
+    int k, n, q, bf16;
+    int lo, span, common;                   // plane[2] and plane[3]: lowest exponent, table entries, the two exponents
+};
+using MxMoeEntry = MxDecode;
+static_assert(sizeof(MxMoeEntry) == 64, "Mxfp4MoePlan has a table of 192 bytes for each expert: w1, w3, w2");
+
 namespace mx4 {
 constexpr bool rate(int64_t q) { return q == 8 || q == 10 || (q >= 12 && q <= 15); }
 constexpr int min_e = 114, max_e = 140; // 0.5 .. 6 stay normal and finite in FP16.
@@ -91,6 +102,30 @@ inline std::vector<uint16_t> pack(const uint8_t* scales, int64_t n, int64_t k, c
         }
     }
     return plane;
+}
+
+// The blocks of a launch in x. mx_decode has 256 threads for 8 blocks of 32 x 16 weights, and a product has kMxThreads for 64 outputs.
+// A launch needs fewer than 2^32 threads in x (the HIP limit; CUDA allows more).
+constexpr int64_t decode_blocks(int64_t n, int64_t k) { return (n*k/512 + 7) / 8; }
+constexpr int64_t linear_blocks(int64_t n) { return (n + 63) / 64; }
+constexpr bool one_launch(int64_t blocks, int64_t threads) { return blocks * threads < int64_t(1) << 32; }
+
+// One pass of the routed plan. Its S = rows topk slots go to chunks of chunk_rows places, and a chunk has one expert. An expert with s > 0
+// slots needs at most s / chunk_rows + 1 chunks, so this chunk count holds for every route.
+constexpr int64_t pass_rows = 2048, chunk_rows = 32;
+struct Pass
+{
+    int64_t slots, chunks, mid, bytes;      // mid: the byte offset of the BF16 input of w2, [slots, i]. Before it: int32 [chunks, chunk_rows]
+};
+inline Pass pass(int64_t rows, int64_t topk, int64_t experts, int64_t i)
+{
+    const auto align = [](int64_t b) { return (b + 255) / 256 * 256; };
+    Pass p{};
+    p.slots = (rows < pass_rows ? rows : pass_rows) * topk;
+    p.chunks = p.slots / chunk_rows + (p.slots < experts ? p.slots : experts);
+    p.mid = align(p.chunks * chunk_rows * 4);
+    p.bytes = p.mid + align(p.slots * i * 2);
+    return p;
 }
 
 inline bool valid(const uint16_t* p, size_t words, int64_t n, int64_t k)

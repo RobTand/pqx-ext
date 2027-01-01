@@ -10,6 +10,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <vector>
 #include "urtq/urtq_leaf.h"
 
 struct PqxEpiSpan { uintptr_t lo, hi; uintptr_t align; const char* name; };
@@ -536,6 +537,21 @@ struct UrtqMoeLayout
 };
 
 static inline int64_t urtq_moe_pad(int64_t n) { return urtq_cdiv(n, 128) * 128; }
+
+// A route map holds -1 or a local expert id for each global id, and no local id twice. complete: each local expert occurs.
+static inline const char* urtq_moe_map(const int64_t* g2l, int64_t n, int64_t experts, bool complete)
+{
+    std::vector<char> seen(static_cast<size_t>(experts));
+    int64_t mapped = 0;
+    for (int64_t i = 0; i < n; ++i)
+    {
+        if (g2l[i] == -1) continue;
+        if (g2l[i] < 0 || g2l[i] >= experts) return "g2l has a value that is not -1 or a local expert id";
+        if (seen[g2l[i]]++) return "a local expert appears twice in g2l";
+        ++mapped;
+    }
+    return complete && mapped != experts ? "g2l leaves out a local expert" : nullptr;
+}
 
 static inline const char* urtq_moe_dimensions(const UrtqMoeShape& s)
 {

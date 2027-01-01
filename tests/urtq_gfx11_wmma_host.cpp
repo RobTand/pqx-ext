@@ -4,7 +4,7 @@
 // pairs over kUrtqMmaLd = 72), half-wave trellis B decode + shfl_xor(16) exchange, exact AMD RDNA 3/3.5
 // v_wmma_f32_16x16x16_f16 contraction (including half-wave operand duplication), and interleaved urtq_acc_pos
 // (r = 2 * j + (lane >> 4), c = lane & 15) D store across all 12 URTQ rates (k2 = 4..14, 16) on dense and MoE,
-// plus negative controls.
+// the value pairs of the six MXL1 rates (csrc/urtq/mxfp4_decode.cuh), plus negative controls.
 // Build: g++ -O2 -std=c++20 -DPQX_COMPAT_HOST_TEST -DPQX_BF16_HOST_TEST -I csrc tests/urtq_gfx11_wmma_host.cpp
 
 #include <array>
@@ -531,10 +531,41 @@ static void test_missing_shfl_negative_control()
            "Negative control D: missing shfl_xor(16) breaks half-wave B equality on trellis tile");
 }
 
+// Test 4: the value pairs of MXL1 (MxPairs in csrc/urtq/mxfp4_decode.cuh). Lane L holds column L % 16: inputs 8 (L / 16) .. + 7, and all
+// 16 after the exchange. The four pairs of a lane have one distance between their two windows.
+static bool run_mxl1_pairs(int q)
+{
+    const auto tile = make_tile(q / 2 + 1, 0x4D584C31u + q);
+    uint32_t state[256], half[32][4], full[8];
+    for (int s = 0; s < 256; s += 2) pqx_pair_k4(tile.data(), pqx_pair_meta_k4(q, s), state[s], state[s + 1]);
+    for (int lane = 0; lane < 32; ++lane)
+        for (int i = 0; i < 4; ++i)
+        {
+            const uint32_t m = pqx_pair_meta_k4(q, urtq_hip_wmma_b_stream_pos(lane, i));
+            uint32_t a, b;
+            pqx_pair_k4(tile.data(), m, a, b);
+            half[lane][i] = a | b << 16;
+            if (m >> 17 != pqx_pair_meta_k4(q, urtq_hip_wmma_b_stream_pos(lane, 0)) >> 17) return false;
+        }
+    for (int lane = 0; lane < 32; ++lane)
+    {
+        urtq_gfx11_combine_b16(lane, half[lane], half[lane ^ 16], full);
+        for (int k = 0; k < 16; ++k)
+        {
+            const int n = lane & 15, slot = 32 * (n & 7) + 4 * (n >> 3) + 8 * (k / 2 % 4) + 2 * (k / 8) + k % 2;
+            if (((full[k / 2] >> 16 * (k % 2)) & 65535u) != state[slot]) return false;
+        }
+    }
+    return true;
+}
+
 int main()
 {
     test_single_tile_and_negative_controls();
     test_missing_shfl_negative_control();
+    bool mxl1 = true;
+    for (int q : {8, 10, 12, 13, 14, 15}) mxl1 = mxl1 && run_mxl1_pairs(q);
+    expect(mxl1, "Test 4: all six MXL1 rates give each lane the 16 inputs of its column");
     const bool all14 =
         run_rate_suite<2>() && run_rate_suite<3>() &&
         run_rate_suite<4>() && run_rate_suite<5>() && run_rate_suite<6>() && run_rate_suite<7>() &&

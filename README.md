@@ -24,7 +24,7 @@ from 0.5 to 8 bits), native FP8 E4M3 linear and MoE kernels, pinned host row gat
 
 | Module | Contents |
 |---|---|
-| `pqx_ext._urtq` | URTQ (`urtq1`) serving ABIs 1 and 2, with legacy names `URTQ1_ABI_VERSION`, `urtq1_target`, `Urtq1LinearPlan`, `Urtq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4 |
+| `pqx_ext._urtq` | URTQ (`urtq1`) serving ABIs 1 and 2, with legacy names `URTQ1_ABI_VERSION`, `urtq1_target`, `Urtq1LinearPlan`, `Urtq1MoePlan`. Prefill activations support BF16, FP8 E4M3, INT8, NVFP4, or IU4. Also the MXL1 plans `Mxfp4LatticePlan` and `Mxfp4MoePlan` |
 | `pqx_ext._native_fp` | Native FP8 E4M3 weights with channel or 128 x 128 block scales, used through `pqx_ext.native_fp`: `native_fp_linear`, `native_fp_dequant`, `NativeFpMoePlan`, `native_fp_capabilities` |
 | `pqx_ext._ring` | Clean-room ring embedding sidecars: `ngram_hash_cpu`, `ngram_gather_cpu`, `ngram_gather_start_cpu`, `ngram_gather_wait_cpu`, and GPU `ngram_dequant` |
 | `pqx_ext._uva_gather` | CUDA and HIP zero-copy row gather on discrete GPUs through `pqx_ext.uva_gather` |
@@ -96,7 +96,7 @@ The four new rates require unrotated URTQ1 and a two-pass search with `cut=0`. A
 a zero-width slot repeats the raw state. Rotate that state left by five bits and XOR it with `0xA5C3`
 only for the cubic input. Store the raw state in the trace.
 
-### Experimental MXFP4 lattice (MXL1, native sm_121a)
+### Experimental MXFP4 lattice (MXL1)
 
 Choose MXL1 or URTQ1 separately for each matrix. MXL1 keeps the input basis, cubic hash and
 circular bit stream. It has no activation transform, de-rotation or `su` / `sv` pair.
@@ -144,15 +144,31 @@ two FP32 search passes and returns I16 packed words `[tiles,4*q]` and FP32 decod
 Allocate a device U8 workspace of `pqx_ext.encode.mxfp4_workspace_bytes(tiles, q)` bytes.
 Check the device status word before use if supplied. A set low bit includes invalid exponents.
 
-Restore tile order before constructing `pqx_ext.Mxfp4LatticePlan(trellis, plane)` outside capture.
-The plan checks and copies the CPU plane. Keep the device trellis immutable.
-`decode_into(out)` writes FP16 or BF16 weights to `[N,K]`. For a direct matrix product use
-`run_into(x, out)` with FP16 or BF16 `[M,K]` and FP32 `[M,N]`. It feeds the decoded pairs
-directly to `mma.sync.m16n8k16` and needs no dense weight buffer and no workspace.
-Each output has one FP32 accumulator chain in K order. Thus the result of a row does not
-depend on the other rows of the call.
-Run `python -I -B tests/mxfp4_lattice.py` for the NumPy reference. With the installed
-wheel, add `--gpu` for multiblock parity, both MMA types, invalid inputs and the ABI 2 vectors.
+`mxfp4_search` needs native sm_121a. The plans below serve every native target of `urtq1_target`, on CUDA and ROCm.
+Construct them outside graph capture. Each plan checks the CPU planes and keeps the only device copy.
+Keep the device trellises immutable. A plan holds their memory, and a call refuses a trellis storage that was resized.
+`resident_tensors()` returns views of all device tensors that a plan keeps.
+
+* `Mxfp4LatticePlan(trellis, plane)`: one matrix. Restore tile order first.
+  - `decode_into(out)` writes FP16 or BF16 weights to `[N,K]`.
+  - `run_into(x, out)` is the direct matrix product with FP16 or BF16 `[M,K]` and FP32 `[M,N]`. The
+    decoded pairs go to `mma.sync.m16n8k16` or a 16x16x16 WMMA. It needs no dense weights and no workspace.
+  - Each output has one FP32 accumulator chain in K order. Thus the result of a row does not
+    depend on the other rows of the call.
+* `Mxfp4MoePlan(trellises, planes, g2l, H, I, topk, limit=10.0, round_expert_bf16=True)`: the routed SwiGLU experts of a layer.
+  - `trellises` and `planes` hold `w1, w3, w2` of each local expert. `w1` and `w3` have N = I and K = H, `w2` has
+    N = H and K = I, and both are multiples of 32. Each matrix has its own rate. `g2l` maps a global expert to a local one or to -1.
+    It names each local expert once, and the plan copies it.
+  - `run_into(x, ids, weights, terms, work)` takes `x` `[M,H]`, `ids` and `weights` `[M,topk]`. It writes row `s` of the FP32
+    `terms` `[M*topk,H]` only if slot `s` has a local expert and a nonzero weight. Other rows keep their bits, so a plan of
+    another format can fill them.
+  - A term is `BF16(y)`, or `y` with `round_expert_bf16=False`, where `y = w2 BF16(w * silu(min(BF16(w1 x), limit)) * clamp(BF16(w3 x), -limit, limit))`.
+    With `limit=0` nothing is clamped. Each product has the bits of `Mxfp4LatticePlan.run_into`, for every M and every route.
+  - The table has 192 bytes for each local expert. `workspace_bytes(rows)` holds for every route and stops growing at 2048 rows.
+
+`run_into` and `decode_into` allocate nothing, never synchronize, and work inside CUDA and HIP graphs.
+Run `python -I -B tests/mxfp4_lattice.py` for the NumPy reference. With the installed wheel, add `--gpu`
+for both plans, graph replays, both element types and invalid inputs. On sm_121a it also checks the encoder and the ABI 2 vectors.
 In an exclusive GPU allocation, run `python -I -B tests/bench_mxfp4.py OUT --k4 12` with
 an existing output directory. Each completed timing window updates `OUT/timing.json`.
 Serving admission requires separate device parity, quality, memory and throughput checks.

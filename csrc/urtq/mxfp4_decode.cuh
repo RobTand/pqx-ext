@@ -2,35 +2,56 @@
 
 // SPDX-License-Identifier: MIT
 // MXL1 serving kernels. The rate and the element type are template parameters, and one exponent lookup serves a whole
-// 32 x 16 block. mx_linear keeps one FP32 accumulator chain per output in K order, so the result does not depend on the
+// 32 x 16 block. mx_rows keeps one FP32 accumulator chain per output in K order, so the result does not depend on the
 // grid, the block shape or the row count, and no partial sums or workspace exist.
 #include "urtq/mxfp4_codeword.cuh"
-
-struct MxDecode
-{
-    const uint32_t* tiles;
-    const uint16_t *plane, *pages, *rows;   // the whole plane, its first page and its first exception row
-    int k, n, q, bf16;
-    int lo, span, common;                   // plane[2] and plane[3]: lowest exponent, table entries, the two exponents
-};
+#include "urtq/urtq_mma.cuh"
 
 constexpr int kMxRows = 16, kMxWideRows = 128;      // rows of one block of mx_linear and mx_linear_wide
 constexpr int kMxWideCall = 32;                     // mx_linear serves calls of up to 32 rows faster
-constexpr int kMxThreads = 320;                     // 8 warps decode and multiply, 2 warps copy
-// Two blocks per SM leave 96 registers per thread. The wide kernel would spill there on SM80 and SM90, which never launch it.
+constexpr int kMxThreads = PQX_HIP ? 128 : 320;     // HIP: a wave for each column tile. CUDA: 8 warps decode and multiply, 2 copy
+// Two blocks per SM leave 96 registers per thread. The wide kernel would spill there before SM100, so it asks for one block.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
 constexpr int kMxWideBlocks = 1;
 #else
 constexpr int kMxWideBlocks = 2;
 #endif
 
-#if PQX_NATIVE_PTX
+#if PQX_NATIVE_PTX || PQX_HIP
+// A dense call. Row r of a call reads input row row(r), or nothing if that is negative.
+struct MxDense
+{
+    static constexpr bool dense = true;
+    float* out;
+    int m;
+    __device__ __forceinline__ int row(int r) const { return r < m ? r : -1; }
+};
+
+// The place of sum i of a lane: the row in its block and the output column. False if the thread has no sums.
+__device__ __forceinline__ bool mx_place(int n, int i, int& r, int& c)
+{
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#if PQX_HIP
+    const int nt = blockIdx.x * 4 + warp;
+    urtq_acc_pos(lane, i & 7, r, c);
+    r += 16 * (i >> 3);
+#else
+    const int nt = blockIdx.x * 4 + (warp & 3);
+    r = 8 * (i >> 1) + lane/4;
+    c = (warp & 4) * 2 + 2*(lane & 3) + (i & 1);
+    if (warp >= 8) return false;
+#endif
+    c += 16*nt;
+    return c < n;
+}
+
 __device__ __forceinline__ MxScale mx_scale(const MxDecode& p, int e)
 {
     const uint32_t unit = uint32_t(e) << 23;
     return mx_scale(reinterpret_cast<const float*>(p.plane + mx4::header_words)[e - p.lo], unit);
 }
 
+#if !PQX_HIP
 // A packed form of mx_cw2. The magnitude is scaled to units of 2^-126. There bits 22 .. 24 of an FP32 value count the
 // levels 0, 1/2, 1 .. 6, so one permute truncates and packs a pair and one addition rounds it. gain scales the code
 // back. Truncation sends every tie up, and gain overflows above exponent 128. Thus mx_rows compares both forms over all
@@ -58,6 +79,8 @@ __device__ __forceinline__ uint32_t mx_cw2(uint32_t bits, const MxFast& s)
     else return mx_bits(__hfma2(mx_half2((v * 8 + 0x01000100u) & 0x0e000e00u), mx_half2(g), mx_half2(0u)));
 }
 
+#endif
+
 // Slots 8L + 4h .. + 3 of lane L: the m16n8k16 B fragment of column half h. The four windows span at most 27 bits, so
 // two ring words and one funnel shift hold them.
 template <int K4>
@@ -83,6 +106,180 @@ struct MxLane
     }
 };
 
+#if PQX_HIP
+// A block has one wave for each of its 4 column tiles. A step has one exponent row: two tiles of 16 inputs. A wave decodes the words
+// from global memory into registers, one step ahead. The waves share the inputs of a step in one of two buffers.
+constexpr int kMxChunks = 4;                        // 16 B chunks of a row in a step
+template <int BM>
+struct MxSmem
+{
+    pqx_v4u a[2][BM][kMxChunks];
+    MxScale scale[mx4::max_e - mx4::min_e + 1];
+};
+
+// The place of chunk c of row r: the loads of one WMMA use all banks evenly
+__device__ __forceinline__ int mx_bank(int r, int c) { return c ^ ((r >> 1) & 3); }
+
+// Loads at a 32-bit byte offset from an address that is the same for the whole block: no 64-bit addition for each lane
+template <class T>
+__device__ __forceinline__ T mx_at(const void* base, uint32_t byte) { return *reinterpret_cast<const T*>(static_cast<const char*>(base) + byte); }
+
+// The page words of block t of the group of four blocks that starts at block first. The address of an exception row depends on them, so they
+// load one step before the exponent.
+struct MxHead
+{
+    uint32_t before, mask, select;
+};
+
+__device__ __forceinline__ MxHead mx_head(const MxDecode& p, int first, int t)
+{
+    const uint16_t* page = p.pages + size_t(first >> 5) * mx4::page_words;
+    const uint32_t at = uint32_t((t >> 5) - (first >> 5)) * (2 * mx4::page_words);
+    return {mx_at<uint32_t>(page, at), mx_at<uint32_t>(page, at + 4), mx_at<uint16_t>(page, at + 8 + 2 * (t & 31))};
+}
+
+__device__ __forceinline__ int mx_exponent(const MxDecode& p, const MxHead& h, int t, int c)
+{
+    const uint32_t bit = 1u << (t & 31);
+    if (h.mask & bit) return reinterpret_cast<const uint8_t*>(p.rows + size_t(h.before + __popc(h.mask & (bit - 1))) * 8)[c];
+    return (p.common >> ((h.select >> c) & 1) * 8) & 255;
+}
+
+// The four value pairs of a lane in column lane % 16 of its tile: the offsets of two words from the first tile of the block, and the shifts
+template <int K4>
+struct MxPairs
+{
+    uint32_t lo[4], hi[4], shift[4], gap;
+    __device__ __forceinline__ MxPairs(int lane, int wave)
+    {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const uint32_t m = pqx_pair_meta_k4(K4, urtq_hip_wmma_b_stream_pos(lane, i));
+            lo[i] = 8*K4 * wave + 4 * (m & 63u);
+            hi[i] = 8*K4 * wave + 4 * ((m >> 6) & 63u);
+            shift[i] = (m >> 12) & 31u;
+            gap = m >> 17;                          // the same for all four
+        }
+    }
+    __device__ __forceinline__ void load(const uint32_t* tile, uint32_t (&w)[8]) const
+    {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { w[2*i] = mx_at<uint32_t>(tile, lo[i]); w[2*i + 1] = mx_at<uint32_t>(tile, hi[i]); }
+    }
+    template <bool BF16>
+    __device__ __forceinline__ void values(const uint32_t (&w)[8], const MxScale& s, uint32_t (&b)[4]) const
+    {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+        {
+            const uint32_t v = pqx_ring_fshr(w[2*i + 1], w[2*i], shift[i]);
+            b[i] = mx_cw2<BF16>(pqx_bytesum2(urtq_hash((v >> gap) & 65535u), urtq_hash(v & 65535u), 0x64006400u), s);
+        }
+    }
+};
+
+// acc += the 16 inputs of tile ks of a buffer times the pairs of the lane, for 16 rows from row0
+template <bool BF16>
+__device__ __forceinline__ pqx_v8f mx_wmma(const pqx_v4u (*a)[kMxChunks], int row0, int ks, const uint32_t (&b)[4], pqx_v8f acc)
+{
+    const int lane = threadIdx.x & 31, r = row0 + (lane & 15);
+#if defined(__GFX11__)
+    uint32_t peer[4], full[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) peer[i] = pqx_shfl_xor(b[i], 16);
+    urtq_gfx11_combine_b16(lane, b, peer, full);
+    const pqx_v4u in[2] = {a[r][mx_bank(r, 2*ks)], a[r][mx_bank(r, 2*ks + 1)]};
+    using V = std::conditional_t<BF16, pqx_v16y, pqx_v16h>;
+#else
+    const uint32_t (&full)[4] = b;
+    const pqx_v4u in[1] = {a[r][mx_bank(r, 2*ks + (lane >> 4))]};
+    using V = std::conditional_t<BF16, pqx_v8y, pqx_v8h>;
+#endif
+    V u, v;
+    __builtin_memcpy(&u, in, sizeof u);
+    __builtin_memcpy(&v, full, sizeof v);
+    if constexpr (BF16) return pqx_wmma_bf16(u, v, acc);
+    else return pqx_wmma_f16(u, v, acc);
+}
+
+// The products of the BM rows of a block over all K
+template <int BM, int K4, bool BF16, class Rows>
+__device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, const Rows& in, MxSmem<BM>& sm)
+{
+    constexpr int NA = (BM * kMxChunks + kMxThreads - 1) / kMxThreads;                      // chunks of a thread
+    int tid = threadIdx.x;
+    if constexpr (!Rows::dense) tid = in.tid;
+    const int lane = tid & 31, tiles_n = p.n / 16, steps = p.k / 32, nt = blockIdx.x * 4 + tid / 32, row0 = blockIdx.y * BM;
+    const bool active = nt < tiles_n;
+    const MxPairs<K4> pairs(lane, tid / 32);
+    if (tid < p.span) sm.scale[tid] = mx_scale(p, p.lo + tid);
+    const uint16_t* row[NA];
+    #pragma unroll
+    for (int i = 0; i < NA; ++i)
+    {
+        const int c = tid + kMxThreads*i, r = c / kMxChunks < BM ? in.row(row0 + c / kMxChunks) : -1;
+        row[i] = r < 0 ? nullptr : x + int64_t(r) * p.k + 8 * (c % kMxChunks);
+    }
+    const auto tiles = [&](int j) { return p.tiles + (int64_t(2*j) * tiles_n + int64_t(blockIdx.x) * 4) * 2*K4; };     // the first tile of step j
+    // In pass j the products of step j run. The pass loads the inputs of step j + 2 and the words of step j + 1, and copies the inputs of
+    // step j + 1 from registers to the other buffer. So no pass waits for its own loads.
+    pqx_v4u a[NA]{};
+    uint32_t w0[8]{}, w1[8]{};
+    MxHead head{};
+    int e = p.lo;
+    pqx_v8f acc[BM / 16]{};
+    #pragma unroll 1
+    for (int j = -2; j < steps; ++j)
+    {
+        uint32_t b0[4], b1[4];
+        if (j >= 0)
+        {
+            const MxScale s = sm.scale[e - p.lo];
+            pairs.template values<BF16>(w0, s, b0);
+            pairs.template values<BF16>(w1, s, b1);
+        }
+        const int n = j + 1;
+        if (n >= 0 && n < steps)
+            #pragma unroll
+            for (int i = 0; i < NA; ++i)
+            {
+                const int c = tid + kMxThreads*i, r = c / kMxChunks;
+                if (r < BM) sm.a[n & 1][r][mx_bank(r, c % kMxChunks)] = a[i];
+            }
+        const int f = j + 2;
+        if (f < steps)
+            #pragma unroll
+            for (int i = 0; i < NA; ++i) a[i] = row[i] ? *reinterpret_cast<const pqx_v4u*>(row[i] + 32*f) : pqx_v4u{};
+        if (active && n >= 0 && n < steps)
+        {
+            e = mx_exponent(p, head, n*tiles_n + nt, lane & 15);
+            const uint32_t* t = tiles(n);
+            pairs.load(t, w0);
+            pairs.load(t + int64_t(tiles_n) * 2*K4, w1);
+        }
+        if (active && f < steps) head = mx_head(p, f*tiles_n + blockIdx.x * 4, f*tiles_n + nt);
+        if (j >= 0 && active)
+        {
+            #pragma unroll
+            for (int i = 0; i < BM / 16; ++i) acc[i] = mx_wmma<BF16>(sm.a[j & 1], 16*i, 0, b0, acc[i]);
+            #pragma unroll
+            for (int i = 0; i < BM / 16; ++i) acc[i] = mx_wmma<BF16>(sm.a[j & 1], 16*i, 1, b1, acc[i]);
+        }
+        __syncthreads();                            // the next buffer is complete, and this one is free
+    }
+    if (!active) return;
+    #pragma unroll
+    for (int i = 0; i < BM / 2; ++i)
+        if constexpr (Rows::dense)
+        {
+            int r, c;
+            mx_place(p.n, i, r, c);
+            if (row0 + r < in.m) in.out[int64_t(row0 + r)*p.n + c] = acc[i >> 3][i & 7];
+        }
+        else in.sums[i] = acc[i >> 3][i & 7];
+}
+#else
 // The staging of one block in two slots, for steps of E exponent rows of 32 inputs by 4 column tiles
 template <int BM>
 struct MxSmem
@@ -99,13 +296,15 @@ struct MxSmem
 // take every k tile in order. The last S threads copy the inputs and the words of the next step. Warps 8 and 9 also copy
 // the page words of the step after it, because the address of an exception row depends on them. No thread copies or reads
 // a tile, an input group or a page word outside the matrix. Rows outside the call are zero in both slots.
-template <int BM, int K4, bool BF16>
-__device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, float* out, int m, MxSmem<BM>& sm)
+template <int BM, int K4, bool BF16, class Rows>
+__device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, const Rows& in, MxSmem<BM>& sm)
 {
     constexpr int E = MxSmem<BM>::E, C = urtq_chunks<K4>, W = K4 % 2 ? 8 : 16;      // C chunks of W bytes per tile
     constexpr int S = BM > 16 ? 256 : 64;                                           // copy threads
     constexpr int AC = 4*E, AR = S / AC, T = 8*E, TC = S / T;                       // each takes every AR-th row and TC-th chunk
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int tid = threadIdx.x;
+    if constexpr (!Rows::dense) tid = in.tid;
+    const int lane = tid & 31, warp = tid >> 5;
     const bool copies = tid >= kMxThreads - S, pages = warp >= 8;
     const int st = copies ? tid - (kMxThreads - S) : 0, pt = pages ? tid - 256 : 0;
     const int tiles_n = p.n / 16, nt0 = blockIdx.x * 4, nt = nt0 + (warp & 3), row0 = blockIdx.y * BM, rows_k = p.k / 32;
@@ -117,6 +316,14 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
     const int ac = st & (AC - 1), ar = st / AC, an = count(copies, ac / 4), ts = st & (T - 1), tc = st / T;
     const int tn = count(copies && nt0 + ts%4 < tiles_n, ts / 8);
     const int64_t xo = int64_t(row0 + ar) * p.k + 8*ac, to = ((int64_t(ts / 4) * tiles_n + nt0 + ts%4) * C + tc) * W;
+    int64_t routed[BM / AR];                        // the first input of each row of a copy thread, or -1
+    if constexpr (!Rows::dense)
+        #pragma unroll
+        for (int i = 0; AR*i < Rows::rows && i < BM / AR; ++i)
+        {
+            const int r = copies ? in.row(row0 + ar + AR*i) : -1;
+            routed[i] = r < 0 ? -1 : int64_t(r) * p.k + 8*ac;
+        }
     const int hb = pt / 3, hn = count(pages && pt < 12*E && nt0 + hb%4 < tiles_n, hb / 4);
     const int eb = pt / 4, en = count(pages && pt < 16*E && nt0 + eb%4 < tiles_n, eb / 4);
     const auto head = [&](int j)
@@ -137,8 +344,13 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
     {
         #pragma unroll
         for (int i = 0; i < BM / AR; ++i)
-            if (j < an && row0 + ar + AR*i < m)
-                pqx_cp16z_u32(shared(&sm.a[j & 1][ar + AR*i][8*ac]), x + (xo + int64_t(AR*i) * p.k + 32*E*j), true);
+            if constexpr (Rows::dense)
+            {
+                if (j < an && row0 + ar + AR*i < in.m)
+                    pqx_cp16z_u32(shared(&sm.a[j & 1][ar + AR*i][8*ac]), x + (xo + int64_t(AR*i) * p.k + 32*E*j), true);
+            }
+            else if (AR*i < Rows::rows && j < an && routed[i] >= 0)
+                pqx_cp16z_u32(shared(&sm.a[j & 1][ar + AR*i][8*ac]), x + (routed[i] + 32*E*j), true);
         #pragma unroll
         for (int i = 0; i < C; i += TC)
             if (j < tn && tc + i < C)
@@ -158,9 +370,12 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
         pqx_cp_wait<0>();
     }
     if (tid < p.span) sm.scale[tid] = mx_scale(p, p.lo + tid);
-    for (int c = (m - row0) * AC + tid; c < BM * AC; c += kMxThreads)
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) *reinterpret_cast<uint4*>(&sm.a[i][c / AC][8 * (c % AC)]) = make_uint4(0, 0, 0, 0);
+    int c = tid;
+    if constexpr (Rows::dense) c = (in.m - row0) * AC + tid;
+    for (; c < BM * AC; c += kMxThreads)
+        if (Rows::dense || in.row(row0 + c / AC) < 0)
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) *reinterpret_cast<uint4*>(&sm.a[i][c / AC][8 * (c % AC)]) = make_uint4(0, 0, 0, 0);
     __syncthreads();
     if (copies)
     {
@@ -258,20 +473,26 @@ __device__ __forceinline__ void mx_rows(const MxDecode& p, const uint16_t* x, fl
         else step([&](int kb) { return (flags >> kb) & 1 ? fb : fa; });
     }
     if (!active) return;
-    #pragma unroll
-    for (int i = 0; i < BM / 8; ++i)
-    {
-        const int r = row0 + 8*i + lane/4;
-        if (r < m) *reinterpret_cast<float2*>(out + int64_t(r)*p.n + 16*nt + (warp & 4) * 2 + 2*(lane & 3)) = make_float2(acc[i/2][i%2*2], acc[i/2][i%2*2 + 1]);
-    }
+    if constexpr (Rows::dense)
+        #pragma unroll
+        for (int i = 0; i < BM / 8; ++i)
+        {
+            const int r = row0 + 8*i + lane/4;
+            if (r < in.m) *reinterpret_cast<float2*>(in.out + int64_t(r)*p.n + 16*nt + (warp & 4) * 2 + 2*(lane & 3)) = make_float2(acc[i/2][i%2*2], acc[i/2][i%2*2 + 1]);
+        }
+    else
+        #pragma unroll
+        for (int i = 0; i < BM / 4; ++i) in.sums[i] = acc[i >> 2][i & 3];
 }
+#endif
 
 template <int BM>
 __device__ __forceinline__ void mx_linear_body(const MxDecode& p, const uint32_t* x, float* out, int m)
 {
     __shared__ MxSmem<BM> sm;
     const auto* v = reinterpret_cast<const uint16_t*>(x);
-    MX_K4_SWITCH(p.q, if (p.bf16) mx_rows<BM, K4, true>(p, v, out, m, sm); else mx_rows<BM, K4, false>(p, v, out, m, sm));
+    const MxDense in{out, m};
+    MX_K4_SWITCH(p.q, if (p.bf16) mx_rows<BM, K4, true>(p, v, in, sm); else mx_rows<BM, K4, false>(p, v, in, sm));
 }
 
 // One warp decodes one 32 x 16 block.
@@ -309,7 +530,7 @@ __device__ __forceinline__ void mx_store(const MxDecode& p, int t, uint16_t* out
 
 __global__ __launch_bounds__(256) void mx_decode(MxDecode p, uint16_t* out)
 {
-#if PQX_NATIVE_PTX
+#if PQX_NATIVE_PTX || PQX_HIP
     const int64_t t = int64_t(blockIdx.x) * 8 + threadIdx.x / 32;
     if (t >= int64_t(p.k / 32) * (p.n / 16)) return;
     MX_K4_SWITCH(p.q, if (p.bf16) mx_store<K4, true>(p, int(t), out); else mx_store<K4, false>(p, int(t), out));
@@ -318,14 +539,14 @@ __global__ __launch_bounds__(256) void mx_decode(MxDecode p, uint16_t* out)
 
 __global__ __launch_bounds__(kMxThreads, 2) void mx_linear(MxDecode p, const uint32_t* x, float* out, int m)
 {
-#if PQX_NATIVE_PTX
+#if PQX_NATIVE_PTX || PQX_HIP
     mx_linear_body<kMxRows>(p, x, out, m);
 #endif
 }
 
 __global__ __launch_bounds__(kMxThreads, kMxWideBlocks) void mx_linear_wide(MxDecode p, const uint32_t* x, float* out, int m)
 {
-#if PQX_NATIVE_PTX
+#if PQX_NATIVE_PTX || PQX_HIP
     mx_linear_body<kMxWideRows>(p, x, out, m);
 #endif
 }

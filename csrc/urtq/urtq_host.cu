@@ -23,6 +23,7 @@
 #include "urtq/urtq_prefill.cuh"
 #include "urtq/urtq_act.cuh"
 #include "urtq/urtq_moe.cuh"
+#include "urtq/mxfp4_moe.cuh"
 #if PQX_HIP
 #include <hipblaslt/hipblaslt.h>
 #endif
@@ -412,6 +413,65 @@ static void refuse_capture(int device, const char* who)
     TORCH_CHECK(st == cudaStreamCaptureStatusNone, who, ": construct the plan outside graph capture");
 }
 
+static void check_native(int device, const char* who)
+{
+    TORCH_CHECK(target_code(urtq1_target(device)) != kUrtqTargetNone, who, ": this build has no native URTQ code for cuda:", device,
+                " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
+}
+
+static void check_g2l(const at::Tensor& g2l, int64_t experts, bool complete, int device, const char* who)
+{
+    check_tensor(g2l, "g2l", {at::kLong}, {-1}, device);
+    const at::Tensor h = g2l.cpu();
+    const char* why = urtq_moe_map(h.data_ptr<int64_t>(), h.numel(), experts, complete);
+    TORCH_CHECK(why == nullptr, who, ": ", why);
+}
+
+// A device tensor that belongs to a plan. Nobody can resize its storage, not even through resident_tensors().
+static at::Tensor owned(at::Tensor t)
+{
+    t.storage().unsafeGetStorageImpl()->set_resizable(false);
+    return t;
+}
+
+void PqxPlanes::add(const at::Tensor& t, const char* name)
+{
+    tensors_.push_back(t.detach());
+    spans_.push_back(span_of(t, name));
+    const c10::StorageImpl* s = t.storage().unsafeGetStorageImpl();
+    if (s->resizable()) memory_.push_back({s, s->data(), s->nbytes()});
+}
+
+void PqxPlanes::seal(const char* who)
+{
+    std::sort(memory_.begin(), memory_.end(), [] (const Memory& a, const Memory& b) { return a.storage < b.storage; });
+    memory_.erase(std::unique(memory_.begin(), memory_.end(), [] (const Memory& a, const Memory& b) { return a.storage == b.storage; }), memory_.end());
+    check_disjoint(nullptr, 0, spans_.data(), static_cast<int>(spans_.size()), who);
+    spans_.erase(std::remove_if(spans_.begin(), spans_.end(), [] (const PqxEpiSpan& s) { return s.hi == s.lo; }), spans_.end());
+    std::sort(spans_.begin(), spans_.end(), [] (const PqxEpiSpan& a, const PqxEpiSpan& b) { return a.lo < b.lo; });
+    for (const PqxEpiSpan& s : spans_) end_max_.push_back(end_max_.empty() || s.hi > end_max_.back() ? s.hi : end_max_.back());
+}
+
+void PqxPlanes::check(const PqxEpiSpan* w, int nw, const char* who) const
+{
+    for (const Memory& m : memory_)
+        TORCH_CHECK(m.storage->data() == m.data && m.storage->nbytes() == m.bytes, who, ": the storage of a bound tensor was resized");
+    for (int i = 0; i < nw; ++i)
+    {
+        if (w[i].hi == w[i].lo) continue;
+        // The tensors that start before w[i] ends must all end before it starts
+        const auto n = std::lower_bound(spans_.begin(), spans_.end(), w[i].hi, [] (const PqxEpiSpan& s, uintptr_t v) { return s.lo < v; }) - spans_.begin();
+        TORCH_CHECK(n == 0 || end_max_[n - 1] <= w[i].lo, who, ": a written buffer overlaps an input");
+    }
+}
+
+std::vector<at::Tensor> PqxPlanes::tensors() const
+{
+    std::vector<at::Tensor> r;
+    for (const at::Tensor& t : tensors_) r.push_back(t.detach());
+    return r;
+}
+
 static bool mx_host_plane(const at::Tensor& t, at::ScalarType type, int dims)
 {
     return t.device().is_cpu() && t.scalar_type() == type && t.dim() == dims && t.is_contiguous() &&
@@ -433,59 +493,66 @@ at::Tensor mxfp4_plane(const at::Tensor& scales, const at::Tensor& weights)
     return plane;
 }
 
-Mxfp4LatticePlan::Mxfp4LatticePlan(const at::Tensor& trellis, const at::Tensor& plane) : trellis_(trellis)
+// One checked [n, k] matrix. kept gets the only device copy of its plane.
+static MxDecode mx_matrix(const at::Tensor& trellis, const at::Tensor& plane, int64_t n, int64_t k, int dev, at::Tensor& kept)
+{
+    const int64_t q = trellis.defined() && trellis.dim() == 3 ? trellis.size(2)/4 : 0;
+    TORCH_CHECK(mx4::rate(q), "invalid MXL1 rate");
+    check_tensor(trellis, "trellis", {at::kShort}, {k/16, n/16, 4*q}, dev);
+    TORCH_CHECK(plane.defined() && mx_host_plane(plane, at::kShort, 1), "MXL1 expects a CPU I16 plane");
+    const auto copy = plane.clone();
+    const auto* h = static_cast<const uint16_t*>(copy.data_ptr());
+    TORCH_CHECK(mx4::valid(h, copy.numel(), n, k), "invalid MXL1 plane");
+    kept = owned(copy.to(trellis.device()));
+    const int lo = h[2] & 255, span = h[2] >> 8, common = h[3];
+    const auto* p = static_cast<const uint16_t*>(kept.data_ptr());
+    const auto* pages = p + mx4::header_words + 2*span;
+    return {static_cast<const uint32_t*>(trellis.data_ptr()), p, pages, pages + (n*k/512 + 31)/32 * mx4::page_words,
+            int(k), int(n), int(q), 1, lo, span, common};
+}
+
+Mxfp4LatticePlan::Mxfp4LatticePlan(const at::Tensor& trellis, const at::Tensor& plane)
 {
     TORCH_CHECK(trellis.is_cuda() && trellis.dim() == 3 && trellis.size(0) <= INT32_MAX / 16 &&
                 trellis.size(1) <= INT32_MAX / 16, "MXL1 expects device I16 [K/16,N/16,4*q]");
-    const int dev = trellis.device().index();
+    device_ = trellis.device().index();
     const at::cuda::CUDAGuard guard(trellis.device());
-    refuse_capture(dev, "MXL1");
-    TORCH_CHECK(urtq1_target(dev) == "sm_121a", "MXL1 requires native sm_121a");
-    k_ = trellis.size(0)*16;
-    n_ = trellis.size(1)*16;
-    q_ = trellis.size(2)/4;
-    TORCH_CHECK(mx4::rate(q_), "invalid MXL1 rate");
-    check_tensor(trellis, "trellis", {at::kShort}, {k_/16, n_/16, 4*q_}, dev);
-    TORCH_CHECK(mx_host_plane(plane, at::kShort, 1), "MXL1 expects a CPU I16 plane");
-    const auto copy = plane.clone();
-    const auto* h = static_cast<const uint16_t*>(copy.data_ptr());
-    TORCH_CHECK(mx4::valid(h, copy.numel(), n_, k_), "invalid MXL1 plane");
-    lo_ = h[2] & 255;
-    span_ = h[2] >> 8;
-    common_ = h[3];
-    plane_ = copy.to(trellis.device());
+    refuse_capture(device_, "MXL1");
+    check_native(device_, "MXL1");
+    const int64_t n = trellis.size(1)*16, k = trellis.size(0)*16;
+    TORCH_CHECK(mx4::one_launch(mx4::decode_blocks(n, k), 256) && mx4::one_launch(mx4::linear_blocks(n), kMxThreads), "MXL1: the matrix exceeds one launch");
+    at::Tensor kept;
+    p_ = mx_matrix(trellis, plane, n, k, device_, kept);
+    kept_.add(trellis, "trellis");
+    kept_.add(kept, "plane");
+    kept_.seal("MXL1");
 }
 
 void Mxfp4LatticePlan::apply(const at::Tensor* x, const at::Tensor& out) const
 {
-    const int dev = trellis_.device().index();
-    check_tensor(trellis_, "trellis", {at::kShort}, {k_/16, n_/16, 4*q_}, dev);
+    const int64_t n = p_.n, k = p_.k;
     if (x)
     {
-        check_tensor(*x, "x", {at::kHalf, at::kBFloat16}, {-1, k_}, dev);
+        check_tensor(*x, "x", {at::kHalf, at::kBFloat16}, {-1, k}, device_);
         TORCH_CHECK(x->size(0) > 0 && x->size(0) <= 65535*16, "invalid MXL1 row count");
-        check_tensor(out, "out", {at::kFloat}, {x->size(0), n_}, dev);
+        check_tensor(out, "out", {at::kFloat}, {x->size(0), n}, device_);
     }
-    else check_tensor(out, "out", {at::kHalf, at::kBFloat16}, {n_, k_}, dev);
-    const PqxEpiSpan w[] = {span_of(out, "out")};
-    PqxEpiSpan r[3] = {span_of(trellis_, "trellis"), span_of(plane_, "plane")};
-    if (x) r[2] = span_of(*x, "x");
-    check_disjoint(w, 1, r, x ? 3 : 2, "MXL1");
-    const at::cuda::CUDAGuard guard(trellis_.device());
-    const auto* plane = static_cast<const uint16_t*>(plane_.data_ptr());
-    const auto* pages = plane + mx4::header_words + 2*span_;
-    const int64_t blocks = n_*k_/512;
-    const MxDecode p{static_cast<const uint32_t*>(trellis_.data_ptr()), plane, pages, pages + (blocks+31)/32 * mx4::page_words,
-                     int(k_), int(n_), int(q_), (x ? *x : out).scalar_type() == at::kBFloat16, lo_, span_, common_};
+    else check_tensor(out, "out", {at::kHalf, at::kBFloat16}, {n, k}, device_);
+    const PqxEpiSpan w = span_of(out, "out"), r = x ? span_of(*x, "x") : PqxEpiSpan{};
+    check_disjoint(&w, 1, &r, x != nullptr, "MXL1");
+    kept_.check(&w, 1, "MXL1");
+    const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
+    MxDecode p = p_;
+    p.bf16 = (x ? *x : out).scalar_type() == at::kBFloat16;
     if (x)
     {
         const int m = int(x->size(0)), rows = m > kMxWideCall ? kMxWideRows : kMxRows;
         const auto kernel = m > kMxWideCall ? mx_linear_wide : mx_linear;
-        kernel<<<dim3((n_+63)/64, (m + rows-1)/rows), kMxThreads, 0, urtq_stream(dev)>>>(
+        kernel<<<dim3(mx4::linear_blocks(n), (m + rows-1)/rows), kMxThreads, 0, urtq_stream(device_)>>>(
             p, static_cast<const uint32_t*>(x->data_ptr()), out.data_ptr<float>(), m);
     }
     else
-        mx_decode<<<(blocks + 7)/8, 256, 0, urtq_stream(dev)>>>(p, static_cast<uint16_t*>(out.data_ptr()));
+        mx_decode<<<mx4::decode_blocks(n, k), 256, 0, urtq_stream(device_)>>>(p, static_cast<uint16_t*>(out.data_ptr()));
     urtq_launched("MXL1");
 }
 
@@ -565,10 +632,8 @@ Urtq1LinearPlan::Urtq1LinearPlan(bool v2, const std::vector<at::Tensor>& trellis
     const at::cuda::CUDAGuard guard(trellises[0].device());
     refuse_capture(device_, who);
     urtq_blas_prepare_device(device_);                                 // prepare dedicated BLAS handle outside capture
+    check_native(device_, who);
     target_ = target_code(urtq1_target(device_));
-    TORCH_CHECK(target_ != kUrtqTargetNone, who,
-                ": this build has no native URTQ code for cuda:", device_,
-                " (supported: sm_80, sm_86, sm_89, sm_90, sm_120, sm_121a, gfx1201, gfx1151, or gfx1100)");
     URTQ_CUDA(cudaDeviceGetAttribute(&num_sms_, cudaDevAttrMultiProcessorCount, device_));
     slots_ = urtq_query_slots(num_sms_, target_, k4_max_ <= 16);
     int rep[kUrtqMaxLeaves] = {}, row[kUrtqMaxLeaves] = {}, distinct = 0, group = 0, tile = 0, col = 0;
@@ -596,18 +661,16 @@ Urtq1LinearPlan::Urtq1LinearPlan(bool v2, const std::vector<at::Tensor>& trellis
         group += static_cast<int>(urtq_cdiv(N, kUrtqGroupCols));
         tile += static_cast<int>(urtq_cdiv(N, kUrtqTileBN));
         col += static_cast<int>(N);
-        planes_[3 * i] = span_of(trellises[i], "trellis");
-        planes_[3 * i + 1] = span_of(su[i], "su");
-        planes_[3 * i + 2] = span_of(sv[i], "sv");
+        kept_.add(trellises[i], "trellis");
+        kept_.add(su[i], "su");
+        kept_.add(sv[i], "sv");
     }
+    kept_.seal(who);
     for (size_t i = J; i < kUrtqMaxLeaves; ++i) { leaf_[i] = leaf_[0]; tile_leaf_[i] = tile_leaf_[0]; }
     shape_.num_su = distinct;
     total_groups_ = group;
     stride_ = col;
-    trellises_ = trellises;
-    su_ = su;
-    sv_ = sv;
-    set_modes(act);
+    set_modes(act, su);
 #if PQX_HIP
     if (shape_.K <= kUrtqDenseMaxK)
     {
@@ -663,9 +726,9 @@ void Urtq1LinearPlan::decode_tiles_into(const at::Tensor& tile_ids, const at::Te
     TORCH_CHECK(G <= std::numeric_limits<int64_t>::max() / K / 32, who, ": G * K * 16 does not fit int64 bytes");
     check_tensor(out, "out", {at::kHalf}, {G, K, 16}, device_);
     if (G == 0) return;
-    const PqxEpiSpan w[1] = {span_of(out, "out")};
-    const PqxEpiSpan r[4] = {span_of(tile_ids, "tile_ids"), planes_[0], planes_[1], planes_[2]};
-    check_disjoint(w, 1, r, 4, who);
+    const PqxEpiSpan w = span_of(out, "out"), r = span_of(tile_ids, "tile_ids");
+    check_disjoint(&w, 1, &r, 1, who);
+    kept_.check(&w, 1, who);
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
     const int64_t tiles_k = K / 16, per = (kUrtqGrid1D * kUrtqWarps) / tiles_k;   // ids per launch: grid.x <= kUrtqGrid1D
     TORCH_CHECK(per >= 1, who, ": K / 16 tiles of one id exceed one launch");
@@ -691,7 +754,7 @@ struct Urtq1LinearPlan::Call
 {
     UrtqLinearParams p{};
     int64_t M = 0;
-    PqxEpiSpan read[kUrtqMaxSpans + 3] = {};
+    PqxEpiSpan read[3] = {};                                           // x, and the bias and the column ids if given
     int nr = 0;
 };
 
@@ -709,7 +772,6 @@ void Urtq1LinearPlan::prepare(Call& c, const at::Tensor& x, const at::Tensor& ou
     UrtqLinearParams& p = c.p;
     for (int i = 0; i < kUrtqMaxLeaves; ++i) p.leaf[i] = leaf_[i];
     c.nr = 0;
-    for (int i = 0; i < 3 * shape_.num_leaves; ++i) c.read[c.nr++] = planes_[i];
     c.read[c.nr++] = span_of(x, "x");
     if (has_bias) c.read[c.nr++] = span_of(*bias, "bias");
     p.x = reinterpret_cast<const uint16_t*>(x.data_ptr());
@@ -741,6 +803,7 @@ void Urtq1LinearPlan::run_into(const at::Tensor& x, const at::Tensor& out, const
     if (c.M == 0) return;
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};   // the whole workspace is a written span
     check_disjoint(w, 2, c.read, c.nr, who);
+    kept_.check(w, 2, who);
     uint8_t* wb = work.data_ptr<uint8_t>();
     // Every size is checked before the first launch. Few rows stay at A16: it is the fastest route there, and the finest
     const bool mixed = !runs_.empty() && c.M > kUrtqMBlas;
@@ -949,7 +1012,7 @@ Urtq1LinearPlan::Urtq1LinearPlan(const Urtq1LinearPlan& whole, int first, int co
         slots_ = urtq_query_slots(num_sms_, target_, k4_max_ <= 16);
 }
 
-void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
+void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act, const std::vector<at::Tensor>& su)
 {
     const int J = shape_.num_leaves;
     TORCH_CHECK(act.empty() || act.size() == static_cast<size_t>(J), "Urtq1LinearPlan: give one act per leaf");
@@ -964,7 +1027,7 @@ void Urtq1LinearPlan::set_modes(const std::vector<std::string>& act)
         if (act_[i] == kActA16) continue;
         low = true;
         int e = 0;
-        const double top = su_[i].to(at::kFloat).abs().max().item<double>();
+        const double top = su[i].to(at::kFloat).abs().max().item<double>();
         const double m = std::frexp(top * 1.5068359375, &e);
         // NVFP4 folds su into the weights: |C su| 2^-el <= 256, |C| <= 1.5068
         leaf_exp_[i] = act_[i] == kActFp8 ? -6 : act_[i] == kActNvfp4 && top > 0.0 ? (m == 0.5 ? e - 1 : e) - 8 : 0;
@@ -1072,6 +1135,7 @@ void Urtq1LinearPlan::columns_into(const at::Tensor& x, const at::Tensor& ids, c
     c.read[c.nr++] = span_of(ids, "ids");
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
     check_disjoint(w, 2, c.read, c.nr, who);
+    kept_.check(w, 2, who);
     UrtqColumnsParams q{leaf_[0], c.p.x, ids.data_ptr<int32_t>(), c.p.bias, c.p.out, c.M, S, 0, c.p.k, ids.dim() == 2,
                         c.p.x_bf16, c.p.out_fmt};
     const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
@@ -1082,18 +1146,6 @@ void Urtq1LinearPlan::columns_into(const at::Tensor& x, const at::Tensor& ids, c
         urtq_columns<<<static_cast<unsigned>(urtq_cdiv(n, kUrtqWarps)), kUrtqThreads, 0, urtq_stream(device_)>>>(q);
         urtq_launched(who);
     }
-}
-
-std::vector<at::Tensor> Urtq1LinearPlan::resident_tensors() const
-{
-    std::vector<at::Tensor> r;
-    for (int i = 0; i < shape_.num_leaves; ++i)
-    {
-        r.push_back(trellises_[i]);
-        r.push_back(su_[i]);
-        r.push_back(sv_[i]);
-    }
-    return r;
 }
 
 std::map<std::string, int64_t> Urtq1LinearPlan::info() const
@@ -1152,22 +1204,8 @@ Urtq1MoePlan::Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, co
     device_ = trellises[0].device().index();
     const at::cuda::CUDAGuard guard(trellises[0].device());
     refuse_capture(device_, who);
-    TORCH_CHECK(urtq1_target(device_) != "", who, ": this build has no native URTQ code for cuda:", device_);
-    check_tensor(g2l, "g2l", {at::kLong}, {-1}, device_);
-    {                                                                    // every map value -1 or a unique local id < E
-        const at::Tensor h = g2l.cpu();
-        const int64_t* m = h.data_ptr<int64_t>();
-        std::vector<char> seen(static_cast<size_t>(E_), 0);
-        for (int64_t i = 0; i < h.numel(); ++i)
-        {
-            TORCH_CHECK(m[i] >= -1 && m[i] < E_, who, ": g2l[", i, "] = ", m[i], " is not -1 or a local expert id");
-            if (m[i] >= 0)
-            {
-                TORCH_CHECK(!seen[m[i]], who, ": local expert ", m[i], " appears twice in g2l");
-                seen[m[i]] = 1;
-            }
-        }
-    }
+    check_native(device_, who);
+    check_g2l(g2l, E_, false, device_, who);
     std::vector<UrtqMoeEntry> entries(n);
     using Key = std::array<int64_t, 18>;            // the role tuples (codec, rate, rotation, scale dtype, Kp, Np), R <= 3
     std::vector<Key> keys(E_, Key{});
@@ -1195,7 +1233,7 @@ Urtq1MoePlan::Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, co
                                   static_cast<int>(Np), sdt == at::kBFloat16};
         const int64_t f[6] = {codec[i], rates[i], rotation[i], sdt == at::kBFloat16, Kp, Np};
         std::copy(f, f + 6, keys[e].begin() + 6 * role);
-        for (const at::Tensor* t : {&trellises[i], &su[i], &sv[i]}) planes_.push_back(span_of(*t, "plane"));
+        for (const at::Tensor* t : {&trellises[i], &su[i], &sv[i]}) kept_.add(*t, "plane");
     }
     const auto same_su = [&] (int64_t a, int64_t b)
     {
@@ -1226,20 +1264,11 @@ Urtq1MoePlan::Urtq1MoePlan(bool v2, const std::vector<at::Tensor>& trellises, co
     at::Tensor host = at::empty({bytes}, at::TensorOptions().dtype(at::kByte));
     std::memcpy(host.data_ptr(), entries.data(), 48 * E_ * R_);
     std::memcpy(static_cast<uint8_t*>(host.data_ptr()) + 48 * E_ * R_, order.data(), 4 * E_);
-    table_ = at::empty({bytes}, at::TensorOptions().dtype(at::kByte).device(trellises[0].device()));
-    table_.copy_(host);
-    planes_.push_back(span_of(g2l, "g2l"));
-    planes_.push_back(span_of(table_, "table"));
-    const char* why = pqx_epi_check_spans(nullptr, 0, planes_.data(), static_cast<int>(planes_.size()));
-    TORCH_CHECK(why == nullptr, who, ": ", why);
-    planes_.erase(std::remove_if(planes_.begin(), planes_.end(), [] (const PqxEpiSpan& s) { return s.hi == s.lo; }), planes_.end());
-    std::sort(planes_.begin(), planes_.end(), [] (const PqxEpiSpan& a, const PqxEpiSpan& b) { return a.lo < b.lo; });
-    for (const PqxEpiSpan& s : planes_)
-        plane_end_max_.push_back(plane_end_max_.empty() || s.hi > plane_end_max_.back() ? s.hi : plane_end_max_.back());
-    trellises_ = trellises;
-    su_ = su;
-    sv_ = sv;
-    g2l_ = g2l;
+    table_ = owned(host.to(trellises[0].device()));
+    g2l_ = g2l.detach();
+    kept_.add(g2l_, "g2l");
+    kept_.add(table_, "table");
+    kept_.seal(who);
 }
 
 int64_t Urtq1MoePlan::workspace_bytes(int64_t rows) const
@@ -1269,7 +1298,7 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     const PqxEpiSpan w[2] = {span_of(out, "out"), span_of(work, "work")};
     const PqxEpiSpan r[3] = {span_of(x, "x"), span_of(ids, "ids"), span_of(weights, "weights")};
     check_disjoint(w, 2, r, 3, who);
-    for (const PqxEpiSpan& s : w) TORCH_CHECK(!writes_plane(s), who, ": a written buffer overlaps an input");
+    kept_.check(w, 2, who);
     uint8_t* wb = work.data_ptr<uint8_t>();
     const uint8_t* t = table_.data_ptr<uint8_t>();
     UrtqMoeParams p{reinterpret_cast<const UrtqMoeEntry*>(t), reinterpret_cast<const int32_t*>(t + 48 * E_ * R_),
@@ -1355,23 +1384,103 @@ void Urtq1MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at
     }
 }
 
-bool Urtq1MoePlan::writes_plane(const PqxEpiSpan& w) const
+// ---------------------------------------------------------------- Mxfp4MoePlan
+Mxfp4MoePlan::Mxfp4MoePlan(const std::vector<at::Tensor>& trellises, const std::vector<at::Tensor>& planes, const at::Tensor& g2l, int64_t H,
+                           int64_t I, int64_t topk, double limit, bool round_expert_bf16)
+    : H_(H), I_(I), topk_(topk), E_(static_cast<int64_t>(trellises.size()) / 3), limit_(static_cast<float>(limit)), round_(round_expert_bf16)
 {
-    if (w.hi == w.lo) return false;
-    const auto n = std::lower_bound(planes_.begin(), planes_.end(), w.hi, [] (const PqxEpiSpan& s, uintptr_t v) { return s.lo < v; }) - planes_.begin();
-    return n > 0 && plane_end_max_[n - 1] > w.lo;                     // a plane starting before w ends after w starts
+    const char* who = "Mxfp4MoePlan";
+    TORCH_CHECK(E_ >= 1 && E_ <= 1024 && trellises.size() % 3 == 0 && planes.size() == trellises.size(), who,
+                ": give (w1, w3, w2) of 1 to 1024 local experts, each with a trellis and a plane");
+    TORCH_CHECK(H > 0 && I > 0 && H % 32 == 0 && I % 32 == 0 && H <= kUrtqI32Max && I <= kUrtqI32Max, who, ": H and I must be positive multiples of 32");
+    TORCH_CHECK(mx4::one_launch(mx4::linear_blocks(H > I ? H : I), kMxThreads), who, ": H or I exceeds one launch");
+    TORCH_CHECK(topk >= 1 && topk <= 32, who, ": topk must be in [1, 32]");
+    TORCH_CHECK(limit >= 0 && std::isfinite(limit_) && (limit_ > 0) == (limit > 0), who, ": limit must be 0 (no clamp) or a positive finite FP32 value");
+    TORCH_CHECK(trellises[0].defined() && trellises[0].is_cuda(), who, ": trellises must be device tensors");
+    device_ = trellises[0].device().index();
+    const at::cuda::CUDAGuard guard(trellises[0].device());
+    refuse_capture(device_, who);
+    check_native(device_, who);
+    check_g2l(g2l, E_, true, device_, who);
+    std::vector<at::Tensor> kept(planes.size());
+    const at::Tensor host = at::empty({static_cast<int64_t>(sizeof(MxMoeEntry)) * 3 * E_}, at::TensorOptions().dtype(at::kByte));
+    auto* entries = reinterpret_cast<MxMoeEntry*>(host.data_ptr());
+    for (size_t i = 0; i < trellises.size(); ++i)
+    {
+        const bool down = i % 3 == 2;
+        entries[i] = mx_matrix(trellises[i], planes[i], down ? H : I, down ? I : H, device_, kept[i]);
+    }
+    g2l_ = owned(g2l.clone());                                           // g2l may be a view of more memory than its 8 bytes for each global id
+    table_ = owned(host.to(trellises[0].device()));
+    for (const at::Tensor& t : trellises) kept_.add(t, "trellis");
+    for (const at::Tensor& t : kept) kept_.add(t, "plane");
+    kept_.add(g2l_, "g2l");
+    kept_.add(table_, "table");
+    kept_.seal(who);
 }
 
-std::vector<at::Tensor> Urtq1MoePlan::resident_tensors() const
+int64_t Mxfp4MoePlan::workspace_bytes(int64_t rows) const
 {
-    std::vector<at::Tensor> r;
-    for (size_t i = 0; i < trellises_.size(); ++i)
+    TORCH_CHECK(rows >= 0, "Mxfp4MoePlan.workspace_bytes: rows must be >= 0");
+    return mx4::pass(rows, topk_, E_, I_).bytes;
+}
+
+void Mxfp4MoePlan::run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& terms,
+                            const at::Tensor& work) const
+{
+    const char* who = "Mxfp4MoePlan.run_into";
+    check_tensor(x, "x", {at::kHalf, at::kBFloat16}, {-1, H_}, device_);
+    const int64_t M = x.size(0);
+    check_tensor(ids, "ids", {at::kInt, at::kLong}, {M, topk_}, device_);
+    check_tensor(weights, "weights", {at::kHalf, at::kBFloat16, at::kFloat}, {M, topk_}, device_);
+    check_tensor(terms, "terms", {at::kFloat}, {M * topk_, H_}, device_);
+    check_tensor(work, "work", {at::kByte}, {-1}, device_, kUrtqWorkAlign);
+    TORCH_CHECK(work.numel() >= workspace_bytes(M), who, ": work has ", work.numel(), " bytes, the call needs ", workspace_bytes(M));
+    if (M == 0) return;
+    const PqxEpiSpan w[2] = {span_of(terms, "terms"), span_of(work, "work")};
+    const PqxEpiSpan r[3] = {span_of(x, "x"), span_of(ids, "ids"), span_of(weights, "weights")};
+    check_disjoint(w, 2, r, 3, who);
+    kept_.check(w, 2, who);
+    const at::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_));
+    const cudaStream_t st = urtq_stream(device_);
+    const unsigned groups_i = static_cast<unsigned>(mx4::linear_blocks(I_)), groups_h = static_cast<unsigned>(mx4::linear_blocks(H_));
+    for (int64_t m0 = 0; m0 < M; m0 += mx4::pass_rows)
     {
-        r.push_back(trellises_[i]);
-        r.push_back(su_[i]);
-        r.push_back(sv_[i]);
+        const int64_t rows = M - m0 < mx4::pass_rows ? M - m0 : mx4::pass_rows;
+        const mx4::Pass pass = mx4::pass(rows, topk_, E_, I_);
+        // Few slots rarely share an expert. Then a block for each slot costs less than the route and its chunks.
+        const bool direct = rows == 1 || 4 * pass.slots <= E_;
+        MxMoeParams p{};
+        p.table = reinterpret_cast<const MxMoeEntry*>(table_.data_ptr());
+        p.g2l = g2l_.data_ptr<int64_t>();
+        p.x = static_cast<const char*>(x.data_ptr()) + m0 * H_ * x.element_size();
+        p.ids = static_cast<const char*>(ids.data_ptr()) + m0 * topk_ * ids.element_size();
+        p.weights = static_cast<const char*>(weights.data_ptr()) + m0 * topk_ * weights.element_size();
+        p.terms = terms.data_ptr<float>() + m0 * topk_ * H_;
+        p.sorted = reinterpret_cast<int32_t*>(work.data_ptr<uint8_t>());
+        p.mid = reinterpret_cast<uint16_t*>(work.data_ptr<uint8_t>() + pass.mid);
+        p.e_global = g2l_.numel();
+        p.m = static_cast<int>(rows);
+        p.h = static_cast<int>(H_);
+        p.i = static_cast<int>(I_);
+        p.topk = static_cast<int>(topk_);
+        p.e = static_cast<int>(E_);
+        p.chunks = static_cast<int>(direct ? pass.slots : pass.chunks);
+        p.x_bf16 = x.scalar_type() == at::kBFloat16;
+        p.ids_i64 = ids.scalar_type() == at::kLong;
+        p.w_fmt = weights.scalar_type() == at::kFloat ? 2 : weights.scalar_type() == at::kBFloat16;
+        p.reference = round_ ? kUrtqMoeExpertBf16 : kUrtqMoePartialF32;
+        p.limit = limit_;
+        if (!direct)
+        {
+            const unsigned route = static_cast<unsigned>(urtq_cdiv(E_, urtq_cdiv(E_, 32)));
+            mx_moe_route<<<route, kUrtqThreads, 0, st>>>(p);
+            urtq_launched(who);
+        }
+        const auto gu = direct ? mx_moe_gu<kMxRows> : mx_moe_gu<kMxMoeRows>, down = direct ? mx_moe_down<kMxRows> : mx_moe_down<kMxMoeRows>;
+        gu<<<dim3(groups_i, static_cast<unsigned>(p.chunks)), kMxThreads, 0, st>>>(p);
+        urtq_launched(who);
+        down<<<dim3(groups_h, static_cast<unsigned>(p.chunks)), kMxThreads, 0, st>>>(p);
+        urtq_launched(who);
     }
-    r.push_back(g2l_);
-    r.push_back(table_);
-    return r;
 }

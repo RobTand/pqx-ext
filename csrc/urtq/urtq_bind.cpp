@@ -13,7 +13,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     py::class_<Mxfp4LatticePlan>(m, "Mxfp4LatticePlan")
         .def(py::init<const at::Tensor&, const at::Tensor&>(), py::arg("trellis"), py::arg("plane"))
         .def("decode_into", &Mxfp4LatticePlan::decode_into, py::arg("out"))
-        .def("run_into", &Mxfp4LatticePlan::run_into, py::arg("x"), py::arg("out"));
+        .def("run_into", &Mxfp4LatticePlan::run_into, py::arg("x"), py::arg("out"))
+        .def("resident_tensors", &Mxfp4LatticePlan::resident_tensors);
+    py::class_<Mxfp4MoePlan>(m, "Mxfp4MoePlan")
+        .def(py::init<const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const at::Tensor&, int64_t, int64_t, int64_t, double, bool>(),
+             py::arg("trellises"), py::arg("planes"), py::arg("g2l"), py::arg("H"), py::arg("I"), py::arg("topk"),
+             py::arg("limit") = 10.0, py::arg("round_expert_bf16") = true)
+        .def("workspace_bytes", &Mxfp4MoePlan::workspace_bytes, py::arg("rows"))
+        .def("run_into", &Mxfp4MoePlan::run_into, py::arg("x"), py::arg("ids"), py::arg("weights"), py::arg("terms"), py::arg("work"))
+        .def("resident_tensors", &Mxfp4MoePlan::resident_tensors);
     py::class_<Urtq1LinearPlan>(m, "Urtq1LinearPlan")
         .def(py::init<const std::vector<at::Tensor>&, const std::vector<at::Tensor>&, const std::vector<at::Tensor>&,
                       const std::vector<int64_t>&, const std::vector<std::string>&, bool>(),

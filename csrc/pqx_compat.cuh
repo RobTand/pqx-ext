@@ -16,6 +16,7 @@
 //   pqx_d2f_rn       round-to-nearest-even double -> float immune to flush-to-zero modes
 //   PQX_TRAP         device trap
 //   pqx_syncwarp / pqx_shfl* / pqx_ballot / pqx_reg_fence / pqx_sched_fence
+//   pqx_limit_h2     two FP16 values limited to a magnitude (HIP has no __hmin2)
 //   pqx_wmma_*       RDNA wave32 WMMA intrinsics (gfx11 / gfx12)
 //   pqx_mma_*        CUDA mma.sync.aligned PTX intrinsics
 //   pqx_cp4_u32 / pqx_cp16z* / pqx_cp_commit / pqx_cp_wait / pqx_ldmatrix_x4_u32 (CUDA async copy & shared load)
@@ -182,6 +183,22 @@ __device__ __forceinline__ uint32_t pqx_min_h2(uint32_t a, uint32_t b)
 #endif
 }
 
+// Both halves of h limited to the range -lim .. lim. No operand is a NaN.
+__device__ __forceinline__ __half2 pqx_limit_h2(__half2 h, __half2 lim)
+{
+#if PQX_HIP
+    using F16x2 = _Float16 __attribute__((ext_vector_type(2)));
+    F16x2 x, l;
+    __builtin_memcpy(&x, &h, sizeof x);
+    __builtin_memcpy(&l, &lim, sizeof l);
+    x = __builtin_elementwise_max(__builtin_elementwise_min(x, l), -l);
+    __builtin_memcpy(&h, &x, sizeof h);
+    return h;
+#else
+    return __hmax2(__hmin2(h, lim), __hneg2(lim));
+#endif
+}
+
 // Low 32 bits of ((hi << 32) | lo) >> (n & 31)
 __device__ __forceinline__ uint32_t pqx_fshr(uint32_t lo, uint32_t hi, uint32_t n)
 {
@@ -341,6 +358,9 @@ __device__ __forceinline__ uint32_t pqx_cvt_fp8x2(float a, float b)
 typedef _Float16 pqx_v8h __attribute__((ext_vector_type(8)));
 typedef _Float16 pqx_v16h __attribute__((ext_vector_type(16)));
 typedef float pqx_v8f __attribute__((ext_vector_type(8)));
+typedef __bf16 pqx_v8y __attribute__((ext_vector_type(8)));
+typedef __bf16 pqx_v16y __attribute__((ext_vector_type(16)));
+typedef uint32_t pqx_v4u __attribute__((ext_vector_type(4)));      // 16 B copies that stay in registers, unlike uint4 arrays
 
 // RDNA 4 (gfx12) 16x16x16 FP16->FP32 WMMA wave32.
 __device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v8h a, pqx_v8h b, pqx_v8f c)
@@ -359,6 +379,28 @@ __device__ __forceinline__ pqx_v8f pqx_wmma_f16(pqx_v16h a, pqx_v16h b, pqx_v8f 
 {
 #if defined(__GFX11__)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+
+// The same products for BF16 operands: gfx12, then gfx11.
+__device__ __forceinline__ pqx_v8f pqx_wmma_bf16(pqx_v8y a, pqx_v8y b, pqx_v8f c)
+{
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+#else
+    (void) a; (void) b;
+    __builtin_trap();
+    return c;
+#endif
+}
+__device__ __forceinline__ pqx_v8f pqx_wmma_bf16(pqx_v16y a, pqx_v16y b, pqx_v8f c)
+{
+#if defined(__GFX11__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
     (void) a; (void) b;
     __builtin_trap();
@@ -512,7 +554,8 @@ __device__ __forceinline__ void pqx_mma_m16n8k16_f32(float& d0, float& d1, float
 #endif
 }
 
-// a * b + c on two packed BF16 values with one rounding each. Subnormals are kept.
+// a * b + c on two packed BF16 values with one rounding each. Subnormals are kept. sm_80 has this instruction; the BF16 add and
+// mul need sm_90.
 __device__ __forceinline__ uint32_t pqx_fma_bf16x2(uint32_t a, uint32_t b, uint32_t c)
 {
     uint32_t r = 0;
