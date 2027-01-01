@@ -3,6 +3,7 @@
 #include "urtq/urtq_guards.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 
 int main()
 {
@@ -121,5 +122,20 @@ int main()
                 last = p.bytes;
             }
         }
-    std::puts("MXL1 plane, E2M1, ABI 2, all six ring schedules and the routed workspace passed");
+    // A launch has fewer than 2^32 threads in x: products of 128 threads on HIP and 320 on CUDA, and mx_decode of 256
+    const auto product = [] (int64_t n, int64_t threads) { return mx4::one_launch(mx4::linear_blocks(n), threads); };
+    assert(product(2147483584, 128) && !product(2147483600, 128) && !product(2147483616, 128));
+    assert(product(858993408, 320) && !product(858993424, 320));
+    const auto decode = [] (int64_t n, int64_t k) { return mx4::one_launch(mx4::decode_blocks(n, k), 256); };
+    static_assert(mx4::decode_blocks(524160, 131104) == (1 << 24) - 1 && mx4::decode_blocks(262144, 262144) == 1 << 24);
+    assert(decode(524160, 131104) && !decode(262144, 262144) && decode(262144, 262112) && !decode(2147483616, 32));
+    const auto map = [] (std::vector<int64_t> m, int64_t e, bool complete) { return urtq_moe_map(m.data(), m.size(), e, complete); };
+    assert(!map({0}, 1, true) && !map({-1, 1, -1, 0}, 2, true) && !map({0, -1}, 2, false) && !map({}, 2, false));
+    assert(std::strstr(map({0, -1}, 2, true), "leaves out") && std::strstr(map({}, 1, true), "leaves out"));
+    for (bool complete : {false, true})
+    {
+        assert(std::strstr(map({0, 0}, 1, complete), "twice"));
+        for (int64_t bad : {int64_t(-2), int64_t(2), INT64_MIN, int64_t(1) << 32}) assert(std::strstr(map({0, 1, bad}, 2, complete), "not -1 or a local"));
+    }
+    std::puts("MXL1 plane, E2M1, ABI 2, all six ring schedules, routed workspace, launch limits and route maps passed");
 }

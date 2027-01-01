@@ -104,6 +104,12 @@ inline std::vector<uint16_t> pack(const uint8_t* scales, int64_t n, int64_t k, c
     return plane;
 }
 
+// The blocks of a launch in x. mx_decode has 256 threads for 8 blocks of 32 x 16 weights, and a product has kMxThreads for 64 outputs.
+// A launch needs fewer than 2^32 threads in x (the HIP limit; CUDA allows more).
+constexpr int64_t decode_blocks(int64_t n, int64_t k) { return (n*k/512 + 7) / 8; }
+constexpr int64_t linear_blocks(int64_t n) { return (n + 63) / 64; }
+constexpr bool one_launch(int64_t blocks, int64_t threads) { return blocks * threads < int64_t(1) << 32; }
+
 // One pass of the routed plan. Its S = rows topk slots go to chunks of chunk_rows places, and a chunk has one expert. An expert with s > 0
 // slots needs at most s / chunk_rows + 1 chunks, so this chunk count holds for every route.
 constexpr int64_t pass_rows = 2048, chunk_rows = 32;

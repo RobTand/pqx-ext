@@ -146,7 +146,8 @@ Check the device status word before use if supplied. A set low bit includes inva
 
 `mxfp4_search` needs native sm_121a. The plans below serve every native target of `urtq1_target`, on CUDA and ROCm.
 Construct them outside graph capture. Each plan checks the CPU planes and keeps the only device copy.
-Keep the device trellises immutable. `resident_tensors()` returns all device tensors that a plan keeps.
+Keep the device trellises immutable. A plan holds their memory, and a call refuses a trellis storage that was resized.
+`resident_tensors()` returns views of all device tensors that a plan keeps.
 
 * `Mxfp4LatticePlan(trellis, plane)`: one matrix. Restore tile order first.
   - `decode_into(out)` writes FP16 or BF16 weights to `[N,K]`.
@@ -157,6 +158,7 @@ Keep the device trellises immutable. `resident_tensors()` returns all device ten
 * `Mxfp4MoePlan(trellises, planes, g2l, H, I, topk, limit=10.0, round_expert_bf16=True)`: the routed SwiGLU experts of a layer.
   - `trellises` and `planes` hold `w1, w3, w2` of each local expert. `w1` and `w3` have N = I and K = H, `w2` has
     N = H and K = I, and both are multiples of 32. Each matrix has its own rate. `g2l` maps a global expert to a local one or to -1.
+    It names each local expert once, and the plan copies it.
   - `run_into(x, ids, weights, terms, work)` takes `x` `[M,H]`, `ids` and `weights` `[M,topk]`. It writes row `s` of the FP32
     `terms` `[M*topk,H]` only if slot `s` has a local expert and a nonzero weight. Other rows keep their bits, so a plan of
     another format can fill them.

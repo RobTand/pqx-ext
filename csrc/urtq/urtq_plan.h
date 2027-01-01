@@ -17,29 +17,36 @@ int urtq_is_hip();
 
 at::Tensor mxfp4_plane(const at::Tensor& scales, const at::Tensor& weights);
 
+// The device tensors of a plan. The kernels hold their addresses, so each one has a private view: a caller who rebinds its own tensor, or
+// one of tensors(), moves nothing here.
+class PqxPlanes
+{
+public:
+    void add(const at::Tensor& t, const char* name);
+    void seal(const char* who);                      // refuses a null or wrapped span
+    // Before the launches of a call: refuses a storage that was resized in place, and a written buffer w[i] over a tensor (in O(log n))
+    void check(const PqxEpiSpan* w, int nw, const char* who) const;
+    std::vector<at::Tensor> tensors() const;         // new views in the order of add
+private:
+    struct Memory { const c10::StorageImpl* storage; const void* data; size_t bytes; };
+    std::vector<at::Tensor> tensors_;
+    std::vector<Memory> memory_;                     // the distinct storages that can be resized: those of the caller
+    std::vector<PqxEpiSpan> spans_;                  // the nonempty spans, sorted by start
+    std::vector<uintptr_t> end_max_;                 // [i]: the largest end of spans_[0 .. i]
+};
+
 class Mxfp4LatticePlan
 {
 public:
     Mxfp4LatticePlan(const at::Tensor& trellis, const at::Tensor& plane);
     void decode_into(const at::Tensor& out) const { apply(nullptr, out); }
     void run_into(const at::Tensor& x, const at::Tensor& out) const { apply(&x, out); }
-    std::vector<at::Tensor> resident_tensors() const { return {trellis_, plane_}; }
+    std::vector<at::Tensor> resident_tensors() const { return kept_.tensors(); }
 private:
     void apply(const at::Tensor* x, const at::Tensor& out) const;
-    at::Tensor trellis_, plane_;
+    PqxPlanes kept_;                                 // the trellis and the plane
     MxDecode p_;
-};
-
-// The spans of the tensors that a routed plan keeps, sorted once: a call checks its written buffers in O(log n)
-class PqxPlanes
-{
-public:
-    void add(const at::Tensor& t, const char* name);
-    void seal(const char* who);                      // refuses a null or wrapped span
-    bool meets(const PqxEpiSpan& w) const;
-private:
-    std::vector<PqxEpiSpan> spans_;                  // the nonempty spans, sorted by start
-    std::vector<uintptr_t> end_max_;                 // [i]: the largest end of spans_[0 .. i]
+    int device_;
 };
 
 // The routed SwiGLU experts w2(w silu(w1 x) (w3 x)) of a layer in MXL1. Writes the term of each slot and leaves other slots as they are.
@@ -50,11 +57,10 @@ public:
                  int64_t topk, double limit, bool round_expert_bf16);
     int64_t workspace_bytes(int64_t rows) const;
     void run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& terms, const at::Tensor& work) const;
-    std::vector<at::Tensor> resident_tensors() const;
+    std::vector<at::Tensor> resident_tensors() const { return kept_.tensors(); }
 private:
-    std::vector<at::Tensor> trellises_, planes_;     // w1, w3, w2 of each local expert
-    at::Tensor g2l_, table_;                         // table_: MxMoeEntry [E][3]
-    PqxPlanes kept_;
+    at::Tensor g2l_, table_;                         // table_: MxMoeEntry [E][3], the w1, w3 and w2 of each local expert
+    PqxPlanes kept_;                                 // the trellises, the planes, g2l_ and table_
     int64_t H_, I_, topk_, E_;
     int device_;
     float limit_;
@@ -120,7 +126,7 @@ public:
     int64_t workspace_bytes(int64_t rows) const;
     void run_into(const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights, const at::Tensor& out,
                   const at::Tensor& work) const;
-    std::vector<at::Tensor> resident_tensors() const;
+    std::vector<at::Tensor> resident_tensors() const { return kept_.tensors(); }
 
 private:
     friend class Urtq1MoePlanV2;
@@ -129,9 +135,8 @@ private:
                  const at::Tensor& g2l, int64_t H, int64_t I, int64_t topk, const std::string& activation, double limit,
                  bool reference, bool round_expert_bf16);
     UrtqMoeShape moe_shape() const { return {H_, I_, topk_, E_, g2l_.numel(), R_, shared_su_mode_, reference_ != 0}; }
-    std::vector<at::Tensor> trellises_, su_, sv_;
     at::Tensor g2l_, table_;                         // table_: exactly 48 E R + 4 E bytes: the entries, then the order
-    PqxPlanes kept_;
+    PqxPlanes kept_;                                 // the trellis, su and sv of each entry, then g2l_ and table_
     int64_t H_ = 0, I_ = 0, Ia_ = 0, topk_ = 0, E_ = 0, R_ = 0;
     int device_ = 0, act_ = 0, shared_su_mode_ = 0, k4_max_ = 0;  // 0: distinct, 1: shared gate/up per expert, 2: shared across layer
     bool v2_ = false;

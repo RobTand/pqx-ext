@@ -10,7 +10,7 @@
 constexpr int kMxRows = 16, kMxWideRows = 128;      // rows of one block of mx_linear and mx_linear_wide
 constexpr int kMxWideCall = 32;                     // mx_linear serves calls of up to 32 rows faster
 constexpr int kMxThreads = PQX_HIP ? 128 : 320;     // HIP: a wave for each column tile. CUDA: 8 warps decode and multiply, 2 copy
-// Two blocks per SM leave 96 registers per thread. The wide kernel would spill there on SM80 and SM90, which never launch it.
+// Two blocks per SM leave 96 registers per thread. The wide kernel would spill there before SM100, so it asks for one block.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
 constexpr int kMxWideBlocks = 1;
 #else
